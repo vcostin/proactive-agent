@@ -1,6 +1,8 @@
 .chat { height: 100%; display: flex; flex-direction: column; min-height: 0; }
 .messages-wrap { flex: 1; min-height: 0; position: relative; }
-.messages { height: 100%; overflow-y: auto; }
+/* Positioned, so that absolutely positioned content such as `.sr-only` scrolls inside the
+   list. Otherwise it makes the whole page as tall as the conversation. */
+.messages { position: relative; height: 100%; overflow-y: auto; }
 .messages-inner {
   max-width: 48rem; min-height: 100%; margin: 0 auto; padding: 1rem;
   display: flex; flex-direction: column; gap: 0.75rem;
