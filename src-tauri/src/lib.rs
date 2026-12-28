@@ -176,14 +176,14 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::setup::get_setup_status,
             commands::setup::check_binaries_ready,
-            commands::setup::download_required_binaries,
+            commands::setup::get_setup_overview,
+            commands::setup::install_component,
+            commands::setup::download_chat_model,
+            commands::setup::cancel_download,
+            commands::setup::discard_model_download,
             commands::setup::verify_platform_artifacts,
-            commands::setup::get_artifact_catalog,
             commands::setup::check_system_deps,
-            commands::setup::install_vcredist,
-            #[cfg(debug_assertions)] commands::setup::open_llama_diagnostic,
             commands::setup::pick_model_file,
-            commands::setup::download_required_models,
             commands::voice::download_curated_voice,
             commands::voice::list_curated_voices,
             commands::voice::get_tts_voice,
@@ -345,20 +345,9 @@ pub fn binaries_dir() -> PathBuf {
 }
 
 /// Platform-specific AppData path for release binaries.
-/// Mirrors the path Tauri uses for its own app data (same identifier).
 #[cfg(not(debug_assertions))]
 fn release_binaries_dir() -> PathBuf {
-    #[cfg(target_os = "windows")]
-    let base = std::env::var("APPDATA").map(PathBuf::from).unwrap_or_default();
-    #[cfg(target_os = "macos")]
-    let base = std::env::var("HOME")
-        .map(|h| PathBuf::from(h).join("Library/Application Support"))
-        .unwrap_or_default();
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let base = std::env::var("HOME")
-        .map(|h| PathBuf::from(h).join(".local/share"))
-        .unwrap_or_default();
-    base.join("com.proactive.agent").join("binaries")
+    platform::paths::release_binaries_dir()
 }
 
 #[cfg(debug_assertions)]

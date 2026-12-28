@@ -1,0 +1,140 @@
+/* Setup Wizard, Setup repair and the requirements banner. Fits 480px. */
+
+.setup-screen {
+  height: 100%;
+  overflow: auto;
+  display: flex;
+  padding: 12px;
+  background: var(--bg);
+}
+
+.setup-panel {
+  width: 100%;
+  max-width: 480px;
+  /* Centres when there is room, and still scrolls from the top when not. */
+  margin: auto;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.setup-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 16px;
+  border-bottom: 1px solid var(--border);
+}
+.setup-header h1 { font-size: 16px; }
+
+.setup-body { padding: 16px; }
+
+.setup-footer {
+  padding: 10px 16px;
+  border-top: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+
+.setup-step,
+.setup-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.setup-list { list-style: none; }
+
+.setup-text { font-size: 13px; }
+.setup-muted { color: var(--text-muted); font-size: 12px; }
+.setup-warning { color: var(--pro-border); font-size: 12px; }
+.setup-error {
+  color: var(--error);
+  font-size: 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--error);
+  border-radius: var(--radius);
+  overflow-wrap: anywhere;
+}
+
+.setup-card,
+.setup-requirements {
+  padding: 10px 12px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.setup-card.is-ready { border-color: var(--success); }
+.setup-card.is-selected { border-color: var(--accent); }
+
+.setup-card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.setup-card-title { flex: 1; min-width: 0; font-weight: 600; }
+.setup-card-size { font-size: 12px; color: var(--text-muted); white-space: nowrap; }
+
+.setup-badge {
+  margin-left: 8px;
+  padding: 1px 6px;
+  font-size: 10px;
+  font-weight: 400;
+  color: var(--accent);
+  border: 1px solid var(--accent);
+  border-radius: var(--radius);
+  white-space: nowrap;
+}
+
+.setup-progress { margin-top: 6px; font-size: 11px; color: var(--text-muted); }
+.setup-progress progress {
+  display: block;
+  width: 100%;
+  height: 6px;
+  accent-color: var(--accent);
+}
+
+.setup-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.setup-own-file {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+button.setup-link {
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--accent);
+  text-decoration: underline;
+}
+
+.setup-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 14px;
+  border-bottom: 1px solid var(--error);
+  font-size: 12px;
+  flex-shrink: 0;
+}
+.setup-banner span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+
+.setup-modal {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  overflow: auto;
+  padding: 12px;
+  background: rgba(0, 0, 0, 0.75);
+  z-index: 200;
+}

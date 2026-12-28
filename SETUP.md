@@ -1,147 +1,76 @@
-# Setup Guide
-
-Preferred toolchain: **Deno 2+**. Node 20+ still works via `package.json` scripts.
+# Setup guide (developers)
 
 ## Prerequisites
 
-| Tool | Version | Notes |
-|------|---------|-------|
-| Rust | stable 1.77+ | [rustup](https://rustup.rs/) |
-| Deno | 2+ | Preferred — [deno.com](https://deno.com/) |
-| Node | 20+ | Optional if using Deno |
-| protoc | any | Needed by LanceDB (`winget` / `pacman` / `brew`) |
-| ffmpeg | any | Linux Parakeet STT only (`pacman -S ffmpeg`) |
-| uv | any | Linux Parakeet STT only ([astral.sh/uv](https://docs.astral.sh/uv/)) |
-| WebView | OS-specific | WebKitGTK 4.1 (Linux), WebView2 (Windows) — see [Tauri prerequisites](https://tauri.app/start/prerequisites/) |
+- Rust (current stable) and Deno 2. npm also works for the JavaScript tasks.
+- [Tauri's system packages](https://tauri.app/start/prerequisites/). For Arch:
+  `webkit2gtk-4.1 base-devel librsvg libayatana-appindicator alsa-lib`.
+  The Debian/Ubuntu list is in [.github/workflows/ci.yml](.github/workflows/ci.yml).
+- A Vulkan driver to run the chat model on the GPU. Without one it runs on the CPU.
 
----
-
-## First-time setup
-
-### 1. Cargo config (required — LanceDB needs protoc)
-
-```bash
-cp src-tauri/.cargo/config.toml.example src-tauri/.cargo/config.toml
-# Edit config.toml — set PROTOC to the full path of protoc
-```
-
-### 2. Install JS deps + download sidecars / models
+## Install the runtimes
 
 ```bash
 deno install
-deno task setup              # OS-detecting
-# or explicitly:
-#   deno task setup:linux
-#   deno task setup:mac
-#   deno task setup:windows
+deno task setup
 ```
 
-`deno task setup` (Linux) downloads:
+This builds and runs `setup_artifacts`, which uses the same pinned versions,
+checksums and installer as the in-app Setup Wizard. It installs llama.cpp, Piper,
+ONNX Runtime, the embedding model, the Parakeet speech model and the default
+voice. Run it again after pulling: only missing or outdated parts are downloaded.
 
-- `llama-server` (Vulkan-capable build + shared libs)
-- `piper` + voice model + `espeak-ng-data`
-- `nomic-embed-text-v1.5.Q8_0.gguf`
-- Parakeet STT managed installer → launcher at
-  `binaries/parakeet/parakeet-server-x86_64-unknown-linux-gnu`
-  (venv + models under `.cache/parakeet-tdt/`)
-
-Windows setup fetches llama + piper + models; Parakeet still needs a frozen sidecar
-when you want mic input there.
-
-Node equivalent: `npm install && npm run setup`.
-
-### 3. Add a chat model
-
-Drop any `.gguf` chat model into `models/`. Examples for ~16 GB VRAM:
-
-| Model | Size | Quality |
-|-------|------|---------|
-| Qwen2.5-14B-Instruct-Q8_0.gguf | ~15 GB | excellent |
-| Qwen3-8B Q5_K_M (or similar) | ~5–6 GB | good, lighter |
-| Mistral-7B-Instruct-v0.3.Q8_0.gguf | ~8 GB | fast |
-
-Sources: [Hugging Face](https://huggingface.co/models?library=gguf),
-[LM Studio model library](https://lmstudio.ai/models).
-
-### 4. Run
+Chat models are large and are not downloaded unless you ask:
 
 ```bash
-deno task tauri dev          # or: npm run tauri -- dev
+bash scripts/fetch-sidecars-linux.sh --list-chat-models
+bash scripts/fetch-sidecars-linux.sh --chat-model <id>
 ```
 
-On launch the app:
+`--binaries-dir` and `--models-dir` install somewhere else.
 
-1. Spawns llama (embed), Parakeet STT (if the sidecar/launcher is present), and loads Piper on demand
-2. Opens LanceDB under `data/memory/` (dev) or the OS app-data memory path (release)
-3. Opens the UI — pick/load a chat model on the **Models** tab if needed
+## Run, test, package
 
-Parakeet on Linux starts with the app (no second terminal). First cold start can take a few
-seconds while the ONNX model loads; the mic waits briefly for `/healthz` before failing.
-
-Manual STT foreground (debug): `deno task parakeet:linux`.
-
----
-
-## Selecting a chat model
-
-1. Open the **models** tab
-2. Your `.gguf` files appear automatically
-3. Click **load** — hot-swapped without restarting the app
-
-First load can take 10–30 seconds while llama-server maps the GGUF into VRAM.
-The Sidecar Health panel turns green when chat inference is ready.
-
----
-
-## Directory layout after setup
-
-```
-proactive-agent/
-├── binaries/
-│   ├── llama/            llama-server + Vulkan / DLL deps
-│   ├── parakeet/         launcher (Linux) or frozen exe (Windows) + models/
-│   └── piper/            piper + espeak-ng-data + ORT libs
-├── .cache/parakeet-tdt/  Linux only — Python venv + HF cache (from setup)
-├── models/
-│   ├── your-chat-model.gguf
-│   ├── nomic-embed-text-v1.5.Q8_0.gguf
-│   └── tts/              Piper voice onnx + json
-└── data/
-    └── memory/           LanceDB (created on first run in dev)
+```bash
+deno task tauri dev
+cd src-tauri && cargo test
+deno test -A src/
+deno task tauri build      # packages under src-tauri/target/release/bundle/
 ```
 
----
+On Linux this builds a `.deb` and an `.rpm`. For an AppImage run
+`NO_STRIP=true deno task tauri build --bundles appimage`: without `NO_STRIP`,
+linuxdeploy fails on distributions with newer system libraries (Arch, for one).
 
-## Ports
+Packages contain the app only. An installed app downloads its parts through the
+Setup Wizard into its data directory.
 
-| Sidecar | Default port | Purpose |
-|---------|-------------|---------|
-| llama-server (chat) | 18080 | LLM inference |
-| llama-server (embed) | 18081 | nomic-embed-text embeddings |
-| Parakeet STT | 5092 | Speech-to-text (HTTP; eliminated by future `ort` migration) |
+## Where files live
 
-Piper is **not** a long-running server — one subprocess per utterance.
+| | Development build | Release build (Linux) |
+|--|--|--|
+| Runtimes, speech model | `binaries/` | `$XDG_DATA_HOME/com.proactive.agent/binaries/` |
+| Chat, embedding, voice models | `models/` | `$XDG_DATA_HOME/com.proactive.agent/models/` |
+| Memory database | `data/memory/memory.sqlite3` | `$XDG_DATA_HOME/com.proactive.agent/memory/memory.sqlite3` |
+| Settings | `$XDG_CONFIG_HOME/com.proactive.agent/config.json` | same |
 
-Defaults live in `AppConfig` (`src-tauri/src/config.rs`). Override via the config file.
+`XDG_DATA_HOME` defaults to `~/.local/share` and `XDG_CONFIG_HOME` to `~/.config`.
+To try the app without touching your real settings, set both to temporary
+directories.
 
-Port range **18080+** avoids LM Studio and other tools on `8080`.
+Deleting `config.json` resets the settings.
 
----
+## Changing a pinned version
+
+Edit `src-tauri/src/platform/pins.rs` (runtimes, speech, embedding, voices) or
+`src-tauri/src/setup/chat_model_list.rs` (chat models). Change the version, URL,
+SHA-256 and size together. Setup repair then offers the update.
 
 ## Troubleshooting
 
-**Parakeet / STT red or mic banner about port 5092** — Launcher missing or crash on start.
-On Linux re-run `deno task setup` (or `deno task parakeet:linux`). In **Debug → Event Log**,
-look for `[ADAPTER] Parakeet STT …`. The Linux launcher is a small shell script; it must
-be executable and discoverable by `find_sidecar`.
-
-**Sidecar shows red** — Binary missing or exited. Check Event Log `[ADAPTER]` lines.
-
-**`cargo check` fails with "protoc not found"** — Step 1.
-
-**LanceDB fails to open** — Delete the `data/` directory (dev) and restart.
-
-**llama-server exits immediately** — Wrong model path or insufficient VRAM. Check Event Log.
-
-**Linux STT works manually but not from the app** — Restart `deno task tauri` after
-setup so it can spawn the refreshed launcher; ensure nothing else is bound to `:5092`.
+- **The chat engine can't start.** Open Setup repair. To see the error directly,
+  run `binaries/llama/llama-server-x86_64-unknown-linux-gnu --version`.
+- **Replies are very slow.** Check that a Vulkan driver is installed and that the
+  model fits in your graphics memory.
+- **Voice typing is off after downloading it.** Restart the app; the speech engine
+  is loaded at start.

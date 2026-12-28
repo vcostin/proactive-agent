@@ -1,7 +1,5 @@
-//! System prerequisite detection: detect + suggest (no package-manager automation).
-//!
-//! Windows VCRedist `install_vcredist` remains an explicit narrow exception —
-//! see `install_helper_exception` on that row — not the default policy.
+//! System prerequisite detection: detect and suggest. The app never installs
+//! system packages or runtimes itself.
 
 use serde::Serialize;
 
@@ -15,8 +13,6 @@ pub struct PrerequisiteCheck {
     pub guidance: Option<String>,
     /// True when this row is only meaningful on the current platform.
     pub applicable: bool,
-    /// Non-empty when this row still offers an install helper (documented exception).
-    pub install_helper_exception: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -52,28 +48,23 @@ pub fn evaluate_prerequisites(input: &PrerequisiteInputs) -> PrerequisiteReport 
     // Visual C++ — Windows only
     let vcredist_applicable = input.platform == "windows";
     if vcredist_applicable {
-        let (status, guidance) = if input.vcredist_present && input.llama_server_ok {
-            (PrerequisiteStatus::Ok, None)
-        } else if input.vcredist_present && !input.llama_server_ok {
-            (
+        const PAGE: &str =
+            "https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist";
+        let (status, guidance) = match (input.vcredist_present, input.llama_server_ok) {
+            (true, true) => (PrerequisiteStatus::Ok, None),
+            (true, false) => (
                 PrerequisiteStatus::Degraded,
-                Some(
-                    "Visual C++ Runtime is present but llama-server still fails to start. \
-                     Update VCRedist 2022 x64 from Microsoft, or use the optional in-app helper \
-                     (documented exception to detect+suggest)."
-                        .into(),
-                ),
-            )
-        } else {
-            (
+                Some(format!(
+                    "Installed, but the chat engine still does not start. Install the latest \
+                     x64 version from Microsoft: {PAGE}"
+                )),
+            ),
+            (false, _) => (
                 PrerequisiteStatus::Missing,
-                Some(
-                    "Install Visual C++ Redistributable 2022 x64 from \
-                     https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist \
-                     (or use the optional in-app helper — documented exception)."
-                        .into(),
-                ),
-            )
+                Some(format!(
+                    "Install the Visual C++ Redistributable (x64) from Microsoft: {PAGE}"
+                )),
+            ),
         };
         checks.push(PrerequisiteCheck {
             id: "vcredist".into(),
@@ -81,11 +72,6 @@ pub fn evaluate_prerequisites(input: &PrerequisiteInputs) -> PrerequisiteReport 
             status,
             guidance,
             applicable: true,
-            install_helper_exception: Some(
-                "install_vcredist downloads and silently runs the Microsoft VCRedist installer. \
-                 Prefer detect+suggest; helper retained temporarily for Windows Guest path."
-                    .into(),
-            ),
         });
     }
 
@@ -103,8 +89,9 @@ pub fn evaluate_prerequisites(input: &PrerequisiteInputs) -> PrerequisiteReport 
             "Install or update GPU drivers (AMD / Nvidia / Intel) that include Vulkan support."
         }
         _ => {
-            "Install a Vulkan driver package for your GPU, e.g. mesa-vulkan-drivers, amdvlk, \
-             or the Nvidia proprietary driver. The Setup Wizard will not run a package manager."
+            "Install the Vulkan driver for your graphics card (for example \
+             mesa-vulkan-drivers, vulkan-radeon or the NVIDIA driver) with your package \
+             manager. Without it, replies are much slower."
         }
     };
     checks.push(PrerequisiteCheck {
@@ -121,13 +108,12 @@ pub fn evaluate_prerequisites(input: &PrerequisiteInputs) -> PrerequisiteReport 
             Some(gpu_guidance.into())
         },
         applicable: true,
-        install_helper_exception: None,
     });
 
     // llama-server smoke test
     checks.push(PrerequisiteCheck {
         id: "llama_server".into(),
-        label: "llama-server binary".into(),
+        label: "Chat engine".into(),
         status: if input.llama_server_ok {
             PrerequisiteStatus::Ok
         } else {
@@ -137,12 +123,11 @@ pub fn evaluate_prerequisites(input: &PrerequisiteInputs) -> PrerequisiteReport 
             None
         } else {
             Some(format!(
-                "{}. Open Setup repair to re-download app-managed artifacts if the binary is missing.",
+                "{}. Download the chat engine again from Setup repair.",
                 input.llama_server_msg
             ))
         },
         applicable: true,
-        install_helper_exception: None,
     });
 
     PrerequisiteReport {
@@ -233,7 +218,6 @@ mod tests {
             .as_ref()
             .unwrap()
             .contains("mesa-vulkan-drivers"));
-        assert!(vulkan.install_helper_exception.is_none());
     }
 
     #[test]
@@ -248,7 +232,7 @@ mod tests {
         let vc = report.checks.iter().find(|c| c.id == "vcredist").unwrap();
         assert_eq!(vc.status, PrerequisiteStatus::Missing);
         assert!(vc.guidance.is_some());
-        assert!(vc.install_helper_exception.is_some());
+        assert!(vc.guidance.as_ref().unwrap().contains("learn.microsoft.com"));
     }
 
     #[test]

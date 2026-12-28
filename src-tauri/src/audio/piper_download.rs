@@ -86,7 +86,7 @@ impl VoiceFileFetcher for HttpVoiceFileFetcher {
         }
         file.sync_all()
             .map_err(|e| format!("sync {}: {e}", dest.display()))?;
-        Ok(())
+        crate::setup::voices::verify_voice_download(url, dest)
     }
 }
 
