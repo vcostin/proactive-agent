@@ -259,7 +259,7 @@ fn detect_vulkan() -> bool {
                 }
             }
         }
-        return false;
+        false
     }
     #[cfg(target_os = "macos")]
     {
