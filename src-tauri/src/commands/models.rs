@@ -1,6 +1,7 @@
 use super::*;
 use std::path::{Path, PathBuf};
 
+use crate::constants::RETIRED_EMBED_MODEL_FILES;
 use crate::sidecars::{ChatLaunch, MIN_CONTEXT};
 
 fn save_config(config: &crate::config::AppConfig, app_handle: &tauri::AppHandle) -> CmdResult<()> {
@@ -70,7 +71,7 @@ pub async fn list_models(config: State<'_, SharedConfig>) -> CmdResult<Vec<Model
     chat_models(&cfg.models_dir, &cfg.embed_model_file, &cfg.chat_model)
 }
 
-/// The `.gguf` files in `models_dir` except the embedding model, plus the active model
+/// The `.gguf` files in `models_dir` except embedding models, plus the active model
 /// wherever it is.
 fn chat_models(models_dir: &Path, embed_file: &str, active: &str) -> CmdResult<Vec<ModelInfo>> {
     let mut paths = Vec::new();
@@ -79,7 +80,8 @@ fn chat_models(models_dir: &Path, embed_file: &str, active: &str) -> CmdResult<V
         for entry in std::fs::read_dir(&dir).map_err(|e| format!("cannot read models dir: {e}"))?.flatten() {
             let path = entry.path();
             let is_model = path.extension().is_some_and(|e| e == "gguf") && path.is_file();
-            if is_model && path.file_name().is_some_and(|n| n != embed_file) {
+            let embeds = |n: &str| n == embed_file || RETIRED_EMBED_MODEL_FILES.contains(&n);
+            if is_model && !path.file_name().and_then(|n| n.to_str()).is_some_and(embeds) {
                 paths.push(path);
             }
         }

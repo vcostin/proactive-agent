@@ -1,8 +1,9 @@
 use chrono::{DateTime, Utc};
+use regex::Regex;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use tauri::Emitter;
 
 // ── Sidecar health ────────────────────────────────────────────────────────────
@@ -24,9 +25,9 @@ pub struct ModelInfo {
     pub filename: String,
     /// Absolute path, as `swap_model` expects it.
     pub path: String,
-    /// Parsed from filename: Q4_K_M, Q5_K_S, etc.
+    /// Parsed from filename: Q4_K_M, IQ3_XXS, etc. Empty if unknown.
     pub quant_type: String,
-    /// Parsed from filename: 7B, 13B, 70B, etc.
+    /// Parsed from filename: 8B, E4B, 300M, etc. Empty if unknown.
     pub param_count: String,
     pub file_size_bytes: u64,
     pub last_modified: DateTime<Utc>,
@@ -48,23 +49,17 @@ impl ModelInfo {
         }
     }
 
-    /// Best-effort parse of quant and param count from a GGUF filename.
+    /// Quantization and size as far as the file name tells them, otherwise empty.
     pub fn parse_filename(filename: &str) -> (String, String) {
+        static QUANT: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?:^|[-_.])(I?Q\d(?:_(?:K|\d|XXS|XS|S|M|L|XL|NL))*|BF16|F16|F32)(?:[-_.]|$)").expect("static regex")
+        });
+        // "8B", "0.6B", "300M", and "E4B" for models that need as much memory as a 4B one.
+        static PARAMS: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?:^|[-_.])(E?\d+(?:\.\d+)?[BM])(?:[-_.]|$)").expect("static regex"));
         let upper = filename.to_uppercase();
-
-        let quant = ["Q8_0", "Q6_K", "Q5_K_M", "Q5_K_S", "Q4_K_M", "Q4_K_S", "Q4_0", "Q3_K_M"]
-            .iter()
-            .find(|&&q| upper.contains(q))
-            .map(|&q| q.to_string())
-            .unwrap_or_else(|| "UNKNOWN".to_string());
-
-        let param = ["405B", "236B", "70B", "34B", "13B", "8B", "7B", "3B", "1B"]
-            .iter()
-            .find(|&&p| upper.contains(p))
-            .map(|&p| p.to_string())
-            .unwrap_or_else(|| "?B".to_string());
-
-        (quant, param)
+        let first = |re: &Regex| re.captures(&upper).map(|c| c[1].to_string()).unwrap_or_default();
+        (first(&QUANT), first(&PARAMS))
     }
 }
 
@@ -327,6 +322,25 @@ pub async fn run_monitor_loop(
                     "status_code": status_code,
                 }),
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_file_names_tell_size_and_quantization() {
+        for (name, quant, params) in [
+            ("Qwen3.8-27B-UD-IQ3_XXS.gguf", "IQ3_XXS", "27B"),
+            ("Qwen3-8B-Q5_K_M.gguf", "Q5_K_M", "8B"),
+            ("gemma-4-12b-it-qat-q4_0.gguf", "Q4_0", "12B"),
+            ("gemma-4-E4B_q4_0-it.gguf", "Q4_0", "E4B"),
+            ("embeddinggemma-300M-Q8_0.gguf", "Q8_0", "300M"),
+            ("my-model.gguf", "", ""),
+        ] {
+            assert_eq!(ModelInfo::parse_filename(name), (quant.into(), params.into()), "{name}");
         }
     }
 }

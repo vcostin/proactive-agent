@@ -39,7 +39,7 @@ An OS- or toolchain-level requirement the app does not install (e.g. WebView/Web
 _Avoid_: dependency, sidecar
 
 **Setup repair**:
-Re-opening the Setup Wizard after a prior successful setup to re-check prerequisites and app-managed artifacts and fix what’s missing or broken, without wiping memory or unrelated config. Memory wipe stays a separate user action (e.g. chat `RESET`), not a wizard default. Host STT soft-failures (artifacts present but engine load fails) must remain repairable here and must surface maximum Host-debuggable diagnostics for follow-up Host work.
+Re-opening the Setup Wizard after a prior successful setup to re-check prerequisites and app-managed artifacts and fix what’s missing or broken, without wiping memory or unrelated config. Memory wipe stays a separate user action (the erase button in Settings), not a wizard default. Host STT soft-failures (artifacts present but engine load fails) must remain repairable here and must surface maximum Host-debuggable diagnostics for follow-up Host work.
 _Avoid_: full reset (as the default wizard re-entry), first-run only, shipping features through the wizard, silent STT failure
 
 **Developer setup**:

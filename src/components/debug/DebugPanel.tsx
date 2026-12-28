@@ -40,7 +40,7 @@ export function DebugPanel() {
         {error && <span className="error-text">{error}</span>}
         {model && (
           <span className="muted">
-            {basename(model.filename)} · {model.quant_type} · {model.param_count}
+            {[basename(model.filename), model.quant_type, model.param_count].filter(Boolean).join(' · ')}
           </span>
         )}
       </div>

@@ -43,7 +43,9 @@ React UI ──invoke / events── Rust back end ──HTTP──► llama-ser
 Every turn is stored with its role (`user`, `assistant` or `proactive`) and time.
 Short facts about the user are distilled from the conversation. Recall combines
 embedding similarity with keyword search and returns nothing when nothing is
-relevant enough.
+relevant enough. Facts that do not match the message are still given to the model as
+far as there is room, because whether an allergy matters for a dinner invitation is
+for the model to judge.
 
 **Keep the role on every stored and recalled turn.** When recalled text was
 injected without labels, the model lost track of who had said what and started
