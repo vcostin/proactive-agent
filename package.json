@@ -11,8 +11,7 @@
     "setup": "deno run -A scripts/setup.ts",
     "setup:linux": "bash scripts/fetch-sidecars-linux.sh",
     "setup:mac": "bash scripts/fetch-sidecars-macos.sh",
-    "setup:windows": "pwsh -File scripts/fetch-sidecars-windows.ps1",
-    "parakeet:linux": "bash scripts/run-parakeet-linux.sh"
+    "setup:windows": "pwsh -File scripts/fetch-sidecars-windows.ps1"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",

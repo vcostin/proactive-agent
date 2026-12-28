@@ -46,7 +46,6 @@ export interface PrerequisiteCheck {
   status: 'ok' | 'missing' | 'degraded' | 'not_applicable';
   guidance: string | null;
   applicable: boolean;
-  install_helper_exception: string | null;
 }
 
 export interface SystemDeps {
