@@ -33,6 +33,8 @@ pub type SharedPiperSpeak =
     Arc<audio::PiperSpeak<audio::PiperPlayEngine, audio::DebugEventSpeakLog>>;
 /// PIDs of all spawned sidecar processes — killed on app exit so DLLs are released.
 pub type SharedProcessPids = Arc<std::sync::Mutex<Vec<u32>>>;
+/// Set, under the PID lock, once the app is stopping: nothing may be spawned after that.
+static SHUTTING_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Live microphone energy (RMS as f32 bits) — updated by the capture thread, read by UI.
 pub type SharedAudioEnergy = Arc<std::sync::atomic::AtomicU32>;
 /// In-process Host STT engine. `None` = soft-fail / not ready (Core agent still up).
@@ -233,6 +235,7 @@ fn kill_all_sidecars(app_handle: &tauri::AppHandle) {
 
     if let Some(pids) = app_handle.try_state::<SharedProcessPids>() {
         if let Ok(list) = pids.inner().lock() {
+            SHUTTING_DOWN.store(true, std::sync::atomic::Ordering::SeqCst);
             for &pid in list.iter() {
                 if pid == 0 || !seen.insert(pid) {
                     continue;
@@ -475,6 +478,21 @@ fn make_cmd(binary: &PathBuf, bin_dir: &PathBuf) -> tokio::process::Command {
     cmd
 }
 
+/// Spawn and register in one step, so that a sidecar cannot slip past `kill_all_sidecars`
+/// and outlive the app.
+fn spawn_tracked(
+    cmd: &mut tokio::process::Command,
+    pids: &SharedProcessPids,
+) -> std::io::Result<tokio::process::Child> {
+    let mut list = pids.lock().unwrap_or_else(|e| e.into_inner());
+    if SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(std::io::Error::other("the app is quitting"));
+    }
+    let child = cmd.spawn()?;
+    list.extend(child.id());
+    Ok(child)
+}
+
 pub fn start_chat_server(
     model_path: String,
     port: u16,
@@ -506,22 +524,20 @@ pub fn start_chat_server(
         monitor::push_event(&event_log, "[ADAPTER]",
             format!("llama (chat) launching → {}", binary.display()));
 
-        let spawn_result = make_cmd(&binary, &dll_dir)
-            .args(["--model", &model_path,
+        let mut cmd = make_cmd(&binary, &dll_dir);
+        cmd.args(["--model", &model_path,
                    "--port", &port.to_string(),
                    "--host", SIDECAR_HOST,
                    "--ctx-size", "4096",
                    "-ngl", "999",
-                   "--alias", "llama-chat"])
-            .spawn();
+                   "--alias", "llama-chat"]);
+        let spawn_result = spawn_tracked(&mut cmd, &pids);
 
         match spawn_result {
             Ok(mut child) => {
                 let pid = child.id().unwrap_or(0);
                 monitor::push_event(&event_log, "[ADAPTER]",
                     format!("llama (chat) started (pid {pid})"));
-                // Register PID for graceful shutdown
-                if let Ok(mut list) = pids.lock() { list.push(pid); }
                 let stderr = child.stderr.take();
                 let stdout = child.stdout.take();
                 { *chat_child.lock().await = Some(child); }
@@ -618,15 +634,13 @@ fn spawn_direct(
         monitor::push_event(&event_log, "[ADAPTER]",
             format!("{display_name} launching → {}", binary.display()));
 
-        let spawn_result = make_cmd(&binary, &dll_dir).args(&args).spawn();
+        let spawn_result = spawn_tracked(make_cmd(&binary, &dll_dir).args(&args), &pids);
 
         match spawn_result {
             Ok(mut child) => {
                 let pid = child.id().unwrap_or(0);
                 monitor::push_event(&event_log, "[ADAPTER]",
                     format!("{display_name} started (pid {pid})"));
-                // Register for graceful shutdown
-                if let Ok(mut list) = pids.lock() { list.push(pid); }
                 let stderr = child.stderr.take();
                 let stdout = child.stdout.take();
 
