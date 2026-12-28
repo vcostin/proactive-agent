@@ -23,7 +23,7 @@ pub struct AppConfig {
 
     /// Logical name passed to the embeddings API — never changed.
     pub embed_model: String,
-    /// Filename of the nomic-embed-text GGUF inside models_dir.
+    /// Filename of the embedding model inside models_dir.
     pub embed_model_file: String,
 
     pub persona_prompt: String,
@@ -152,7 +152,11 @@ impl AppConfig {
                 merged[key.as_str()] = previous;
             }
         }
-        serde_json::from_value(merged).unwrap_or(defaults)
+        let mut cfg: Self = serde_json::from_value(merged).unwrap_or(defaults);
+        if crate::constants::RETIRED_EMBED_MODEL_FILES.contains(&cfg.embed_model_file.as_str()) {
+            cfg.embed_model_file = crate::constants::EMBED_MODEL_FILE.to_string();
+        }
+        cfg
     }
 
     pub fn save(&self, config_path: &std::path::Path) -> anyhow::Result<()> {
@@ -237,6 +241,7 @@ mod tests {
 
         let cfg = AppConfig::load(&path, PathBuf::from("/tmp/pa-data"));
         assert_eq!(cfg.tts_voice_id, "en_US-lessac-medium");
+        assert_eq!(cfg.embed_model_file, crate::constants::EMBED_MODEL_FILE, "retired embedder is replaced");
         let _ = std::fs::remove_file(&path);
     }
 

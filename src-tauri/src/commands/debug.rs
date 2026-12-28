@@ -126,7 +126,7 @@ pub async fn diagnose_chat_server(
         ("/props",   "",                           "GET"),
         ("/v1/models","",                          "GET"),
         ("/tokenize", r#"{"content":"hello"}"#,   "POST"),
-        ("/v1/embeddings", r#"{"input":"hello","model":"nomic-embed-text"}"#, "POST"),
+        ("/v1/embeddings", r#"{"input":"hello","model":"memory-embedder"}"#, "POST"),
         ("/completion",    r#"{"prompt":"hello","n_predict":1}"#, "POST"),
     ] {
         let url = format!("http://{}:{embed_port}{path}", crate::SIDECAR_HOST);

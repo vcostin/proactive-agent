@@ -40,15 +40,19 @@ React UI ──invoke / events── Rust back end ──HTTP──► llama-ser
 ## Memory
 
 Every turn is stored with its role (`user`, `assistant` or `proactive`) and time.
-Short facts about the user are distilled from the conversation. Recall returns the
-closest facts and turns by cosine similarity.
+Short facts about the user are distilled from the conversation. Recall combines
+embedding similarity with keyword search and returns nothing when nothing is
+relevant enough.
 
 **Keep the role on every stored and recalled turn.** When recalled text was
 injected without labels, the model lost track of who had said what and started
 answering as the user.
 
-The embedding model (`nomic-embed-text`, 768 dimensions) is fixed. Changing it
-means embedding everything again.
+The embedding model is EmbeddingGemma 300M, on the CPU. It replaced
+nomic-embed-text because it finds clearly more in Romanian and Russian. Vectors are
+stored with the model's id, and changing the model re-embeds everything in the
+background. Each model needs its own relevance cutoff in `memory::EmbedderProfile`;
+`tests/recall_quality.rs` measures it.
 
 ## Proactivity
 

@@ -19,13 +19,16 @@ pub const STT_SAMPLE_RATE: u32 = 16_000;
 
 // ── Model filenames ───────────────────────────────────────────────────────────
 
-/// Embed model filename inside `models_dir`. Fixed — changing this requires
-/// re-embedding all stored vectors (schema encodes 768-dim).
-pub const EMBED_MODEL_FILE: &str = "nomic-embed-text-v1.5.Q8_0.gguf";
+/// Embed model filename inside `models_dir`. After a change, stored memories are
+/// embedded again in the background (see `memory::EmbedderProfile`).
+pub const EMBED_MODEL_FILE: &str = "embeddinggemma-300M-Q8_0.gguf";
+
+/// Embed models that earlier versions wrote into config.json.
+pub const RETIRED_EMBED_MODEL_FILES: &[&str] = &["nomic-embed-text-v1.5.Q8_0.gguf"];
 
 /// Embed model alias sent to llama-server via --alias. Must match the
 /// string used in embedding HTTP requests.
-pub const EMBED_MODEL_ALIAS: &str = "nomic-embed-text";
+pub const EMBED_MODEL_ALIAS: &str = "memory-embedder";
 
 /// Default Piper voice id (stable config value; files live under `models/tts/`).
 /// Must stay in sync with [`TTS_MODEL_FILE`]’s stem.

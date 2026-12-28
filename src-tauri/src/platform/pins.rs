@@ -92,12 +92,13 @@ pub const ORT_MACOS_ARM64: Pin = Pin {
 
 // ── Models (Hugging Face, pinned by repository revision) ─────────────────────
 
-/// Embedding model. Changing it means re-embedding every stored memory.
+/// Embedding model. Chosen for Romanian and Russian recall as well as English;
+/// measured with `tests/recall_quality.rs`.
 pub const EMBED_MODEL: Pin = Pin {
-    version: "0188c9bf",
-    url: "https://huggingface.co/nomic-ai/nomic-embed-text-v1.5-GGUF/resolve/0188c9bf409793f810680a5a431e7b899c46104c/nomic-embed-text-v1.5.Q8_0.gguf",
-    sha256: "3e24342164b3d94991ba9692fdc0dd08e3fd7362e0aacc396a9a5c54a544c3b7",
-    size: 146146432,
+    version: "0f741b5a",
+    url: "https://huggingface.co/ggml-org/embeddinggemma-300M-GGUF/resolve/0f741b5a6585bd53aeb15cd1372c56f2a0f65e12/embeddinggemma-300M-Q8_0.gguf",
+    sha256: "b5ce9d77a3fc4b3b39ccb5643c36777911cc4eb46a66962eadfa3f5f60490d63",
+    size: 333590944,
 };
 pub const STT_ENCODER: Pin = Pin {
     version: "14bad591",

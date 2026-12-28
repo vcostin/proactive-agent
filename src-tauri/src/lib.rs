@@ -141,12 +141,16 @@ pub fn run() {
             let log_init = event_log.clone();
             tauri::async_runtime::spawn(async move {
                 monitor::emit_debug_event(&handle_init, &log_init, "[ORCHESTRATOR]", "initialising…").await;
+                let model = Arc::new(orchestrator::adapter::LlamaCppAdapter::new(cfg_init.read().await.llama_port));
                 match Orchestrator::new(cfg_init).await {
                     Ok(o) => {
                         proactivity.connect(
                             Arc::new(proactivity::PlainSpeaker(o.memory.clone())),
                             Arc::new(o.memory.clone()),
                         );
+                        let orch = orch_init.clone();
+                        tauri::async_runtime::spawn(memory::run_memory_loop(
+                            o.memory.clone(), model, Arc::new(move || orch.try_lock().is_err()), Default::default()));
                         *orch_init.lock().await = Some(o);
                         monitor::emit_debug_event(&handle_init, &log_init, "[ORCHESTRATOR]", "ready").await;
                         let _ = handle_init.emit("orchestrator_ready", ());
@@ -188,6 +192,8 @@ pub fn run() {
             commands::models::swap_model,
             commands::models::clear_model,
             commands::memory::get_memories,
+            commands::memory::list_facts,
+            commands::memory::forget_fact,
             commands::debug::get_system_status,
             commands::chat::get_last_context,
             commands::proactivity::list_followups,
@@ -573,13 +579,13 @@ fn spawn_sidecars(config: SharedConfig, event_log: SharedEventLog, chat_child: S
         }
 
         spawn_direct("llama-server", "llama (embed)",
-            vec!["--model".into(), embed_path,
-                 "--port".into(), embed_port.to_string(),
-                 "--host".into(), SIDECAR_HOST.into(),
-                 "--ctx-size".into(), "512".into(),
-                 "-ngl".into(), "999".into(),
-                 "--embedding".into(),
-                 "--alias".into(), "nomic-embed-text".into()],
+            [
+                "--model", &embed_path, "--port", &embed_port.to_string(), "--host", SIDECAR_HOST,
+                // CPU only: the graphics card belongs to the chat model.
+                "--embedding", "--device", "none", "--threads", "4", "--parallel", "1",
+                "--ctx-size", "2048", "--batch-size", "2048", "--ubatch-size", "2048",
+                "--alias", constants::EMBED_MODEL_ALIAS,
+            ].map(String::from).to_vec(),
             event_log.clone(), pids.clone());
 
         // Host STT is in-process ort — no Parakeet HTTP sidecar.
