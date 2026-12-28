@@ -99,6 +99,10 @@ const OLD_DEFAULT_PERSONA: &str = concat!(
     "- Following up on an unresolved question",
 );
 
+/// Room for the instructions, the tools, memories and a good stretch of conversation.
+const DEFAULT_CONTEXT: usize = 8192;
+const OLD_DEFAULT_CONTEXT: usize = 4096;
+
 fn default_tts_voice_id() -> String {
     crate::constants::TTS_DEFAULT_VOICE_ID.to_string()
 }
@@ -128,7 +132,7 @@ impl AppConfig {
             embed_model: crate::constants::EMBED_MODEL_ALIAS.to_string(),
             embed_model_file: crate::constants::EMBED_MODEL_FILE.to_string(),
             persona_prompt: DEFAULT_PERSONA.to_string(),
-            context_window_tokens: 4096,
+            context_window_tokens: DEFAULT_CONTEXT,
             top_k_episodic: 5,
             top_k_semantic: 5,
             recent_turns_window: 10,
@@ -155,6 +159,8 @@ impl AppConfig {
             }
         };
         let mut merged = serde_json::to_value(&defaults).expect("config always serialises");
+        // Written before the instructions and tools took up part of the context.
+        let old_format = !saved.contains_key("proactivity");
         for (key, value) in saved {
             let previous = std::mem::replace(&mut merged[key.as_str()], value);
             if serde_json::from_value::<AppConfig>(merged.clone()).is_err() {
@@ -165,6 +171,9 @@ impl AppConfig {
         let mut cfg: Self = serde_json::from_value(merged).unwrap_or(defaults);
         if cfg.persona_prompt == OLD_DEFAULT_PERSONA {
             cfg.persona_prompt = DEFAULT_PERSONA.to_string();
+        }
+        if old_format && cfg.context_window_tokens == OLD_DEFAULT_CONTEXT {
+            cfg.context_window_tokens = DEFAULT_CONTEXT;
         }
         if crate::constants::RETIRED_EMBED_MODEL_FILES.contains(&cfg.embed_model_file.as_str()) {
             cfg.embed_model_file = crate::constants::EMBED_MODEL_FILE.to_string();
@@ -223,6 +232,21 @@ mod tests {
     fn default_config_uses_lessac_medium_voice_id() {
         let cfg = AppConfig::with_data_dir(PathBuf::from("/tmp/pa-data"));
         assert_eq!(cfg.tts_voice_id, "en_US-lessac-medium");
+    }
+
+    #[test]
+    fn the_old_default_context_is_raised_once_but_a_choice_is_kept() {
+        for (json, want) in [
+            (r#"{"context_window_tokens": 4096}"#, 8192),
+            (r#"{"context_window_tokens": 16384}"#, 16384),
+            (r#"{"context_window_tokens": 4096, "proactivity": {}}"#, 4096),
+        ] {
+            let path = temp_config_path("context");
+            std::fs::write(&path, json).unwrap();
+            let cfg = AppConfig::load(&path, PathBuf::from("/tmp/pa-data"));
+            let _ = std::fs::remove_file(&path);
+            assert_eq!(cfg.context_window_tokens, want, "{json}");
+        }
     }
 
     #[test]

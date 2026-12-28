@@ -81,6 +81,20 @@ impl MemoryStore {
         })
     }
 
+    /// The newest facts that `found` does not hold yet.
+    pub fn other_facts(&self, found: &[Fact], limit: usize) -> Result<Vec<Fact>> {
+        let mut out: Vec<Fact> = Vec::new();
+        for fact in self.list_facts()? {
+            if out.len() == limit {
+                break;
+            }
+            if !found.iter().chain(&out).any(|f| f.id == fact.id || text::nearly_same(&f.text, &fact.text)) {
+                out.push(fact);
+            }
+        }
+        Ok(out)
+    }
+
     /// Everything above the relevance cutoff, best first, one passage per turn or fact.
     fn search(&self, db: &Connection, query: &str, vector: Option<&[f32]>) -> Result<Vec<Hit>> {
         let profile = self.embedding.profile();

@@ -9,7 +9,7 @@ import { RequirementsBanner } from './components/setup/RequirementsBanner';
 import { SetupWizard } from './components/setup/SetupWizard';
 import { useModelState } from './hooks/useModelState.ts';
 import { useVoiceInput } from './hooks/useVoiceInput.ts';
-import { api, subscribe } from './ipc.ts';
+import { api } from './ipc.ts';
 import type { SetupStatus } from './types.ts';
 
 const TABS = [
@@ -25,7 +25,6 @@ type Tab = (typeof TABS)[number][0];
 export default function App() {
   const [setupStatus, setSetupStatus] = useState<SetupStatus | null>(null);
   const [setupError, setSetupError] = useState<string | null>(null);
-  const [initError, setInitError] = useState<string | null>(null);
   const [tab, setTab] = useState<Tab>('chat');
   const [activeModel, setActiveModel] = useState('');
   /** Reopened from Settings: re-checks the installation without clearing anything. */
@@ -52,8 +51,6 @@ export default function App() {
     window.addEventListener('focus', refreshStatus);
     return () => window.removeEventListener('focus', refreshStatus);
   }, [refreshStatus]);
-
-  useEffect(() => subscribe({ init_error: setInitError }).close, []);
 
   if (setupStatus === null) {
     return (
@@ -98,8 +95,6 @@ export default function App() {
         </nav>
         <button type="button" className="quit" onClick={() => setQuitting(true)}>Quit</button>
       </header>
-
-      {initError && <div className="banner warning" role="alert">Could not start: {initError}</div>}
 
       <main>
         {/* The chat stays mounted to keep the draft and scroll position. */}

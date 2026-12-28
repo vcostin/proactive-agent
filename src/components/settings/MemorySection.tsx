@@ -24,6 +24,11 @@ export function MemorySection() {
           {actionError ?? error} <button type="button" onClick={() => void reload()}>Reload</button>
         </p>
       )}
+      {data && data.length > 0 && (
+        <p className="muted small">
+          Forgetting a fact does not delete the message it came from. To delete messages too, erase the whole chat.
+        </p>
+      )}
       {data && data.length === 0 && <p className="muted">Nothing yet. Facts appear here as we talk.</p>}
       <ul className="rows">
         {(data ?? []).map(fact => (

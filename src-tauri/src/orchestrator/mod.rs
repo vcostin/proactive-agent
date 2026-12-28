@@ -43,6 +43,9 @@ const MAX_TOOL_ROUNDS: usize = 4;
 /// Memory helps a reply but must not hold it up when the embed server hangs.
 const RECALL_LIMIT: Duration = Duration::from_secs(3);
 const SAVE_LIMIT: Duration = Duration::from_secs(3);
+/// Facts given to the model although they do not match the message. Whether an allergy matters
+/// for "suggest a dessert" is for the model to see, not for a search.
+const MAX_OTHER_FACTS: usize = 40;
 /// A runaway reply ends here even if the context would allow more.
 const MAX_REPLY_TOKENS: usize = 8192;
 
@@ -373,6 +376,13 @@ impl Agent {
             Some(q) => self.recall(q, cfg.top_k_semantic, cfg.top_k_episodic, &history).await,
             None => Recall::default(),
         };
+        let other_facts = match query {
+            Some(_) => self.memory().other_facts(&recall.facts, MAX_OTHER_FACTS).unwrap_or_else(|e| {
+                eprintln!("[MEMORY] could not read facts: {e:#}");
+                Vec::new()
+            }),
+            None => Vec::new(),
+        };
         let mut followups = self.tools.followups.pending().await;
         followups.retain(|f| hidden.iter().all(|h| h.id != f.id));
         let parts = Parts {
@@ -380,6 +390,7 @@ impl Agent {
             tools: tools::specs(),
             history,
             recall,
+            other_facts,
             followups,
             input: input.to_string(),
         };

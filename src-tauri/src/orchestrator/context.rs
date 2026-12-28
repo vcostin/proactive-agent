@@ -10,7 +10,7 @@ use super::adapter::{Message, ToolSpec};
 use super::clock::{Clock, LocalTime};
 use super::prompt;
 use super::server::ModelServer;
-use crate::memory::{Recall, Role, StoredTurn};
+use crate::memory::{Fact, Recall, Role, StoredTurn};
 use crate::proactivity::Followup;
 
 /// A labelled part of the prompt with its size, for the debug view.
@@ -45,6 +45,8 @@ pub struct Parts {
     pub tools: Vec<ToolSpec>,
     pub history: Vec<StoredTurn>,
     pub recall: Recall,
+    /// Facts that did not match the message. They go in as far as there is room.
+    pub other_facts: Vec<Fact>,
     pub followups: Vec<Followup>,
     /// The user's message, or the app's request when the agent speaks first.
     pub input: String,
@@ -74,10 +76,10 @@ const PER_MESSAGE: usize = 20;
 const MAX_FOLLOWUPS: usize = 8;
 
 pub async fn fit(parts: Parts, limits: Limits, server: &dyn ModelServer, clock: &dyn Clock) -> Result<Prompt> {
-    let Parts { system, tools, mut history, recall, mut followups, input } = parts;
+    let Parts { system, tools, mut history, recall, other_facts, mut followups, input } = parts;
     followups.sort_by_key(|f| f.fire_at);
     let now = prompt::now_block(clock);
-    let mut facts: Vec<String> = recall.facts.iter().map(|f| prompt::fact_line(f, clock)).collect();
+    let mut facts: Vec<String> = recall.facts.iter().chain(&other_facts).map(|f| prompt::fact_line(f, clock)).collect();
     let mut recalled: Vec<String> = recall.turns.iter().map(|t| prompt::recalled_line(t, clock)).collect();
     let pending: Vec<String> =
         followups.iter().take(MAX_FOLLOWUPS).map(|f| prompt::followup_line(f, clock)).collect();
@@ -112,9 +114,13 @@ pub async fn fit(parts: Parts, limits: Limits, server: &dyn ModelServer, clock: 
         let extra = history.len().saturating_sub(limits.keep_turns);
         history.drain(..extra);
         turn_sizes.drain(..extra);
-        // Then memories, least relevant first, whole past messages before distilled facts.
+        // Then memories: facts that did not match the message, then past messages, then the
+        // facts that did match.
         while sum(&fact_sizes) + sum(&recalled_sizes) + sum(&turn_sizes) > budget {
-            if recalled_sizes.pop().is_some() {
+            if fact_sizes.len() > recall.facts.len() {
+                fact_sizes.pop();
+                facts.pop();
+            } else if recalled_sizes.pop().is_some() {
                 recalled.pop();
             } else if fact_sizes.pop().is_some() {
                 facts.pop();

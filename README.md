@@ -28,7 +28,7 @@ can be stopped and resumed, and every file is checked against a pinned SHA-256.
 
 Rough disk space: 1 GB for the parts, plus 5 to 17 GB for a chat model.
 
-To erase the conversation and memories, type `RESET` in the chat and confirm.
+To erase the conversation and memories, use the erase button in Settings.
 
 ## Building it
 

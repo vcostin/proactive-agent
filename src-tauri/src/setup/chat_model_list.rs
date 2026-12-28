@@ -41,7 +41,7 @@ pub const CHAT_MODELS: &[ChatModel] = &[
     ChatModel {
         id: "qwen-3.8-27b-small",
         name: "Qwen 3.8 27B (compact)",
-        description: "A larger model squeezed to fit graphics cards with 16 GB of memory.",
+        description: "A larger model squeezed to fit graphics cards with 16 GB of memory. Knows more, but answers more slowly.",
         file_name: "Qwen3.8-27B-UD-IQ3_XXS.gguf",
         min_gpu_gib: 15,
         recommended: false,

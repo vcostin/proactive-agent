@@ -311,6 +311,31 @@ async fn a_remembered_fact_is_in_later_prompts() {
     assert!(prompt.contains("The user drinks coffee without sugar. (noted "), "{prompt}");
 }
 
+#[tokio::test]
+async fn facts_are_given_even_when_nothing_in_the_message_matches_them() {
+    // Without an embed server, too.
+    let s = setup();
+    s.agent.memory().remember("The user is allergic to peanuts.", "other").await.unwrap();
+    s.send("suggest a dessert").await.unwrap();
+    let prompt = s.model.last_request().messages.pop().unwrap().content;
+    assert!(prompt.contains("allergic to peanuts"), "{prompt}");
+}
+
+#[tokio::test]
+async fn facts_that_do_not_match_make_room_for_those_that_do() {
+    let embed = serve_embeddings().await.unwrap();
+    let s = setup_with(3072, embed.port);
+    s.agent.memory().remember("The user drinks coffee without sugar.", "preference").await.unwrap();
+    for i in 0..30 {
+        let about = format!("Friend{i} of the user studied subject{i} in town{i} and moved away in year{i}.");
+        s.agent.memory().remember(&about, "person").await.unwrap();
+    }
+    s.send("coffee without sugar").await.unwrap();
+    let prompt = s.model.last_request().messages.pop().unwrap().content;
+    assert!(prompt.contains("drinks coffee without sugar"), "{prompt}");
+    assert!((1..30).contains(&prompt.matches("studied").count()), "{prompt}");
+}
+
 // ── There is always an answer ─────────────────────────────────────────────────
 
 #[tokio::test]

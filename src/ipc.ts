@@ -22,8 +22,6 @@ export interface BackendEvents {
   sidecar_health: SidecarHealthEvent;
   download_progress: DownloadProgress;
   debug_event: DebugEvent;
-  orchestrator_ready: null;
-  init_error: string;
 }
 
 export type EventName = keyof BackendEvents;

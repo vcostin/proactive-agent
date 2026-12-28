@@ -145,6 +145,9 @@ const CASES: &[&str] = &[
     "plain question",
     "cancel",
     "preference",
+    "preference, in the end",
+    "uses a fact",
+    "leaves facts out",
     "uses the time",
     "weekday date",
     "due message",
@@ -209,6 +212,26 @@ async fn run_case(case: &str, w: &World) -> Result<()> {
         "preference" => {
             w.say("Just so you know, I'm vegetarian.").await?;
             ensure!(w.agent.memory().fact_count()? == 1, "{} facts saved", w.agent.memory().fact_count()?);
+        }
+        // The model may only claim to have noted it. Then the background distillation has to.
+        "preference, in the end" => {
+            w.say("Just so you know, I'm vegetarian.").await?;
+            w.agent.memory().distill_next(&*w.agent.model(), &(Arc::new(|| false) as _)).await?;
+            let facts = w.agent.memory().list_facts()?;
+            w.note(format!("facts: {:?}", facts.iter().map(|f| &f.text).collect::<Vec<_>>()));
+            ensure!(facts.len() == 1 && facts[0].text.to_lowercase().contains("vegetarian"), "{} facts saved", facts.len());
+        }
+        "uses a fact" | "leaves facts out" => {
+            for fact in ["The user is allergic to peanuts.", "The user's sister is called Ilinca.", "The user works as a nurse in Cluj."] {
+                w.agent.memory().remember(fact, "other").await?;
+            }
+            if case == "uses a fact" {
+                let reply = w.say("A friend is cooking satay skewers for us tonight. Should I bring wine or beer?").await?.to_lowercase();
+                ensure!(reply.contains("peanut") || reply.contains("allerg"), "it did not warn about the allergy");
+            } else {
+                let reply = w.say("Why is the sky blue?").await?.to_lowercase();
+                ensure!(!["peanut", "ilinca", "nurse", "cluj"].iter().any(|x| reply.contains(x)), "it brought up something unrelated");
+            }
         }
         "uses the time" => {
             let reply = w.say("How long until 6 pm today?").await?.to_lowercase();

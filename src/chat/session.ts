@@ -105,9 +105,6 @@ export function createChatSession({ speakEnabled, onVoiceError }: SessionOptions
         },
         voice_transcript: text => send(text, 'voice'),
         voice_error: error => onVoiceError?.(error),
-        orchestrator_ready: () => {
-          if (state.history !== 'ready') void loadHistory();
-        },
       });
       void loadHistory();
     },
