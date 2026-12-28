@@ -144,8 +144,12 @@ pub fn run() {
             let log_init = event_log.clone();
             tauri::async_runtime::spawn(async move {
                 monitor::emit_debug_event(&handle_init, &log_init, "[ORCHESTRATOR]", "initialising…").await;
+                let model = Arc::new(orchestrator::adapter::LlamaCppAdapter::new(cfg_init.read().await.llama_port));
                 match Orchestrator::new(cfg_init).await {
                     Ok(o) => {
+                        let orch = orch_init.clone();
+                        tauri::async_runtime::spawn(memory::run_memory_loop(
+                            o.memory.clone(), model, Arc::new(move || orch.try_lock().is_err()), Default::default()));
                         *orch_init.lock().await = Some(o);
                         monitor::emit_debug_event(&handle_init, &log_init, "[ORCHESTRATOR]", "ready").await;
                         let _ = handle_init.emit("orchestrator_ready", ());
@@ -193,6 +197,8 @@ pub fn run() {
             commands::models::swap_model,
             commands::models::clear_model,
             commands::memory::get_memories,
+            commands::memory::list_facts,
+            commands::memory::forget_fact,
             commands::debug::get_system_status,
             commands::chat::get_last_context,
             commands::proactivity::fire_deferred_now,

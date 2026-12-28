@@ -3,8 +3,15 @@
 //! `MemoryStore` is cheap to clone and internally synchronised, so callers never
 //! need to hold the orchestrator lock to read or write memory.
 
+mod distill;
 pub mod embedding;
+mod import;
+mod recall;
+mod schema;
 mod store;
+mod text;
 
-pub use embedding::{EmbedKind, EmbeddingService};
+pub use distill::{run_memory_loop, ChatBusy, Distilled, MemoryPacing};
+pub use embedding::{EmbedError, EmbedKind, EmbedderProfile, EmbeddingService};
+pub use import::ImportReport;
 pub use store::{Fact, MemoryStore, NewTurn, Recall, Role, StoredTurn};
