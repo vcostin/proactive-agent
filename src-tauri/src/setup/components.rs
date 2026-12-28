@@ -2,7 +2,7 @@
 
 use super::download::{self, DownloadError, Job};
 use super::install::{self, InstallState};
-use crate::platform::{find_artifact, ArtifactDef, LayoutRoots};
+use crate::platform::{find_artifact, ArtifactDef, ArtifactRoot, LayoutRoots};
 
 pub struct Component {
     pub id: &'static str,
@@ -80,13 +80,8 @@ impl Component {
             if state == InstallState::Ready {
                 continue;
             }
-            match def.source.pin() {
-                Some(pin) => {
-                    let started = download::partial_bytes(&roots.resolve(def), pin);
-                    download_bytes += pin.size.saturating_sub(started);
-                }
-                None => downloadable = false,
-            }
+            downloadable &= def.source.pin().is_some();
+            download_bytes += install::remaining_bytes(def, roots);
         }
         let state = if states.contains(&InstallState::Missing) {
             InstallState::Missing
@@ -121,7 +116,20 @@ impl Component {
             .collect();
         let size = |def: &ArtifactDef| def.source.pin().map_or(0, |p| p.size);
         let total: u64 = pending.iter().map(|def| size(def)).sum();
-        download::check_space(&roots.binaries, self.info(catalog, roots).download_bytes)?;
+        // The two roots may be on different disks.
+        for (root, dir) in [
+            (ArtifactRoot::Binaries, &roots.binaries),
+            (ArtifactRoot::Models, &roots.models),
+        ] {
+            let needed = pending
+                .iter()
+                .filter(|def| def.root == root)
+                .map(|def| install::remaining_bytes(def, roots))
+                .sum();
+            if needed > 0 {
+                download::check_space(dir, needed)?;
+            }
+        }
 
         let client = download::client()?;
         let mut done = 0;

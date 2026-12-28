@@ -61,6 +61,27 @@ pub fn install_state(def: &ArtifactDef, roots: &LayoutRoots) -> InstallState {
     }
 }
 
+/// Where the download for `def` lands: the file itself, or the archive next to
+/// the directory it will be unpacked into.
+pub fn download_dest(def: &ArtifactDef, roots: &LayoutRoots) -> PathBuf {
+    match def.source {
+        ArtifactSource::Archive(..) => {
+            let target = roots.install_dir(def);
+            let parent = target.parent().unwrap_or(&roots.binaries);
+            parent.join(format!(".{}.download", def.id))
+        }
+        _ => roots.resolve(def),
+    }
+}
+
+/// Bytes still to be fetched for `def`, allowing for a partial download.
+pub fn remaining_bytes(def: &ArtifactDef, roots: &LayoutRoots) -> u64 {
+    def.source.pin().map_or(0, |pin| {
+        pin.size
+            .saturating_sub(download::partial_bytes(&download_dest(def, roots), pin))
+    })
+}
+
 fn size_of(path: &Path) -> Option<u64> {
     fs::metadata(path).ok().map(|m| m.len())
 }
@@ -90,8 +111,7 @@ pub async fn install(
         }
         ArtifactSource::Archive(pin, layout) => {
             let target = roots.install_dir(def);
-            let parent = target.parent().unwrap_or(&roots.binaries).to_path_buf();
-            let archive = parent.join(format!(".{}.download", def.id));
+            let archive = download_dest(def, roots);
             download::fetch(client, &pin, &archive, job, progress).await?;
 
             let def = *def;

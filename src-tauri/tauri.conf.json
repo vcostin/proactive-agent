@@ -33,6 +33,12 @@
       "icons/icon.ico",
       "icons/icon.icns"
     ],
-    "externalBin": []
+    "externalBin": [],
+    "category": "Utility",
+    "shortDescription": "Local voice assistant with memory and reminders",
+    "linux": {
+      "deb": { "depends": ["libasound2"] },
+      "rpm": { "depends": ["alsa-lib"] }
+    }
   }
 }
