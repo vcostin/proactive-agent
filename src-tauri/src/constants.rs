@@ -66,10 +66,6 @@ pub const ORT_LIB_FILENAME: &str = "libonnxruntime.so";
 
 // ── Timing ────────────────────────────────────────────────────────────────────
 
-/// Milliseconds to wait after killing the old chat server before starting
-/// a new one (lets the OS release the port and file handles).
-pub const CHAT_SERVER_RESTART_DELAY_MS: u64 = 600;
-
 /// Milliseconds to wait after startup before emitting system_deps_checked,
 /// giving the frontend time to mount its event listener.
 pub const DEPS_CHECK_STARTUP_DELAY_MS: u64 = 800;
