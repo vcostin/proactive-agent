@@ -1,6 +1,20 @@
 //! Shared contract between the conversation loop (which schedules follow-ups and
 //! writes proactive messages) and the engine that decides when they are delivered.
 
+//!
+//! Delivery guarantee: a follow-up leaves the durable queue only once its message has
+//! been shown in the chat or as a desktop notification, so a crash can repeat a message
+//! but never lose one. See `engine` for how repeats are kept to the same chat turn.
+
+mod book;
+mod clock;
+pub(crate) mod desktop;
+mod engine;
+mod policy;
+
+pub use clock::{Clock, SystemClock};
+pub use engine::{verbatim, History, Proactivity};
+
 use anyhow::Result;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -71,4 +85,20 @@ pub trait SpeakUp: Send + Sync {
     /// `None` means nothing worth saying. Never `None` for `Occasion::Due`:
     /// fall back to the follow-up's own text when the model cannot be reached.
     async fn speak_up(&self, occasion: Occasion) -> Result<Option<StoredTurn>>;
+}
+
+/// Stand-in for the model: repeats follow-ups word for word and never starts a chat.
+pub struct PlainSpeaker(pub crate::memory::MemoryStore);
+
+#[async_trait]
+impl SpeakUp for PlainSpeaker {
+    async fn speak_up(&self, occasion: Occasion) -> Result<Option<StoredTurn>> {
+        let Occasion::Due(batch) = occasion else { return Ok(None) };
+        let turn = crate::memory::NewTurn {
+            role: crate::memory::Role::Proactive,
+            content: verbatim(&batch, &SystemClock),
+            created_at: Utc::now(),
+        };
+        self.0.record_turn(turn).await.map(Some)
+    }
 }

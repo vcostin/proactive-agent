@@ -99,24 +99,6 @@ impl Default for AudioState {
     }
 }
 
-// ── Scheduler state ───────────────────────────────────────────────────────────
-
-/// A message the LLM deferred for later delivery.
-/// Defined here so both monitor and the scheduler (Phase 3) share the type.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DeferredMessage {
-    pub id: String,
-    pub message: String,
-    pub trigger: String,
-    pub fire_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SchedulerState {
-    pub pending: Vec<DeferredMessage>,
-    pub last_fired: Option<DeferredMessage>,
-}
-
 // ── Top-level status ──────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -125,7 +107,6 @@ pub struct SystemStatus {
     pub active_model: Option<ModelInfo>,
     pub memory: MemoryStats,
     pub audio: AudioState,
-    pub scheduler: SchedulerState,
 }
 
 impl Default for SystemStatus {
@@ -141,7 +122,6 @@ impl Default for SystemStatus {
                 last_embed_latency_ms: 0,
             },
             audio: AudioState::default(),
-            scheduler: SchedulerState { pending: vec![], last_fired: None },
         }
     }
 }

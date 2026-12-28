@@ -3,7 +3,7 @@ use super::*;
 #[tauri::command]
 pub async fn send_message(
     orchestrator: State<'_, SharedOrchestrator>,
-    scheduler: State<'_, SharedScheduler>,
+    proactivity: State<'_, SharedProactivity>,
     app_handle: tauri::AppHandle,
     message: String,
 ) -> CmdResult<String> {
@@ -19,10 +19,9 @@ pub async fn send_message(
     let (response, deferred) =
         orch.send_message(message, &app_handle).await.map_err(to_cmd_err)?;
 
-    if let Some(msg) = deferred {
-        scheduler.lock().await.add(msg.clone());
-        // Emit immediately so the debug scheduler panel updates without waiting
-        let _ = app_handle.emit("scheduler_updated", ());
+    if let Some(new) = deferred {
+        // The model has finished talking by now, so a refusal cannot be corrected.
+        let _ = crate::proactivity::FollowupBook::schedule(&**proactivity, new).await;
     }
 
     Ok(response)

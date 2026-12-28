@@ -24,7 +24,7 @@ pub(crate) use crate::orchestrator::context::AssembledContext;
 pub(crate) use crate::monitor::SharedEventLog;
 pub(crate) use crate::{
     SharedAudioEnergy, SharedChatChild, SharedConfig, SharedOrchestrator, SharedPiperSpeak,
-    SharedProcessPids, SharedScheduler, SharedSttEngine, SharedVoiceSession,
+    SharedProcessPids, SharedProactivity, SharedSttEngine, SharedVoiceSession,
 };
 
 pub(crate) type CmdResult<T> = Result<T, String>;
