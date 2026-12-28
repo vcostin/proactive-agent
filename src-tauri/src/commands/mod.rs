@@ -14,7 +14,6 @@ pub(crate) use std::collections::HashMap;
 pub(crate) use std::sync::Arc;
 
 pub(crate) use chrono::Utc;
-pub(crate) use futures::StreamExt;
 pub(crate) use serde::Serialize;
 pub(crate) use tauri::{Emitter, Manager, State};
 pub(crate) use tauri_plugin_dialog::DialogExt;

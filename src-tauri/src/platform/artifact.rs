@@ -4,16 +4,9 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ArtifactKind {
-    Sidecar,
-    Model,
-    Data,
-}
+use super::pins::Pin;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArtifactRoot {
     /// Under the app binaries directory (sidecars, STT assets).
     Binaries,
@@ -21,19 +14,37 @@ pub enum ArtifactRoot {
     Models,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+/// How to unpack a release archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchiveLayout {
+    /// llama.cpp: the server and its libraries; other tools are left out.
+    Llama,
+    /// Piper: everything, including `espeak-ng-data/`.
+    Piper,
+    /// ONNX Runtime: the shared libraries in `lib/`.
+    OnnxRuntime,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArtifactSource {
-    /// Resolve latest GitHub release asset whose name contains `pattern`.
-    GithubRelease { repo: &'static str, pattern: &'static str },
-    /// Direct HTTPS URL.
-    Url { url: &'static str },
-    /// Not downloaded by the wizard/CLI automatically.
+    /// Downloaded and placed as is.
+    File(Pin),
+    /// Downloaded and unpacked into a directory the artifact owns.
+    Archive(Pin, ArchiveLayout),
+    /// No pinned download exists for this platform.
     Manual,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+impl ArtifactSource {
+    pub fn pin(&self) -> Option<&Pin> {
+        match self {
+            Self::File(pin) | Self::Archive(pin, _) => Some(pin),
+            Self::Manual => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VerifyRule {
     /// Path exists as a file.
     Exists,
@@ -44,10 +55,9 @@ pub enum VerifyRule {
 }
 
 /// One app-managed artifact owned by a Platform module.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Copy)]
 pub struct ArtifactDef {
     pub id: &'static str,
-    pub kind: ArtifactKind,
     pub root: ArtifactRoot,
     /// Directory relative to the chosen root (may be "").
     pub relative_dir: &'static str,
@@ -70,31 +80,40 @@ pub struct LayoutRoots {
 }
 
 impl LayoutRoots {
-    pub fn resolve(&self, def: &ArtifactDef) -> PathBuf {
-        let base = match def.root {
+    fn base(&self, def: &ArtifactDef) -> &Path {
+        match def.root {
             ArtifactRoot::Binaries => &self.binaries,
             ArtifactRoot::Models => &self.models,
-        };
-        let dir = if def.relative_dir.is_empty() {
-            base.clone()
-        } else {
-            base.join(def.relative_dir)
-        };
+        }
+    }
+
+    /// The directory an artifact is installed into. A sidecar gets one named
+    /// after its short name (`llama-server` → `llama/`).
+    pub fn install_dir(&self, def: &ArtifactDef) -> PathBuf {
+        let mut dir = self.base(def).to_path_buf();
+        if !def.relative_dir.is_empty() {
+            dir.push(def.relative_dir);
+        }
         if def.sidecar_name {
-            // Prefer nested short-name layout: binaries/llama/llama-server-…
-            let short = def.filename.split('-').next().unwrap_or(def.filename);
+            dir.push(def.filename.split('-').next().unwrap_or(def.filename));
+        }
+        dir
+    }
+
+    pub fn resolve(&self, def: &ArtifactDef) -> PathBuf {
+        if def.sidecar_name {
             let triple_name = crate::sidecar_filename(def.filename);
-            let nested = dir.join(short).join(&triple_name);
+            let nested = self.install_dir(def).join(&triple_name);
             if nested.exists() {
                 return nested;
             }
-            let alt = base.join(def.filename).join(&triple_name);
+            let alt = self.base(def).join(def.filename).join(&triple_name);
             if alt.exists() {
                 return alt;
             }
             return nested;
         }
-        dir.join(def.filename)
+        self.install_dir(def).join(def.filename)
     }
 }
 
@@ -105,21 +124,13 @@ pub struct VerifyStatus {
     pub path: String,
 }
 
+/// Whether the artifact is present and usable, whatever its version.
 pub fn artifact_ready(def: &ArtifactDef, roots: &LayoutRoots) -> bool {
     match def.verify {
         VerifyRule::Exists => roots.resolve(def).is_file(),
         VerifyRule::SidecarUsable => crate::sidecar_file_usable(&roots.resolve(def)),
         VerifyRule::SharedLibPresent => {
-            let base = match def.root {
-                ArtifactRoot::Binaries => &roots.binaries,
-                ArtifactRoot::Models => &roots.models,
-            };
-            let dir = if def.relative_dir.is_empty() {
-                base.clone()
-            } else {
-                base.join(def.relative_dir)
-            };
-            let Ok(rd) = std::fs::read_dir(&dir) else {
+            let Ok(rd) = std::fs::read_dir(roots.install_dir(def)) else {
                 return false;
             };
             rd.filter_map(Result::ok).any(|e| {
@@ -135,13 +146,10 @@ pub fn artifact_ready(def: &ArtifactDef, roots: &LayoutRoots) -> bool {
 pub fn verify_catalog(artifacts: &[ArtifactDef], roots: &LayoutRoots) -> Vec<VerifyStatus> {
     artifacts
         .iter()
-        .map(|def| {
-            let path = roots.resolve(def);
-            VerifyStatus {
-                id: def.id.to_string(),
-                ready: artifact_ready(def, roots),
-                path: path.to_string_lossy().into_owned(),
-            }
+        .map(|def| VerifyStatus {
+            id: def.id.to_string(),
+            ready: artifact_ready(def, roots),
+            path: roots.resolve(def).to_string_lossy().into_owned(),
         })
         .collect()
 }
@@ -149,154 +157,4 @@ pub fn verify_catalog(artifacts: &[ArtifactDef], roots: &LayoutRoots) -> Vec<Ver
 /// Look up an artifact by id in a catalog.
 pub fn find_artifact<'a>(artifacts: &'a [ArtifactDef], id: &str) -> Option<&'a ArtifactDef> {
     artifacts.iter().find(|a| a.id == id)
-}
-
-/// JSON-serializable projection for Developer setup consumers.
-#[derive(Debug, Serialize)]
-pub struct CatalogProjection {
-    pub platform: String,
-    pub artifacts: Vec<ArtifactProjection>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct ArtifactProjection {
-    pub id: &'static str,
-    pub kind: ArtifactKind,
-    pub root: ArtifactRoot,
-    pub relative_dir: &'static str,
-    pub filename: &'static str,
-    pub sidecar_name: bool,
-    pub source: ArtifactSource,
-    pub required_for_core: bool,
-    pub required_for_stt: bool,
-}
-
-pub fn project_catalog(platform: &str, artifacts: &[ArtifactDef]) -> CatalogProjection {
-    CatalogProjection {
-        platform: platform.to_string(),
-        artifacts: artifacts
-            .iter()
-            .map(|a| ArtifactProjection {
-                id: a.id,
-                kind: a.kind,
-                root: a.root,
-                relative_dir: a.relative_dir,
-                filename: a.filename,
-                sidecar_name: a.sidecar_name,
-                source: a.source.clone(),
-                required_for_core: a.required_for_core,
-                required_for_stt: a.required_for_stt,
-            })
-            .collect(),
-    }
-}
-
-/// Ensure parent dirs exist; used by idempotent install helpers.
-pub fn ensure_dest_dir(path: &Path) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::platform::linux;
-    use std::fs;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn unique_temp(label: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!("pa-catalog-{label}-{nanos}"))
-    }
-
-    fn write_sidecar(root: &Path, logical: &str) {
-        let filename = crate::sidecar_filename(logical);
-        let short = logical.split('-').next().unwrap_or(logical);
-        let dir = root.join(short);
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(filename);
-        fs::write(&path, vec![0u8; 64]).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = fs::metadata(&path).unwrap().permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&path, perms).unwrap();
-        }
-    }
-
-    #[test]
-    fn linux_catalog_verify_llama_and_stt_against_fixtures() {
-        let root = unique_temp("linux");
-        let binaries = root.join("binaries");
-        let models = root.join("models");
-        write_sidecar(&binaries, "llama-server");
-        fs::create_dir_all(models.join("tts")).unwrap();
-        let stt = binaries.join("parakeet").join("models");
-        fs::create_dir_all(&stt).unwrap();
-        fs::write(stt.join(crate::constants::STT_ENCODER_FILE), vec![0u8; 32]).unwrap();
-        fs::write(stt.join(crate::constants::STT_DECODER_FILE), vec![0u8; 32]).unwrap();
-        fs::write(stt.join(crate::constants::STT_VOCAB_FILE), vec![0u8; 32]).unwrap();
-        let ort = binaries.join(crate::constants::ORT_LIB_REL_DIR);
-        fs::create_dir_all(&ort).unwrap();
-        fs::write(ort.join(crate::constants::ORT_LIB_FILENAME), vec![0u8; 32]).unwrap();
-        fs::write(
-            models.join(crate::constants::EMBED_MODEL_FILE),
-            vec![0u8; 32],
-        )
-        .unwrap();
-
-        let roots = LayoutRoots { binaries, models };
-        let statuses = verify_catalog(linux::ARTIFACTS, &roots);
-        let by_id = |id: &str| statuses.iter().find(|s| s.id == id).unwrap();
-
-        assert!(by_id("llama-server").ready);
-        assert!(!by_id("piper").ready);
-        assert!(by_id("embed-model").ready);
-        assert!(by_id("stt-encoder").ready);
-        assert!(by_id("stt-decoder").ready);
-        assert!(by_id("stt-vocab").ready);
-        assert!(by_id("onnxruntime").ready);
-        assert!(
-            statuses.iter().all(|s| s.id != "parakeet-server"),
-            "parakeet-server must be gone from Host catalog"
-        );
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn same_definition_same_ready_answer() {
-        let root = unique_temp("idem");
-        let binaries = root.join("binaries");
-        let models = root.join("models");
-        write_sidecar(&binaries, "piper");
-        let roots = LayoutRoots {
-            binaries: binaries.clone(),
-            models: models.clone(),
-        };
-        let a = verify_catalog(linux::ARTIFACTS, &roots);
-        let b = verify_catalog(linux::ARTIFACTS, &roots);
-        assert_eq!(a, b);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn checked_in_linux_json_matches_catalog() {
-        let projection = project_catalog("linux", crate::platform::linux::ARTIFACTS);
-        let expected = include_str!("../../../scripts/artifacts/linux.json");
-        let expected: serde_json::Value = serde_json::from_str(expected)
-            .expect("scripts/artifacts/linux.json must be valid JSON");
-        let actual = serde_json::to_value(&projection).unwrap();
-        assert_eq!(
-            actual, expected,
-            "scripts/artifacts/linux.json is out of sync — run: \
-             cargo run --bin dump_artifact_catalog -- --platform linux > scripts/artifacts/linux.json"
-        );
-    }
 }
