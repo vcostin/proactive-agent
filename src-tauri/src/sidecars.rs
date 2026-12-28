@@ -179,7 +179,7 @@ impl Sidecars {
                 let ours = *state == ServerState::Running { pid };
                 if ours {
                     *state = ServerState::Down(format!(
-                        "The chat model server stopped ({why}). Select the model again in the Models tab to restart it."
+                        "The chat model server stopped ({why}). Press \"Restart the model\" to start it again."
                     ));
                 }
                 ours
@@ -226,8 +226,8 @@ impl Sidecars {
             if waiting.elapsed() > Duration::from_secs(2) {
                 return Err(format!(
                     "Port {port} is in use by another program, so the model server cannot start. \
-                     Close that program (it may be a llama-server from an earlier run), then select \
-                     the model again in the Models tab."
+                     Close that program (it may be a llama-server from an earlier run), then press \
+                     \"Restart the model\"."
                 ));
             }
             tokio::time::sleep(Duration::from_millis(100)).await;

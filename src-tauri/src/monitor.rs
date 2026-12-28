@@ -1,5 +1,7 @@
 use chrono::{DateTime, Utc};
 use regex::Regex;
+
+use crate::orchestrator::server::ServerState;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -262,6 +264,7 @@ pub async fn run_monitor_loop(
     config: Arc<tokio::sync::RwLock<crate::config::AppConfig>>,
     event_log: SharedEventLog,
     app_handle: tauri::AppHandle,
+    mut chat_server: tokio::sync::watch::Receiver<ServerState>,
 ) {
     let client = Client::builder()
         .timeout(std::time::Duration::from_secs(3))
@@ -275,7 +278,11 @@ pub async fn run_monitor_loop(
 
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
     loop {
-        interval.tick().await;
+        // A start, stop or crash of the chat server is reported at once.
+        tokio::select! {
+            _ = interval.tick() => {}
+            Ok(()) = chat_server.changed() => {}
+        }
         let (llama_port, embed_port) = {
             let cfg = config.read().await;
             (cfg.llama_port, cfg.embed_port)
@@ -287,7 +294,12 @@ pub async fn run_monitor_loop(
         ];
 
         for (name, port) in sidecars {
-            let (state, status_code, latency_ms) = poll_sidecar(&client, port).await;
+            let (mut state, status_code, latency_ms) = poll_sidecar(&client, port).await;
+            // Our process is on its way up, it just does not listen yet.
+            let starting = matches!(*chat_server.borrow(), ServerState::Starting | ServerState::Running { .. });
+            if name == "llama" && state == SidecarState::Offline && status_code == 0 && starting {
+                state = SidecarState::Loading;
+            }
 
             // Debounce: accumulate consecutive polls, commit after 2 agree
             let confirmed = {

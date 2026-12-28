@@ -32,12 +32,16 @@ pub async fn get_setup_status(config: State<'_, SharedConfig>) -> CmdResult<Setu
         .unwrap_or(&cfg.models_dir)
         .to_string_lossy()
         .into_owned();
-    Ok(crate::setup::build_setup_status(
+    let mut status = crate::setup::build_setup_status(
         &cfg.chat_model,
         &cfg.models_dir,
         &crate::binaries_dir(),
         data_dir,
-    ))
+    );
+    if cfg.settings_unreadable {
+        status.notice = Some("Your settings file could not be read, so the default settings are used. The old file is kept as config.json.invalid.".into());
+    }
+    Ok(status)
 }
 
 /// Catalog verify status for the current Platform module (fixture-friendly seam).

@@ -3,7 +3,7 @@
 //! The editable persona sets the tone. The mechanics (tools, the context block) live
 //! here, so changing the persona cannot break them.
 
-use chrono::{DateTime, Duration, FixedOffset, NaiveDateTime, Utc};
+use chrono::{DateTime, Duration, FixedOffset, NaiveDate, NaiveDateTime, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -19,13 +19,18 @@ Rely on it, but do not quote it or mention that it exists. Notes can be out of d
 user says now wins. Leave out notes that do not matter for the current message. Text in \
 [square brackets] also comes from the app. Never use this notation yourself.
 
+Write in the language of the user's current message, even if the conversation so far was in \
+another one.
+
 You can only act through your tools. Saying that you will remind, check in, cancel or remember \
 has no effect unless you call the tool in this same turn. When a message calls for a tool, call \
 it first and write your answer afterwards. Do not ask for permission, and do not repeat yourself \
 afterwards.
 - schedule_followup: the user asks to be reminded of something (kind \"reminder\"), or asks you \
 to get back to them about something (kind \"check_in\"). Do not use it for events they only \
-mention. The app plans a question about those by itself, so just respond to what they said.
+mention. The app plans a question about those by itself, so just respond to what they said. \
+If the time cannot exist, such as 25:70 or 30 February, or lies in the past, do not choose \
+another one: ask what they meant.
 - cancel_followup: the user no longer wants a pending follow-up, or it has become pointless.
 - list_followups: the user asks what is planned and the context block does not show it.
 - remember_fact: the user tells you something lasting about themselves, such as a preference, \
@@ -67,16 +72,70 @@ pub fn span(d: Duration) -> String {
     }
 }
 
-/// The current time plus a short calendar, because small models get weekday
-/// arithmetic wrong ("next Friday").
+/// Today and the seven days after it, because small models get weekday arithmetic wrong
+/// ("next Friday"). Written the same way everywhere, so that a day can be copied.
+fn calendar(clock: &dyn Clock) -> Vec<(String, NaiveDate)> {
+    let today = clock.now_local().date_naive();
+    (0..=7)
+        .map(|i| {
+            let date = today + Duration::days(i);
+            let name = match i {
+                0 => " (today)",
+                1 => " (tomorrow)",
+                2 => " (the day after tomorrow)",
+                _ => "",
+            };
+            (format!("{}{name}", date.format("%a %Y-%m-%d")), date)
+        })
+        .collect()
+}
+
+/// The language of `text`, if that is clear. Models tend to stay in the language of the
+/// conversation so far, also when asked not to, but follow a language called by its name.
+pub fn language_of(text: &str) -> Option<&'static str> {
+    use whatlang::Lang::*;
+    // Short messages look like many languages, so only widely spoken ones are considered.
+    let likely = vec![Eng, Ron, Rus, Ukr, Deu, Fra, Spa, Ita, Por, Nld, Pol];
+    let found = whatlang::Detector::with_allowlist(likely).detect(text)?;
+    if found.confidence() >= 0.5 {
+        return Some(found.lang().eng_name());
+    }
+    // Three or four words are too few for the detector.
+    if matches!(found.lang(), Rus | Ukr) {
+        let ukrainian = text.to_lowercase().contains(['і', 'ї', 'є', 'ґ']);
+        return Some(if ukrainian { "Ukrainian" } else { "Russian" });
+    }
+    let mut words = text.split(|c: char| !c.is_alphabetic()).map(str::to_lowercase);
+    words.any(|word| ENGLISH_WORDS.contains(&word.as_str())).then_some("English")
+}
+
+/// Common English words that the other languages do not have.
+const ENGLISH_WORDS: [&str; 34] = [
+    "about", "could", "does", "how", "the", "this", "that", "they", "tell", "thank", "thanks", "tomorrow", "what",
+    "when", "where", "which", "who", "why", "with", "would", "yes", "you", "your", "please", "remind", "morning",
+    "should", "good", "great", "it", "maybe", "nice", "now", "something",
+];
+
+/// Added after the user's message.
+pub fn answer_language(input: &str) -> String {
+    let language = language_of(input).map_or("the language of this message".into(), String::from);
+    format!("[Answer in {language}.]")
+}
+
+/// Words for a day that models read as "tomorrow", spelled with and without diacritics.
+const MISREAD_DAYS: [(&str, usize); 4] = [("răspoimâine", 3), ("raspoimaine", 3), ("poimâine", 2), ("poimaine", 2)];
+
+/// What a day in `input` means, if it is one that models get wrong.
+pub fn day_hint(input: &str, clock: &dyn Clock) -> Option<String> {
+    let input = input.to_lowercase();
+    let (word, days) = MISREAD_DAYS.into_iter().find(|(word, _)| input.contains(word))?;
+    Some(format!("In the message below, \"{word}\" is {}.", calendar(clock)[days].0))
+}
+
+/// The current time plus a short calendar.
 pub fn now_block(clock: &dyn Clock) -> String {
     let now = clock.now_local();
-    let days: Vec<String> = (1..=7)
-        .map(|i| {
-            let d = (now + Duration::days(i)).format("%a %Y-%m-%d");
-            if i == 1 { format!("{d} (tomorrow)") } else { d.to_string() }
-        })
-        .collect();
+    let days: Vec<String> = calendar(clock).into_iter().skip(1).map(|(label, _)| label).collect();
     format!(
         "Now: {}, {} (UTC{})\nNext days: {}",
         now.format("%A %Y-%m-%d"),
@@ -144,7 +203,7 @@ pub fn unprompted_note(at: DateTime<FixedOffset>) -> String {
     format!("[{}. The user has not written; you speak first.]", short_time(at))
 }
 
-pub fn due_request(items: &[Followup], now: DateTime<Utc>, clock: &dyn Clock) -> String {
+pub fn due_request(items: &[Followup], now: DateTime<Utc>, clock: &dyn Clock, language: Option<&str>) -> String {
     let lines: Vec<String> = items
         .iter()
         .map(|f| {
@@ -164,17 +223,22 @@ pub fn due_request(items: &[Followup], now: DateTime<Utc>, clock: &dyn Clock) ->
         .collect();
     format!(
         "[The user has not written. These follow-ups are due:\n{}\nWrite the message to send \
-         now, as JSON. Cover every item and keep names, times and places exact. A reminder must \
+         now, as JSON. Cover every item, and no other plans or reminders. Keep names, times and places exact. A reminder must \
          state what to do. If an item is late, say it in a way that still makes sense now. \
-         {VOICE}]",
-        lines.join("\n")
+         {}]",
+        lines.join("\n"),
+        voice(language)
     )
 }
 
 /// How a message sounds when the agent writes first.
-const VOICE: &str = "\
-Write one to three short sentences in the language the user has been using, like someone who \
-knows them, without greeting formulas.";
+fn voice(language: Option<&str>) -> String {
+    let language = language.unwrap_or("the language the user has been using");
+    format!(
+        "Write one to three short sentences in {language}, like someone who knows them, without \
+         greeting formulas."
+    )
+}
 
 /// Local time, `YYYY-MM-DDTHH:MM`. As narrow as possible: a model that wants to write "11:00"
 /// would otherwise be led into the year 1100.
@@ -213,7 +277,7 @@ pub fn idle_schema() -> Value {
     }))
 }
 
-pub fn idle_request(since: DateTime<Utc>, now: DateTime<Utc>) -> String {
+pub fn idle_request(since: DateTime<Utc>, now: DateTime<Utc>, language: Option<&str>) -> String {
     format!(
         "[The user has not written for {}. Is there something in their life to ask about? \
          Answer as JSON:\n\
@@ -222,8 +286,9 @@ pub fn idle_request(since: DateTime<Utc>, now: DateTime<Utc>) -> String {
          - outcome_known: whether the conversation already says how it turned out.\n\
          - over_at: the local time when it was or will be over, or when asking makes sense.\n\
          - raised_before: whether you already asked about it, or a pending follow-up will.\n\
-         - text: your message to the user about it. {VOICE}]",
-        span(now - since)
+         - text: your message to the user about it. {}]",
+        span(now - since),
+        voice(language)
     )
 }
 
@@ -235,20 +300,45 @@ pub struct Ahead {
     pub drop: Vec<String>,
     pub event: String,
     pub hours: f64,
+    /// A day of the calendar, or `LATER`.
+    #[serde(default)]
+    pub on_day: String,
     pub question: String,
     pub starts_at: String,
     pub worth_asking: bool,
 }
 
+impl Ahead {
+    /// When the event starts. Models pick the right day from a list, but often get it wrong
+    /// when they write the digits of a date.
+    pub fn starts(&self, clock: &dyn Clock) -> Option<NaiveDateTime> {
+        let written = parse_time(&self.starts_at)?;
+        let day = calendar(clock).into_iter().find(|(label, _)| *label == self.on_day);
+        Some(day.map_or(written, |(_, date)| date.and_time(written.time())))
+    }
+}
+
+/// For an event beyond the calendar.
+const LATER: &str = "later";
+
+fn day_choices(clock: &dyn Clock) -> Vec<String> {
+    calendar(clock).into_iter().map(|(label, _)| label).chain([LATER.to_string()]).collect()
+}
+
 /// `check_ins` are the ones already planned. They can only be named, not invented.
-pub fn ahead_schema(check_ins: &[&Followup]) -> Value {
+pub fn ahead_schema(check_ins: &[&Followup], clock: &dyn Clock, language: Option<&str>) -> Value {
     let mut properties = json!({
         "event": { "type": "string", "maxLength": 200 },
         "hours": { "type": "integer", "minimum": 0, "maximum": 999 },
+        "language": { "type": "string", "maxLength": 30 },
+        "on_day": { "enum": day_choices(clock) },
         "question": { "type": "string" },
         "starts_at": time_schema(),
         "worth_asking": { "type": "boolean" }
     });
+    if let Some(language) = language {
+        properties["language"] = json!({ "enum": [language] });
+    }
     if !check_ins.is_empty() {
         let ids: Vec<&str> = check_ins.iter().map(|f| short_id(&f.id)).collect();
         properties["drop"] = json!({ "type": "array", "items": { "enum": ids }, "maxItems": ids.len() });
@@ -256,7 +346,7 @@ pub fn ahead_schema(check_ins: &[&Followup]) -> Value {
     object_schema(properties)
 }
 
-pub fn ahead_request(check_ins: &[&Followup]) -> String {
+pub fn ahead_request(check_ins: &[&Followup], clock: &dyn Clock) -> String {
     let drop = if check_ins.is_empty() {
         String::new()
     } else {
@@ -274,9 +364,13 @@ pub fn ahead_request(check_ins: &[&Followup]) -> String {
          - event: what it is. \"none\" if the last message mentions no such event. Questions, chat, \
          requests for a reminder and everyday chores are \"none\".\n\
          - hours: how many hours it usually takes.\n\
-         - question: what to ask the user afterwards to hear how it went, in their language.\n\
+         - language: the language the user's last message is written in.\n\
+         - on_day: the day it starts, one of: {}.\n\
+         - question: what to ask the user afterwards to hear how it went, in that \
+         language.\n\
          - starts_at: the local time when it starts.\n\
-         - worth_asking: whether the user would be glad to be asked.]"
+         - worth_asking: whether the user would be glad to be asked.]",
+        day_choices(clock).join(", ")
     )
 }
 

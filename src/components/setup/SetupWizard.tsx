@@ -62,6 +62,7 @@ export function SetupWizard({ status, repair = false, onComplete, onClose }: Pro
         </header>
 
         <main className="setup-body">
+          {!repair && status.notice && <p className="setup-error" role="alert">{status.notice}</p>}
           {error && (
             <>
               <p className="setup-error" role="alert">{error}</p>

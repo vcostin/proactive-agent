@@ -112,7 +112,7 @@ impl ModelAdapter for ScriptedModel {
 }
 
 fn ahead(event: &str, starts_at: &str, hours: u32) -> Value {
-    json!({"event": event, "hours": hours, "question": "How did it go?", "starts_at": starts_at, "worth_asking": true})
+    json!({"event": event, "hours": hours, "on_day": "later", "question": "How did it go?", "starts_at": starts_at, "worth_asking": true})
 }
 
 struct FakeServer {
@@ -508,7 +508,7 @@ async fn the_conversation_continues_after_a_restart() {
     assert_eq!(messages[1].content, "[Sun 27 Dec 2026, 18:00]\nMy interview is tomorrow at 10");
     assert!(messages[3].content.contains("12:00") && messages[3].content.contains("you speak first"));
     assert_eq!(messages[4].content, "How did it go?");
-    assert!(messages[5].content.ends_with("Great, I got it"));
+    assert!(messages[5].content.contains("Great, I got it\n\n[Answer in "), "{}", messages[5].content);
 }
 
 #[tokio::test]
@@ -564,7 +564,7 @@ async fn a_full_context_drops_memories_first_and_then_old_turns() {
     let all: String = req.messages.iter().map(|m| m.content.as_str()).collect();
     assert!(!all.contains("tomato tomato"), "memories go first");
     assert!(!all.contains("turn 0 ") && all.contains("turn 9 "), "the oldest turns go next");
-    assert!(all.ends_with("more about tomato gardening"));
+    assert!(all.contains("more about tomato gardening\n\n[Answer in "));
 
     let err = s.send(&"far too long ".repeat(2000)).await.unwrap_err().to_string();
     assert!(err.contains("too long") && err.contains("context size"), "{err}");
@@ -731,6 +731,29 @@ async fn an_event_the_user_mentions_gets_one_check_in_afterwards() {
 }
 
 #[tokio::test]
+async fn the_chosen_day_wins_over_the_digits_of_the_date() {
+    let s = setup();
+    let mut trip = ahead("trip", "2026-12-30T14:00", 0);
+    trip["on_day"] = json!("Sat 2027-01-02");
+    *s.model.ahead.lock().unwrap() = Some(trip);
+    s.send("We are flying to Lisbon on Saturday at 14:00").await.unwrap();
+    s.until(|s| !s.agent.is_busy()).await;
+    let pending = s.followups.pending().await;
+    assert_eq!(clock().local(pending[0].fire_at).format("%d %H:%M").to_string(), "02 15:00");
+}
+
+#[tokio::test]
+async fn a_due_message_is_written_without_seeing_other_reminders() {
+    let s = setup();
+    let due = s.schedule("Drink water", 5.0).await;
+    s.schedule("Call Ana", 60.0).await;
+    s.model.then([Step::Json(json!({"message": "Time to drink some water."}))]);
+    s.agent.speak_up(Occasion::Due(vec![due])).await.unwrap();
+    let prompt = s.model.last_request().messages.pop().unwrap().content;
+    assert!(prompt.contains("Drink water") && !prompt.contains("Call Ana"), "{prompt}");
+}
+
+#[tokio::test]
 async fn a_check_in_the_user_declines_is_dropped_but_never_a_reminder() {
     let s = setup();
     let reminder = s.schedule("Call mum", 60.0).await;
@@ -884,4 +907,22 @@ async fn a_missing_or_dead_server_fails_fast_with_its_reason() {
     assert!(err.contains("out of memory"));
     assert!(send(http_agent(&s, port, None)).await.contains("No chat model server is running"));
     assert!(s.history().is_empty());
+}
+
+#[test]
+fn a_language_is_named_only_when_it_is_clear() {
+    for (text, language) in [
+        ("What is the highest mountain in Europe?", Some("English")),
+        ("tell me a joke", Some("English")),
+        ("Great, I got it", Some("English")),
+        ("Cât timp se fierb ouăle tari?", Some("Romanian")),
+        ("Напомни мне завтра позвонить маме", Some("Russian")),
+        ("Нагадай мені завтра зателефонувати мамі", Some("Ukrainian")),
+        ("спасибо", Some("Russian")),
+        ("ok", None),
+        ("pizza", None),
+        ("spune-mi o gluma", None),
+    ] {
+        assert_eq!(super::prompt::language_of(text), language, "{text}");
+    }
 }

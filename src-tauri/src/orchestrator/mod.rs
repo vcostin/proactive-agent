@@ -29,7 +29,7 @@ use uuid::Uuid;
 
 use crate::config::AppConfig;
 use crate::memory::{MemoryStore, NewTurn, Recall, Role, StoredTurn};
-use crate::proactivity::{Followup, FollowupBook};
+use crate::proactivity::FollowupBook;
 
 use adapter::{ChatRequest, Delta, GenParams, Message, ModelAdapter};
 use clock::Clock;
@@ -201,7 +201,7 @@ impl Agent {
         input: String,
         on_event: EventSink,
         epoch: u64,
-    ) -> Result<(ChatTurn, Option<Vec<Message>>)> {
+    ) -> Result<(ChatTurn, Option<Exchange>)> {
         let input = input.trim().to_string();
         if input.is_empty() {
             bail!("The message is empty.");
@@ -254,12 +254,13 @@ impl Agent {
 
     /// Generate the reply to `input` into `reply`: model calls until one asks for no tools.
     /// Returns the exchange if it should be looked over by `notice`.
-    async fn reply(&self, input: &str, reply: &Reply) -> Result<Option<Vec<Message>>> {
+    async fn reply(&self, input: &str, reply: &Reply) -> Result<Option<Exchange>> {
         self.server.wait_ready(&|| reply.state(ChatState::WaitingForModel)).await?;
         reply.state(ChatState::Thinking);
 
         let cfg = self.config.read().await.clone();
-        let prompt = self.prompt_for(input, Some(input), &[], &cfg).await?;
+        let request = format!("{input}\n\n{}", prompt::answer_language(input));
+        let prompt = self.prompt_for(&request, Some(input), true, &cfg).await?;
         *lock(&self.last_context) = Some(prompt.inspect);
         let mut messages = prompt.messages;
 
@@ -350,7 +351,7 @@ impl Agent {
             return Ok(None);
         }
         messages.push(Message::new("assistant", reply.text()));
-        Ok(Some(messages))
+        Ok(Some(Exchange { messages, language: prompt::language_of(input) }))
     }
 
     /// After a failed call: if the server is gone, fail with the reason it gave.
@@ -361,14 +362,14 @@ impl Agent {
         tokio::time::timeout(Duration::from_secs(1), check).await.unwrap_or(Ok(()))
     }
 
-    /// The prompt for `input`. `query` finds memories; `hidden` follow-ups are not listed as
-    /// pending. Every kind of call starts with the same system prompt, tools and turns, so
+    /// The prompt for `input`. `query` finds memories; `with_pending` lists the
+    /// follow-ups, which a due message must not mention. Every kind of call starts with the same system prompt, tools and turns, so
     /// that none of them costs another its prompt cache.
     async fn prompt_for(
         &self,
         input: &str,
         query: Option<&str>,
-        hidden: &[Followup],
+        with_pending: bool,
         cfg: &AppConfig,
     ) -> Result<Prompt> {
         let history = self.conversation(cfg.recent_turns_window)?;
@@ -383,8 +384,7 @@ impl Agent {
             }),
             None => Vec::new(),
         };
-        let mut followups = self.tools.followups.pending().await;
-        followups.retain(|f| hidden.iter().all(|h| h.id != f.id));
+        let followups = if with_pending { self.tools.followups.pending().await } else { Vec::new() };
         let parts = Parts {
             system: prompt::system(&cfg.persona_prompt),
             tools: tools::specs(),
@@ -452,6 +452,12 @@ impl Agent {
         }
         unsaved(role, content, created_at)
     }
+}
+
+/// A message with its answer, as the model saw it.
+struct Exchange {
+    messages: Vec<Message>,
+    language: Option<&'static str>,
 }
 
 struct ToolRun {

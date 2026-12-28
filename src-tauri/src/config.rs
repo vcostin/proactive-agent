@@ -48,6 +48,10 @@ pub struct AppConfig {
 
     #[serde(default)]
     pub proactivity: ProactivityConfig,
+
+    /// The saved settings could not be read at this start.
+    #[serde(skip)]
+    pub settings_unreadable: bool,
 }
 
 /// When and how the agent may speak up on its own.
@@ -142,6 +146,7 @@ impl AppConfig {
             thinking: false,
             gpu_layers: None,
             proactivity: ProactivityConfig::default(),
+            settings_unreadable: false,
         }
     }
 
@@ -155,7 +160,7 @@ impl AppConfig {
             _ => {
                 eprintln!("[CONFIG] {} is not valid JSON, using defaults", config_path.display());
                 let _ = std::fs::copy(config_path, config_path.with_extension("json.invalid"));
-                return defaults;
+                return Self { settings_unreadable: true, ..defaults };
             }
         };
         let mut merged = serde_json::to_value(&defaults).expect("config always serialises");

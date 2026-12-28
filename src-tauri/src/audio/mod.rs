@@ -39,6 +39,8 @@ use tokio::sync::mpsc;
 const MIN_UTTERANCE_MS: usize = 400;
 const MAX_UTTERANCE_MS: usize = 25_000;
 const SILENCE_MS: u64 = 1000; // 1s silence before sending — captures complete sentences
+/// Speech that began while the agent was speaking goes on until a gap of this length.
+const SAME_SENTENCE: std::time::Duration = std::time::Duration::from_millis(400);
 const MIC_GAIN: f32 = 1.5;   // kept for API compat, replaced by normalization in amplify()
 /// Keep this much audio before/after the energy island (protects plosive onsets).
 const TRIM_PAD_MS: u32 = 200;
@@ -198,7 +200,8 @@ impl UtteranceBuffer {
 
 /// Turn microphone frames into `voice_transcript` events until the capture channel
 /// closes. While `agent_is_speaking` returns true, input is discarded: the microphone
-/// would otherwise pick up the agent's own voice and it would answer itself.
+/// would otherwise pick up the agent's own voice and it would answer itself. A sentence of
+/// the user that began meanwhile is discarded to its end, because half of one misleads.
 pub async fn run_stt_loop(
     mut audio_rx: mpsc::Receiver<Vec<f32>>,
     stt: std::sync::Arc<SttClient>,
@@ -236,10 +239,12 @@ pub async fn run_stt_loop(
 
     let mut buffer = UtteranceBuffer::new(sample_rate, channels);
     let pause = std::time::Duration::from_millis(SILENCE_MS);
+    let mut discarded_at: Option<std::time::Instant> = None;
     loop {
         let finished = match tokio::time::timeout(pause, audio_rx.recv()).await {
-            Ok(Some(_)) if agent_is_speaking() => {
+            Ok(Some(_)) if agent_is_speaking() || discarded_at.is_some_and(|t| t.elapsed() < SAME_SENTENCE) => {
                 buffer.samples.clear();
+                discarded_at = Some(std::time::Instant::now());
                 None
             }
             Ok(Some(frame)) => buffer.push(&frame),

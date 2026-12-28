@@ -119,6 +119,8 @@ pub struct SetupStatus {
     pub stt_ready: bool,
     pub data_dir: String,
     pub binaries: BinariesStatus,
+    /// Why the user is asked for something they had already set up.
+    pub notice: Option<String>,
 }
 
 /// Derive SetupStatus from Platform catalog verify + required_for_* (+ chat model for Core).
@@ -150,6 +152,8 @@ pub fn derive_setup_status(
         stt_ready,
         data_dir,
         binaries: binaries_from_verify(&statuses),
+        notice: (!chat_model.is_empty() && !chat_model_present)
+            .then(|| format!("The chat model {chat_model} is no longer there. Choose it again or pick another one.")),
     }
 }
 

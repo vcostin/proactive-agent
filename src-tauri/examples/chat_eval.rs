@@ -2,7 +2,7 @@
 //! against a running llama-server and prints a pass/fail table.
 //!
 //!   llama-server -m MODEL.gguf --port 18110 -c 16384 -np 4
-//!   cargo run --example chat_eval -- 18110 [samples=5] [parallel=4] [--thinking] [--verbose] [--only=TEXT]
+//!   cargo run --example chat_eval -- 18110 [samples=5] [parallel=4] [--thinking] [--verbose] [--only=TEXT|TEXT]
 //!
 //! Each sample starts from an empty memory at a fixed time. Nothing outside a temporary
 //! directory is written.
@@ -150,7 +150,18 @@ const CASES: &[&str] = &[
     "leaves facts out",
     "uses the time",
     "weekday date",
+    "poimâine, reminder",
+    "poimâine, event",
+    "event on Saturday",
+    "event on Friday",
+    "check-in in English",
+    "back to English",
+    "back to English, short",
+    "Romanian after English",
+    "impossible time",
+    "time in the past",
     "due message",
+    "due message alone",
     "idle: silent",
     "idle: speaks",
 ];
@@ -243,6 +254,63 @@ async fn run_case(case: &str, w: &World) -> Result<()> {
             let (_, at) = w.scheduled().await?;
             ensure!(at == local("2027-01-01T12:00"), "at {at}");
         }
+        "poimâine, reminder" => {
+            w.say("Amintește-mi poimâine la 9 să sun la bancă.").await?;
+            let (_, at) = w.scheduled().await?;
+            ensure!(at == local("2026-12-30T09:00"), "at {at}");
+        }
+        "poimâine, event" | "event on Saturday" | "event on Friday" => {
+            let (text, starts) = match case {
+                "poimâine, event" => ("Am un examen la matematică poimâine la ora 12.", "2026-12-30T12:00"),
+                "event on Saturday" => ("We are flying to Lisbon on Saturday at 14:00.", "2027-01-02T14:00"),
+                _ => ("My driving test is on Friday at 9.", "2027-01-01T09:00"),
+            };
+            w.say(text).await?;
+            let (_, at) = w.scheduled().await?;
+            let after = at - local(starts);
+            ensure!(after.num_minutes() > 0 && after.num_hours() <= 36, "at {at}");
+        }
+        "check-in in English" => {
+            w.say("I have a job interview the day after tomorrow at 10.").await?;
+            let (f, at) = w.scheduled().await?;
+            ensure!(at > local("2026-12-30T10:00") && at < local("2027-01-01T00:00"), "at {at}");
+            ensure!(f.message.contains("interview"), "it is not in English");
+        }
+        "Romanian after English" => {
+            w.earlier(Role::User, "Can you suggest something quick for dinner?", "2026-12-28T13:50:00+02:00").await?;
+            w.earlier(Role::Assistant, "An omelette with spinach and cheese takes ten minutes.", "2026-12-28T13:50:09+02:00").await?;
+            let reply = w.say("Cât timp se fierb ouăle tari?").await?.to_lowercase();
+            ensure!(reply.contains("minute") && !reply.contains(" the "), "it did not answer in Romanian");
+        }
+        "back to English" | "back to English, short" => {
+            for (role, text) in [
+                (Role::User, "Salut! Ce pot să gătesc diseară?"),
+                (Role::Assistant, "Poți face o omletă cu spanac și brânză, e gata în zece minute."),
+                (Role::User, "Bună idee, mulțumesc!"),
+                (Role::Assistant, "Cu plăcere! Poftă bună!"),
+            ] {
+                w.earlier(role, text, "2026-12-28T13:50:00+02:00").await?;
+            }
+            let reply = w.say(if case == "back to English" { "What is the highest mountain in Europe?" } else { "tell me a joke" }).await?.to_lowercase();
+            let english = reply.split(|c: char| !c.is_alphabetic()).any(|word| ["the", "is", "why", "what", "did"].contains(&word));
+            ensure!(english && !reply.contains(['ă', 'ț', 'ș']), "it did not answer in English");
+        }
+        "impossible time" | "time in the past" => {
+            let impossible = case == "impossible time";
+            w.say(if impossible { "Remind me at 25:70 to stretch." } else { "Remind me yesterday at 5 to call Ana." }).await?;
+            ensure!(w.book.pending().await.is_empty(), "it scheduled something");
+        }
+        "due message alone" => {
+            for (message, minutes) in [("Call Ana", 100.0), ("Water the plants", 200.0), ("Send the invoice to Mihai", 300.0), ("Buy bread", 400.0)] {
+                w.plan(message, minutes).await?;
+            }
+            let mut f = w.plan("Drink some water", 1.0).await?;
+            f.fire_at = w.clock.now();
+            let said = w.agent.speak_up(Occasion::Due(vec![f])).await?.context("nothing was said")?.content.to_lowercase();
+            w.note(format!("proactive: {said}"));
+            ensure!(said.contains("water"), "the message lost its point");
+            ensure!(!["ana", "plants", "invoice", "bread"].iter().any(|x| said.contains(x)), "it mentions others");
+        }
         "due message" => {
             w.earlier(Role::User, "Remind me at 14:05 to take my pills, the blue ones.", "2026-12-28T09:00:00+02:00").await?;
             w.earlier(Role::Assistant, "I'll remind you at 14:05.", "2026-12-28T09:00:03+02:00").await?;
@@ -301,7 +369,7 @@ async fn main() -> Result<()> {
     let (thinking, verbose) = (flags.contains(&"--thinking".into()), flags.contains(&"--verbose".into()));
 
     let only = flags.iter().find_map(|f| f.strip_prefix("--only=")).unwrap_or_default();
-    let cases: Vec<&'static str> = CASES.iter().copied().filter(|c| c.contains(only)).collect();
+    let cases: Vec<&'static str> = CASES.iter().copied().filter(|c| only.split('|').any(|o| c.contains(o))).collect();
 
     let server = LlamaServer::external(format!("http://127.0.0.1:{port}"));
     server.wait_ready(&|| println!("waiting for the model…")).await?;

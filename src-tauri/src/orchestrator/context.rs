@@ -78,7 +78,10 @@ const MAX_FOLLOWUPS: usize = 8;
 pub async fn fit(parts: Parts, limits: Limits, server: &dyn ModelServer, clock: &dyn Clock) -> Result<Prompt> {
     let Parts { system, tools, mut history, recall, other_facts, mut followups, input } = parts;
     followups.sort_by_key(|f| f.fire_at);
-    let now = prompt::now_block(clock);
+    let mut now = prompt::now_block(clock);
+    if let Some(hint) = prompt::day_hint(&input, clock) {
+        now = format!("{now}\n{hint}");
+    }
     let mut facts: Vec<String> = recall.facts.iter().chain(&other_facts).map(|f| prompt::fact_line(f, clock)).collect();
     let mut recalled: Vec<String> = recall.turns.iter().map(|t| prompt::recalled_line(t, clock)).collect();
     let pending: Vec<String> =
@@ -103,7 +106,7 @@ pub async fn fit(parts: Parts, limits: Limits, server: &dyn ModelServer, clock: 
     if input_size > budget {
         bail!(
             "This message is too long for the model's context: it needs about {input_size} tokens \
-             and {budget} are available. Shorten it, or raise the context size in the Models tab."
+             and {budget} are available. Shorten it, or raise the context size in Settings."
         );
     }
     let budget = budget - input_size;

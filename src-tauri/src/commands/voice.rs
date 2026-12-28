@@ -86,68 +86,21 @@ pub async fn set_tts_voice(
     Ok(())
 }
 
-/// Preview a curated Piper voice with the fixed sample sentence.
-/// Downloads the voice first when not installed. Does not change `tts_voice_id`.
-/// Replaces any in-flight Piper playback.
+/// Speak a sample with a curated voice, downloading it first when needed. Returns when the
+/// sample has been played. Does not change the selected voice.
 #[tauri::command]
 pub async fn preview_voice(
     voice_id: String,
+    config: State<'_, SharedConfig>,
     piper_speak: State<'_, SharedPiperSpeak>,
     app_handle: tauri::AppHandle,
 ) -> CmdResult<()> {
+    let tts_dir = config.read().await.models_dir.join("tts");
+    if !crate::audio::piper_voice_pair_present(&tts_dir, &voice_id) {
+        download_curated_voice_emitting(&voice_id, &tts_dir, &app_handle).await?;
+    }
     let speak = piper_speak.inner().clone();
-    let handle = app_handle.clone();
-    tauri::async_runtime::spawn(async move {
-        let fetcher = match crate::audio::HttpVoiceFileFetcher::new() {
-            Ok(f) => f,
-            Err(e) => {
-                crate::monitor::emit_debug_event(
-                    &handle,
-                    &crate::monitor::new_event_log(),
-                    "[AUDIO]",
-                    format!("TTS preview fetcher failed: {e}"),
-                )
-                .await;
-                return;
-            }
-        };
-        let progress_handle = handle.clone();
-        match speak
-            .preview(&voice_id, &fetcher, |p| {
-                let _ = progress_handle.emit(
-                    "download_progress",
-                    DownloadProgress {
-                        filename: p.filename,
-                        downloaded: p.downloaded,
-                        total: p.total,
-                        done: p.done,
-                        voice_id: Some(p.voice_id),
-                    },
-                );
-            })
-            .await
-        {
-            Ok(()) => {
-                crate::monitor::emit_debug_event(
-                    &handle,
-                    &crate::monitor::new_event_log(),
-                    "[AUDIO]",
-                    "TTS preview done",
-                )
-                .await;
-            }
-            Err(e) => {
-                crate::monitor::emit_debug_event(
-                    &handle,
-                    &crate::monitor::new_event_log(),
-                    "[AUDIO]",
-                    format!("TTS preview failed: {e}"),
-                )
-                .await;
-            }
-        }
-    });
-    Ok(())
+    speak.preview(&voice_id).await.map_err(|e| format!("The voice could not be played: {e:#}"))
 }
 
 /// Speak `text` through the default audio output using Piper TTS.

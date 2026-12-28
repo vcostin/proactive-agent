@@ -21,7 +21,7 @@ use tokio::time::Instant;
 use super::adapter::{ChatRequest, GenParams, Message};
 use super::clock::LocalTime;
 use super::prompt::{self, Ahead, IdleVerdict};
-use super::{tools, Agent};
+use super::{tools, Agent, Exchange};
 use crate::memory::{Role, StoredTurn};
 use crate::proactivity::{verbatim, Followup, FollowupKind, NewFollowup, Occasion, SpeakUp, When};
 
@@ -70,12 +70,19 @@ impl Agent {
             message: String,
         }
         self.server.wait_ready(&|| {}).await?;
-        let request = prompt::due_request(items, self.tools.clock.now(), &*self.tools.clock);
+        let request = prompt::due_request(items, self.tools.clock.now(), &*self.tools.clock, self.user_language(items));
         let cfg = self.config.read().await.clone();
         let about: Vec<&str> = items.iter().map(|f| f.message.as_str()).collect();
-        let prompt = self.prompt_for(&request, Some(&about.join("\n")), items, &cfg).await?;
+        let prompt = self.prompt_for(&request, Some(&about.join("\n")), false, &cfg).await?;
         let draft: Draft = self.fill_in(prompt.messages, prompt::due_schema()).await?;
         Some(draft.message.trim().to_string()).filter(|m| !m.is_empty()).context("the model wrote nothing")
+    }
+
+    /// The language to write in when there is no message to answer.
+    fn user_language(&self, about: &[Followup]) -> Option<&'static str> {
+        let recent = self.memory().recent_turns(8).unwrap_or_default();
+        let said = recent.iter().filter(|t| t.role == Role::User).map(|t| t.content.as_str());
+        prompt::language_of(&said.chain(about.iter().map(|f| f.message.as_str())).collect::<Vec<_>>().join("\n"))
     }
 
     async fn consider_speaking(&self, since: DateTime<Utc>) -> Result<Option<StoredTurn>> {
@@ -87,7 +94,7 @@ impl Agent {
             self.server.wait_ready(&|| {}).await?;
             let now = self.tools.clock.now();
             let cfg = self.config.read().await.clone();
-            let prompt = self.prompt_for(&prompt::idle_request(since, now), None, &[], &cfg).await?;
+            let prompt = self.prompt_for(&prompt::idle_request(since, now, self.user_language(&[])), None, true, &cfg).await?;
             self.fill_in::<IdleVerdict>(prompt.messages, prompt::idle_schema()).await
         });
         let Some((_turn, verdict)) = verdict.await? else { return Ok(None) };
@@ -104,13 +111,14 @@ impl Agent {
     /// After a reply that used no follow-up tool: if the user mentioned an event ahead of them,
     /// plan to ask how it went. If they turned down such a question, drop it. This is not left
     /// to the tools, because smaller models just answer, or claim to have done it.
-    pub(super) async fn notice(&self, mut exchange: Vec<Message>, epoch: u64) -> Result<()> {
+    pub(super) async fn notice(&self, exchange: Exchange, epoch: u64) -> Result<()> {
         let pending = self.tools.followups.pending().await;
         // Only the agent's own ideas may be dropped here. Losing a reminder over a
         // misunderstanding would be worse than one too many.
         let check_ins: Vec<&Followup> = pending.iter().filter(|f| f.kind == FollowupKind::CheckIn).collect();
-        exchange.push(Message::new("user", prompt::ahead_request(&check_ins)));
-        let form = self.unless_needed(self.fill_in::<Ahead>(exchange, prompt::ahead_schema(&check_ins)));
+        let Exchange { mut messages, language } = exchange;
+        messages.push(Message::new("user", prompt::ahead_request(&check_ins, &*self.tools.clock)));
+        let form = self.unless_needed(self.fill_in::<Ahead>(messages, prompt::ahead_schema(&check_ins, &*self.tools.clock, language)));
         let Some((_turn, ahead)) = form.await? else { return Ok(()) };
 
         let unwanted: Vec<_> =
@@ -121,7 +129,7 @@ impl Agent {
             }
             return Ok(());
         }
-        let Some(starts) = prompt::parse_time(&ahead.starts_at) else { return Ok(()) };
+        let Some(starts) = ahead.starts(&*self.tools.clock) else { return Ok(()) };
         let now = self.tools.clock.now_local().naive_local();
         let nothing = prompt::is_none(&ahead.event) || prompt::is_none(&ahead.question) || !ahead.worth_asking;
         if nothing || starts <= now || self.check_epoch(epoch).is_err() {

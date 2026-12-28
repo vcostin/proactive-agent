@@ -109,6 +109,7 @@ pub fn run() {
             // The app works without speech recognition, and the failure is in the event log.
             let _ = load_stt_engine(&app_handle);
 
+            let chat_server = sidecars.chat_state();
             let cfg_sidecars = config.clone();
             tauri::async_runtime::spawn(async move {
                 let cfg = cfg_sidecars.read().await.clone();
@@ -130,7 +131,7 @@ pub fn run() {
             let log_monitor = event_log.clone();
             let handle_monitor = app_handle.clone();
             tauri::async_runtime::spawn(async move {
-                run_monitor_loop(cfg_monitor, log_monitor, handle_monitor).await;
+                run_monitor_loop(cfg_monitor, log_monitor, handle_monitor, chat_server).await;
             });
 
             Ok(())

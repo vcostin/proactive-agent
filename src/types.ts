@@ -21,6 +21,8 @@ export interface SetupStatus {
   stt_ready: boolean;
   data_dir: string;
   binaries: BinariesStatus;
+  /** Why the user is asked for something they had already set up. */
+  notice: string | null;
 }
 
 export interface DownloadProgress {
