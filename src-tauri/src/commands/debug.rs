@@ -3,10 +3,8 @@ use super::*;
 #[tauri::command]
 pub async fn get_system_status(
     orchestrator: State<'_, SharedOrchestrator>,
-    scheduler: State<'_, SharedScheduler>,
 ) -> CmdResult<SystemStatus> {
     let orch_lock = orchestrator.lock().await;
-    let sched_lock = scheduler.lock().await;
 
     let active_model = orch_lock.as_ref().map(|_| {
         let id = "llama-chat";
@@ -41,7 +39,6 @@ pub async fn get_system_status(
             last_embed_latency_ms: embed_latency,
         },
         audio: AudioState::default(), // EXTEND: read from SharedAudioState once audio started
-        scheduler: sched_lock.state(),
     })
 }
 

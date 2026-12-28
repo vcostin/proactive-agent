@@ -1,83 +1,63 @@
 use super::*;
+use crate::config::ProactivityConfig;
+use crate::proactivity::{Followup, FollowupBook};
+
+/// Pending follow-ups, soonest first.
+#[tauri::command]
+pub async fn list_followups(proactivity: State<'_, SharedProactivity>) -> CmdResult<Vec<Followup>> {
+    Ok(proactivity.pending().await)
+}
 
 #[tauri::command]
-pub async fn fire_deferred_now(
-    scheduler: State<'_, SharedScheduler>,
+pub async fn cancel_followup(proactivity: State<'_, SharedProactivity>, id: String) -> CmdResult<()> {
+    match proactivity.cancel(&id).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("That follow-up is no longer pending.".into()),
+        Err(e) => Err(to_cmd_err(e)),
+    }
+}
+
+/// Deliver a follow-up now. It arrives as a `proactive_message` event.
+#[tauri::command]
+pub async fn fire_followup_now(proactivity: State<'_, SharedProactivity>, id: String) -> CmdResult<()> {
+    proactivity.fire_now(&id).map_err(to_cmd_err)
+}
+
+#[tauri::command]
+pub async fn get_proactivity_settings(config: State<'_, SharedConfig>) -> CmdResult<ProactivityConfig> {
+    Ok(config.read().await.proactivity.clone())
+}
+
+#[tauri::command]
+pub async fn set_proactivity_settings(
+    config: State<'_, SharedConfig>,
+    proactivity: State<'_, SharedProactivity>,
     app_handle: tauri::AppHandle,
-    id: String,
+    settings: ProactivityConfig,
 ) -> CmdResult<()> {
-    let mut sched = scheduler.lock().await;
-    match sched.fire_now(&id) {
-        Some(msg) => {
-            app_handle.emit("proactive_message", &msg).map_err(to_cmd_err)?;
-            let _ = app_handle.emit("scheduler_updated", ());
-            Ok(())
-        }
-        None => Err(format!("no pending message with id {id}")),
+    settings.validate()?;
+    let path = app_handle.path().app_config_dir().map_err(to_cmd_err)?.join("config.json");
+    {
+        let mut cfg = config.write().await;
+        let mut next = cfg.clone();
+        next.proactivity = settings;
+        next.save(&path).map_err(|e| format!("the settings could not be saved: {e}"))?;
+        *cfg = next;
     }
+    proactivity.reconsider();
+    Ok(())
 }
 
+/// The UI calls this once it listens for `proactive_message`.
 #[tauri::command]
-pub async fn cancel_deferred(
-    scheduler: State<'_, SharedScheduler>,
-    app_handle: tauri::AppHandle,
-    id: String,
-) -> CmdResult<()> {
-    let mut sched = scheduler.lock().await;
-    if sched.cancel(&id) {
-        let _ = app_handle.emit("scheduler_updated", ());
-        Ok(())
-    } else {
-        Err(format!("no pending message with id {id}"))
-    }
+pub async fn proactivity_ready(proactivity: State<'_, SharedProactivity>) -> CmdResult<()> {
+    proactivity.ui_ready();
+    Ok(())
 }
 
-/// Drain and return all due deferred messages (including overdue after restart).
-/// Called by the UI on mount so delivery uses the invoke return path, not a racey event.
+/// Really stop, including the model servers, even when closing the window would not.
 #[tauri::command]
-pub async fn flush_due_deferred(
-    scheduler: State<'_, SharedScheduler>,
-    app_handle: tauri::AppHandle,
-) -> CmdResult<Vec<crate::monitor::DeferredMessage>> {
-    let due = scheduler.lock().await.drain_due();
-    if !due.is_empty() {
-        let _ = app_handle.emit("scheduler_updated", ());
-    }
-    Ok(due)
-}
-
-/// Inject a fake <defer> response to test the proactivity pipeline end-to-end
-/// without needing the model to actually emit the tag.
-/// Dev-only — stripped from release builds.
-#[cfg(debug_assertions)]
-#[tauri::command]
-pub async fn test_defer(
-    scheduler: State<'_, SharedScheduler>,
-    app_handle: tauri::AppHandle,
-    message: String,
-    after_minutes: Option<i64>,
-) -> CmdResult<String> {
-    use crate::monitor::DeferredMessage;
-    use chrono::Utc;
-    use uuid::Uuid;
-
-    let mins = after_minutes.unwrap_or(1);
-    let msg = DeferredMessage {
-        id: Uuid::new_v4().to_string(),
-        message: message.clone(),
-        trigger: "manual_test".to_string(),
-        fire_at: Utc::now() + chrono::Duration::minutes(mins),
-    };
-    let id = msg.id.clone();
-    scheduler.lock().await.add(msg);
-    let _ = app_handle.emit("scheduler_updated", ());
-    // If after_minutes == 0, fire immediately for testing
-    if mins == 0 {
-        if let Some(m) = scheduler.lock().await.fire_now(&id) {
-            app_handle.emit("proactive_message", &m).map_err(to_cmd_err)?;
-            let _ = app_handle.emit("scheduler_updated", ());
-            return Ok(format!("fired immediately: {}", m.message));
-        }
-    }
-    Ok(format!("scheduled in {mins} min — use 'Fire Now' in Scheduler panel or set after_minutes=0"))
+pub async fn quit_app(app_handle: tauri::AppHandle) -> CmdResult<()> {
+    app_handle.exit(0);
+    Ok(())
 }

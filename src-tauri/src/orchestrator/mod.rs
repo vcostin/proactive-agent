@@ -1,6 +1,5 @@
 pub mod adapter;
 pub mod context;
-pub mod scheduler;
 
 use anyhow::Result;
 use chrono::Utc;
@@ -9,11 +8,10 @@ use serde::Deserialize;
 use std::sync::{Arc, OnceLock};
 use tauri::Emitter;
 use tokio::sync::RwLock;
-use uuid::Uuid;
 
 use crate::config::AppConfig;
 use crate::memory::{MemoryStore, NewTurn, Role};
-use crate::monitor::DeferredMessage;
+use crate::proactivity::{FollowupKind, NewFollowup, When};
 
 use adapter::{ChatRequest, Delta, GenParams, LlamaCppAdapter, ModelAdapter};
 use context::{AssembledContext, Turn};
@@ -64,7 +62,7 @@ impl Orchestrator {
         &mut self,
         user_input: String,
         app_handle: &tauri::AppHandle,
-    ) -> Result<(String, Option<DeferredMessage>)> {
+    ) -> Result<(String, Option<NewFollowup>)> {
         // Snapshot config — release lock before async LLM call
         let (persona, top_k_ep, top_k_sem, window, temperature, top_p) = {
             let cfg = self.config.read().await;
@@ -172,7 +170,7 @@ impl Orchestrator {
 /// Strip `<defer>` tag and parse its JSON payload.
 /// Handles both `<defer>{...}</defer>` (proper) and `<defer>{...}` (no closing tag —
 /// models often omit the closing tag). JSON must start with `{`.
-fn parse_defer(response: &str) -> (String, Option<DeferredMessage>) {
+fn parse_defer(response: &str) -> (String, Option<NewFollowup>) {
     let re = DEFER_RE.get_or_init(|| {
         // Match <defer> followed by JSON up to </defer> or end-of-string
         Regex::new(r"(?s)<defer>\s*(\{.*?\})(?:\s*</defer>|$|\n)").expect("static regex is valid")
@@ -191,12 +189,11 @@ fn parse_defer(response: &str) -> (String, Option<DeferredMessage>) {
 
         match serde_json::from_str::<DeferJson>(json_str.trim()) {
             Ok(d) => {
-                let msg = DeferredMessage {
-                    id: Uuid::new_v4().to_string(),
+                let msg = NewFollowup {
+                    kind: FollowupKind::Reminder,
                     message: d.message,
-                    trigger: d.trigger,
-                    fire_at: Utc::now()
-                        + chrono::Duration::minutes(d.after_minutes),
+                    reason: d.trigger,
+                    when: When::AfterMinutes(d.after_minutes as f64),
                 };
                 return (cleaned, Some(msg));
             }

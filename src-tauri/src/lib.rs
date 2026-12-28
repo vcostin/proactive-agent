@@ -15,7 +15,8 @@ pub use constants::SIDECAR_HOST;
 
 use config::AppConfig;
 use monitor::{new_event_log, run_monitor_loop, SharedEventLog};
-use orchestrator::{scheduler::ProactivityScheduler, Orchestrator};
+use orchestrator::Orchestrator;
+use proactivity::{desktop, Proactivity};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tauri::{Emitter, Manager};
@@ -23,7 +24,7 @@ use tokio::sync::{Mutex, RwLock};
 
 pub type SharedConfig = Arc<RwLock<AppConfig>>;
 pub type SharedOrchestrator = Arc<Mutex<Option<Orchestrator>>>;
-pub type SharedScheduler = Arc<Mutex<ProactivityScheduler>>;
+pub type SharedProactivity = Arc<Proactivity>;
 pub type SharedChatChild = Arc<Mutex<Option<tokio::process::Child>>>;
 /// Active VoiceSession. None = not recording.
 pub type SharedVoiceSession = Arc<std::sync::Mutex<Option<audio::VoiceSession>>>;
@@ -32,6 +33,8 @@ pub type SharedPiperSpeak =
     Arc<audio::PiperSpeak<audio::PiperPlayEngine, audio::DebugEventSpeakLog>>;
 /// PIDs of all spawned sidecar processes — killed on app exit so DLLs are released.
 pub type SharedProcessPids = Arc<std::sync::Mutex<Vec<u32>>>;
+/// Set, under the PID lock, once the app is stopping: nothing may be spawned after that.
+static SHUTTING_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Live microphone energy (RMS as f32 bits) — updated by the capture thread, read by UI.
 pub type SharedAudioEnergy = Arc<std::sync::atomic::AtomicU32>;
 /// In-process Host STT engine. `None` = soft-fail / not ready (Core agent still up).
@@ -42,9 +45,12 @@ pub fn run() {
     audio::quiet_backend_probe_noise();
 
     tauri::Builder::default()
+        // First, so that a second launch hands over before it starts anything.
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| desktop::on_second_launch(app, &args)))
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            desktop::exit_if_only_asked_to_quit();
             let app_handle = app.handle().clone();
 
             let data_dir = app.path().app_data_dir().expect("cannot resolve app data dir");
@@ -61,15 +67,6 @@ pub fn run() {
             let models_dir = cfg.models_dir.clone();
             let config: SharedConfig = Arc::new(RwLock::new(cfg));
             let orchestrator: SharedOrchestrator = Arc::new(Mutex::new(None));
-            // Load persisted deferred queue; overdue items flush when the UI mounts
-            // (invoke return path — avoids losing events before listeners attach).
-            let queue_path = ProactivityScheduler::queue_path_beside_config(&config_path);
-            let scheduler: SharedScheduler = Arc::new(Mutex::new(
-                ProactivityScheduler::load(queue_path.clone()).unwrap_or_else(|e| {
-                    eprintln!("[SCHEDULER] failed to load deferred queue: {e}");
-                    ProactivityScheduler::with_persist(queue_path)
-                }),
-            ));
             let event_log: SharedEventLog = new_event_log();
             let chat_child: SharedChatChild = Arc::new(Mutex::new(None));
             let voice_session: SharedVoiceSession = Arc::new(std::sync::Mutex::new(None));
@@ -84,7 +81,6 @@ pub fn run() {
 
             app.manage(config.clone());
             app.manage(orchestrator.clone());
-            app.manage(scheduler.clone());
             app.manage(event_log.clone());
             app.manage(chat_child.clone());
             app.manage(voice_session.clone());
@@ -92,6 +88,7 @@ pub fn run() {
             app.manage(process_pids.clone());
             app.manage(audio_energy.clone());
             app.manage(stt_engine.clone());
+            let proactivity = desktop::start(&app_handle, config_path.parent().unwrap_or(&config_path));
 
             // Host STT: soft-fail load — Core agent stays up; rich diagnostics on failure.
             {
@@ -146,6 +143,10 @@ pub fn run() {
                 monitor::emit_debug_event(&handle_init, &log_init, "[ORCHESTRATOR]", "initialising…").await;
                 match Orchestrator::new(cfg_init).await {
                     Ok(o) => {
+                        proactivity.connect(
+                            Arc::new(proactivity::PlainSpeaker(o.memory.clone())),
+                            Arc::new(o.memory.clone()),
+                        );
                         *orch_init.lock().await = Some(o);
                         monitor::emit_debug_event(&handle_init, &log_init, "[ORCHESTRATOR]", "ready").await;
                         let _ = handle_init.emit("orchestrator_ready", ());
@@ -156,12 +157,6 @@ pub fn run() {
                         let _ = handle_init.emit("init_error", e.to_string());
                     }
                 }
-            });
-
-            let sched_loop = scheduler.clone();
-            let handle_sched = app_handle.clone();
-            tauri::async_runtime::spawn(async move {
-                orchestrator::scheduler::run_scheduler_loop(sched_loop, handle_sched).await;
             });
 
             let cfg_monitor = config.clone();
@@ -195,14 +190,17 @@ pub fn run() {
             commands::memory::get_memories,
             commands::debug::get_system_status,
             commands::chat::get_last_context,
-            commands::proactivity::fire_deferred_now,
-            commands::proactivity::cancel_deferred,
-            commands::proactivity::flush_due_deferred,
+            commands::proactivity::list_followups,
+            commands::proactivity::cancel_followup,
+            commands::proactivity::fire_followup_now,
+            commands::proactivity::get_proactivity_settings,
+            commands::proactivity::set_proactivity_settings,
+            commands::proactivity::proactivity_ready,
+            commands::proactivity::quit_app,
             commands::models::list_models,
             commands::debug::get_debug_events,
             commands::models::get_gen_settings,
             commands::models::set_gen_settings,
-            #[cfg(debug_assertions)] commands::proactivity::test_defer,
             #[cfg(debug_assertions)] commands::debug::diagnose_chat_server,
             commands::voice::speak_text,
             commands::voice::stop_speaking,
@@ -220,11 +218,11 @@ pub fn run() {
                 tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => {
                     kill_all_sidecars(app_handle);
                 }
-                tauri::RunEvent::WindowEvent { event, .. } => {
-                    if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
-                        kill_all_sidecars(app_handle);
-                    }
-                }
+                tauri::RunEvent::WindowEvent {
+                    event: tauri::WindowEvent::CloseRequested { api, .. }, ..
+                } => desktop::on_close_requested(app_handle, &api),
+                #[cfg(target_os = "macos")]
+                tauri::RunEvent::Reopen { .. } => desktop::show_window(app_handle),
                 _ => {}
             }
         });
@@ -238,6 +236,7 @@ fn kill_all_sidecars(app_handle: &tauri::AppHandle) {
 
     if let Some(pids) = app_handle.try_state::<SharedProcessPids>() {
         if let Ok(list) = pids.inner().lock() {
+            SHUTTING_DOWN.store(true, std::sync::atomic::Ordering::SeqCst);
             for &pid in list.iter() {
                 if pid == 0 || !seen.insert(pid) {
                     continue;
@@ -469,6 +468,21 @@ fn make_cmd(binary: &PathBuf, bin_dir: &PathBuf) -> tokio::process::Command {
     cmd
 }
 
+/// Spawn and register in one step, so that a sidecar cannot slip past `kill_all_sidecars`
+/// and outlive the app.
+fn spawn_tracked(
+    cmd: &mut tokio::process::Command,
+    pids: &SharedProcessPids,
+) -> std::io::Result<tokio::process::Child> {
+    let mut list = pids.lock().unwrap_or_else(|e| e.into_inner());
+    if SHUTTING_DOWN.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(std::io::Error::other("the app is quitting"));
+    }
+    let child = cmd.spawn()?;
+    list.extend(child.id());
+    Ok(child)
+}
+
 pub fn start_chat_server(
     model_path: String,
     port: u16,
@@ -500,22 +514,20 @@ pub fn start_chat_server(
         monitor::push_event(&event_log, "[ADAPTER]",
             format!("llama (chat) launching → {}", binary.display()));
 
-        let spawn_result = make_cmd(&binary, &dll_dir)
-            .args(["--model", &model_path,
+        let mut cmd = make_cmd(&binary, &dll_dir);
+        cmd.args(["--model", &model_path,
                    "--port", &port.to_string(),
                    "--host", SIDECAR_HOST,
                    "--ctx-size", "4096",
                    "-ngl", "999",
-                   "--alias", "llama-chat"])
-            .spawn();
+                   "--alias", "llama-chat"]);
+        let spawn_result = spawn_tracked(&mut cmd, &pids);
 
         match spawn_result {
             Ok(mut child) => {
                 let pid = child.id().unwrap_or(0);
                 monitor::push_event(&event_log, "[ADAPTER]",
                     format!("llama (chat) started (pid {pid})"));
-                // Register PID for graceful shutdown
-                if let Ok(mut list) = pids.lock() { list.push(pid); }
                 let stderr = child.stderr.take();
                 let stdout = child.stdout.take();
                 { *chat_child.lock().await = Some(child); }
@@ -612,15 +624,13 @@ fn spawn_direct(
         monitor::push_event(&event_log, "[ADAPTER]",
             format!("{display_name} launching → {}", binary.display()));
 
-        let spawn_result = make_cmd(&binary, &dll_dir).args(&args).spawn();
+        let spawn_result = spawn_tracked(make_cmd(&binary, &dll_dir).args(&args), &pids);
 
         match spawn_result {
             Ok(mut child) => {
                 let pid = child.id().unwrap_or(0);
                 monitor::push_event(&event_log, "[ADAPTER]",
                     format!("{display_name} started (pid {pid})"));
-                // Register for graceful shutdown
-                if let Ok(mut list) = pids.lock() { list.push(pid); }
                 let stderr = child.stderr.take();
                 let stdout = child.stdout.take();
 
