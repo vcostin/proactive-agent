@@ -13,7 +13,6 @@ pub use setup::{check_system_deps, DownloadProgress};
 pub(crate) use std::collections::HashMap;
 pub(crate) use std::sync::Arc;
 
-pub(crate) use futures::StreamExt;
 pub(crate) use serde::Serialize;
 pub(crate) use tauri::{Emitter, Manager, State};
 pub(crate) use tauri_plugin_dialog::DialogExt;
@@ -23,7 +22,7 @@ pub(crate) use crate::orchestrator::context::AssembledContext;
 pub(crate) use crate::monitor::SharedEventLog;
 pub(crate) use crate::orchestrator::Agent;
 pub(crate) use crate::{
-    SharedAgent, SharedAudioEnergy, SharedConfig, SharedPiperSpeak, SharedScheduler, SharedSidecars,
+    SharedAgent, SharedAudioEnergy, SharedConfig, SharedPiperSpeak, SharedProactivity, SharedSidecars,
     SharedSttEngine, SharedVoiceSession,
 };
 

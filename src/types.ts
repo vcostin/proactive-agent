@@ -46,7 +46,6 @@ export interface PrerequisiteCheck {
   status: 'ok' | 'missing' | 'degraded' | 'not_applicable';
   guidance: string | null;
   applicable: boolean;
-  install_helper_exception: string | null;
 }
 
 export interface SystemDeps {
@@ -68,20 +67,61 @@ export interface ModelInfo {
   param_count: string;
   file_size_bytes: number;
   last_modified: string;
+  /** Absolute path, if the backend provides one (`filename` may be relative). */
+  path?: string;
 }
 
-export interface ChatMessage {
+// ── IPC contract ─────────────────────────────────────────────────────────────
+
+export type ChatRole = 'user' | 'assistant' | 'proactive';
+
+export interface ChatTurn {
   id: string;
-  role: 'user' | 'assistant' | 'proactive';
+  role: ChatRole;
   content: string;
-  timestamp: string;
+  created_at: string;
+  stopped?: boolean;
 }
 
-export interface DeferredMessage {
+export type ChatPhase = 'waiting_for_model' | 'thinking' | 'writing' | 'idle';
+
+export interface ChatDelta {
+  kind: 'reasoning' | 'content';
+  text: string;
+}
+
+export interface GenSettings {
+  temperature: number;
+  top_p: number;
+  context_window_tokens: number;
+  thinking: boolean;
+  /** null means Automatic. */
+  gpu_layers: number | null;
+}
+
+export interface Fact {
   id: string;
+  text: string;
+  category: string;
+  created_at: string;
+}
+
+export interface Followup {
+  id: string;
+  kind: 'reminder' | 'check_in';
   message: string;
-  trigger: string;
+  reason: string;
   fire_at: string;
+  created_at: string;
+}
+
+export interface ProactivityConfig {
+  check_ins: boolean;
+  max_check_ins_per_day: number;
+  quiet_start: string;
+  quiet_end: string;
+  desktop_notifications: boolean;
+  keep_running_in_background: boolean;
 }
 
 // ── Debug / monitor types ─────────────────────────────────────────────────────
@@ -115,17 +155,11 @@ export interface AudioState {
   tts_buffer_fill_pct: number;
 }
 
-export interface SchedulerState {
-  pending: DeferredMessage[];
-  last_fired: DeferredMessage | null;
-}
-
 export interface SystemStatus {
   sidecars: Record<string, SidecarHealthEvent>;
   active_model: ModelInfo | null;
   memory: MemoryStats;
   audio: AudioState;
-  scheduler: SchedulerState;
 }
 
 export interface ContextBlock {

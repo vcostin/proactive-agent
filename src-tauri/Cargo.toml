@@ -12,7 +12,9 @@ crate-type = ["lib", "cdylib", "staticlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon"] }
+# 2.5 needs a newer Tauri than the locked one.
+tauri-plugin-single-instance = "~2.4"
 tauri-plugin-shell = "2"
 tauri-plugin-dialog = "2"
 
@@ -41,9 +43,17 @@ parakeet-rs = { version = "0.3", default-features = false, features = ["cpu", "l
 ort = { version = "2.0.0-rc.12", default-features = false, features = ["std", "ndarray", "api-24", "load-dynamic"] }
 ndarray = "0.17"
 
+# On Linux tauri-plugin-notification hides both clicks and failures, so talk to the
+# notification service directly there.
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = "5"
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+tauri-plugin-notification = "~2.3"
+
 [dev-dependencies]
-# Paused time, for tests about waiting.
-tokio = { version = "1", features = ["full", "test-util"] }
+chrono-tz = "0.10"
+tokio = { version = "1", features = ["test-util"] }
 
 [package.metadata.bundle]
 identifier = "com.proactive.agent"

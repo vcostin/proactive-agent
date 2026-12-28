@@ -9,7 +9,7 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use super::adapter::{FunctionCall, ToolSpec};
-use super::clock::Clock;
+use super::clock::{Clock, LocalTime};
 use super::prompt::{followup_line, long_time, short_id, span};
 use crate::memory::MemoryStore;
 use crate::proactivity::{Followup, FollowupBook, FollowupKind, NewFollowup, When};

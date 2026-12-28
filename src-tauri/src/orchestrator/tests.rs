@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use tokio::sync::{watch, RwLock};
 
 use super::adapter::{ChatRequest, Completion, Delta, FunctionCall, LlamaCppAdapter, ModelAdapter, ToolCall};
-use super::clock::Clock;
+use super::clock::{Clock, LocalTime};
 use super::server::{LlamaServer, ModelServer, ServerState};
 use super::testing::{serve, serve_embeddings, FixedClock, InMemoryFollowups, Response};
 use super::{context, Agent, ChatEvent, ChatState, EventSink};
@@ -306,7 +306,7 @@ async fn a_remembered_fact_is_in_later_prompts() {
     let fact = json!({"fact": "The user drinks coffee without sugar.", "category": "preference"});
     s.model.then([Step::Call("remember_fact", fact), Step::Say("Noted.")]);
     s.send("I take my coffee without sugar").await.unwrap();
-    s.send("order me a coffee please").await.unwrap();
+    s.send("a coffee without sugar please").await.unwrap();
     let prompt = s.model.last_request().messages.pop().unwrap().content;
     assert!(prompt.contains("The user drinks coffee without sugar. (noted "), "{prompt}");
 }
@@ -509,7 +509,7 @@ async fn recalled_turns_are_dated_labelled_and_not_repeated() {
     let embed = serve_embeddings().await.unwrap();
     let s = setup_with(8192, embed.port);
     s.record(Role::User, "My sister Ana moved to Lisbon", "2026-03-02T10:00:00+02:00").await;
-    s.record(Role::Assistant, "Lisbon suits Ana!", "2026-03-02T10:00:09+02:00").await;
+    s.record(Role::Assistant, "How does your sister Ana like Lisbon?", "2026-03-02T10:00:09+02:00").await;
     for i in 0..10 {
         let role = if i % 2 == 0 { Role::User } else { Role::Assistant };
         s.record(role, &format!("still about Lisbon {i}"), "2026-12-28T13:00:00+02:00").await;
@@ -518,7 +518,7 @@ async fn recalled_turns_are_dated_labelled_and_not_repeated() {
     let messages = s.model.last_request().messages;
     let last = &messages.last().unwrap().content;
     assert!(last.contains("- 2 Mar 2026, the user: My sister Ana moved to Lisbon"), "{last}");
-    assert!(last.contains("- 2 Mar 2026, you: Lisbon suits Ana!"), "{last}");
+    assert!(last.contains("- 2 Mar 2026, you: How does your sister Ana like Lisbon?"), "{last}");
     assert!(!last.contains("still about"), "turns already in the conversation were recalled: {last}");
 }
 
@@ -574,9 +574,22 @@ async fn a_reminder_is_never_lost_to_a_failing_model() {
         let due = vec![s.schedule("Call mum", 5.0).await, s.schedule("Buy milk", 6.0).await];
         s.model.then([step]);
         let turn = s.agent.speak_up(Occasion::Due(due)).await.unwrap().unwrap();
-        assert_eq!(turn.content, "- Call mum\n- Buy milk");
+        assert_eq!(turn.content, "A few things came up:\n- Call mum\n- Buy milk");
         assert_eq!(s.history(), [(Role::Proactive, turn.content.clone())]);
     }
+}
+
+#[tokio::test]
+async fn a_hanging_embedding_server_neither_loses_nor_repeats_a_reminder() {
+    let hanging = serve(|_, _| std::future::pending::<Response>()).await.unwrap();
+    let s = setup_with(8192, hanging.port);
+    let due = s.schedule("Call mum", 5.0).await;
+    s.model.then([Step::Fail]);
+    let started = std::time::Instant::now();
+    let turn = s.agent.speak_up(Occasion::Due(vec![due])).await.unwrap().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(10));
+    let saved = s.agent.memory().recent_turns(10).unwrap();
+    assert_eq!(saved.iter().map(|t| &t.id).collect::<Vec<_>>(), [&turn.id]);
 }
 
 #[tokio::test(start_paused = true)]

@@ -1,8 +1,8 @@
 /// Application-wide constants.
 ///
-/// Rule: no literal URLs, model filenames, timeout values, or magic numbers
-/// outside this file (or their owning module if strictly local).
-/// This makes version bumps, URL changes, and timing adjustments a one-line edit.
+/// Rule: no model filenames, timeout values, or magic numbers outside this file
+/// (or their owning module if strictly local). Download URLs and versions live
+/// in `platform/pins.rs`.
 
 // ── Sidecar networking ────────────────────────────────────────────────────────
 
@@ -19,13 +19,16 @@ pub const STT_SAMPLE_RATE: u32 = 16_000;
 
 // ── Model filenames ───────────────────────────────────────────────────────────
 
-/// Embed model filename inside `models_dir`. Fixed — changing this requires
-/// re-embedding all stored vectors (schema encodes 768-dim).
-pub const EMBED_MODEL_FILE: &str = "nomic-embed-text-v1.5.Q8_0.gguf";
+/// Embed model filename inside `models_dir`. After a change, stored memories are
+/// embedded again in the background (see `memory::EmbedderProfile`).
+pub const EMBED_MODEL_FILE: &str = "embeddinggemma-300M-Q8_0.gguf";
+
+/// Embed models that earlier versions wrote into config.json.
+pub const RETIRED_EMBED_MODEL_FILES: &[&str] = &["nomic-embed-text-v1.5.Q8_0.gguf"];
 
 /// Embed model alias sent to llama-server via --alias. Must match the
 /// string used in embedding HTTP requests.
-pub const EMBED_MODEL_ALIAS: &str = "nomic-embed-text";
+pub const EMBED_MODEL_ALIAS: &str = "memory-embedder";
 
 /// Default Piper voice id (stable config value; files live under `models/tts/`).
 /// Must stay in sync with [`TTS_MODEL_FILE`]’s stem.
@@ -34,6 +37,9 @@ pub const TTS_DEFAULT_VOICE_ID: &str = "en_US-lessac-medium";
 /// Piper TTS default voice `.onnx` filename inside `models/tts/`.
 /// Stem must match [`TTS_DEFAULT_VOICE_ID`].
 pub const TTS_MODEL_FILE: &str = "en_US-lessac-medium.onnx";
+
+/// The default voice's configuration file, next to [`TTS_MODEL_FILE`].
+pub const TTS_MODEL_CONFIG_FILE: &str = "en_US-lessac-medium.onnx.json";
 
 /// Directory under binaries/ holding Host STT model artifacts.
 pub const STT_MODEL_REL_DIR: &str = "parakeet/models";
@@ -57,35 +63,6 @@ pub const ORT_LIB_FILENAME: &str = "onnxruntime.dll";
 pub const ORT_LIB_FILENAME: &str = "libonnxruntime.dylib";
 #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 pub const ORT_LIB_FILENAME: &str = "libonnxruntime.so";
-
-// ── Download URLs ─────────────────────────────────────────────────────────────
-
-/// nomic-embed-text GGUF download from HuggingFace.
-/// Update EMBED_MODEL_FILE when changing this URL.
-pub const EMBED_MODEL_URL: &str =
-    "https://huggingface.co/nomic-ai/nomic-embed-text-v1.5-GGUF/resolve/main/nomic-embed-text-v1.5.Q8_0.gguf";
-
-/// Parakeet TDT encoder download (istupakov/parakeet-tdt-0.6b-v3-onnx).
-pub const STT_ENCODER_URL: &str =
-    "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/encoder-model.int8.onnx";
-
-/// Parakeet TDT decoder-joint download.
-pub const STT_DECODER_URL: &str =
-    "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/decoder_joint-model.int8.onnx";
-
-/// Parakeet vocabulary download.
-pub const STT_VOCAB_URL: &str =
-    "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/vocab.txt";
-
-/// Visual C++ Redistributable 2022 x64 silent installer from Microsoft.
-/// TODO: pin to a specific versioned URL and update VCREDIST_SHA256 when bumping.
-pub const VCREDIST_URL: &str = "https://aka.ms/vs/17/release/vc_redist.x64.exe";
-
-/// SHA256 of the VCRedist installer. Intentionally a placeholder —
-/// replace with the real hash before shipping.
-/// Source: https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist
-pub const VCREDIST_SHA256: &str =
-    "c760c594b9f5e8cb76be9bba6e4a38b0dd13e3bd5a8cf4d05d4e7a4b5e1b2c3d4";
 
 // ── Timing ────────────────────────────────────────────────────────────────────
 

@@ -1,6 +1,20 @@
 //! Shared contract between the conversation loop (which schedules follow-ups and
 //! writes proactive messages) and the engine that decides when they are delivered.
 
+//!
+//! Delivery guarantee: a follow-up leaves the durable queue only once its message has
+//! been shown in the chat or as a desktop notification, so a crash can repeat a message
+//! but never lose one. See `engine` for how repeats are kept to the same chat turn.
+
+mod book;
+mod clock;
+pub(crate) mod desktop;
+mod engine;
+mod policy;
+
+pub use clock::{Clock, SystemClock};
+pub use engine::{verbatim, History, Proactivity};
+
 use anyhow::Result;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};

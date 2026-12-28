@@ -1,24 +1,19 @@
-//! The time as the user sees it. Injected, so tests and evaluations can fix it.
+//! The time as the user sees it, with the UTC offset in force at that moment.
 
-use chrono::{DateTime, FixedOffset, Local, Utc};
+use chrono::{DateTime, FixedOffset, Offset, Utc};
 
-pub trait Clock: Send + Sync {
-    fn now(&self) -> DateTime<Utc>;
-    /// `t` on the user's wall clock, using the offset in force at that moment.
-    fn local(&self, t: DateTime<Utc>) -> DateTime<FixedOffset>;
+pub use crate::proactivity::{Clock, SystemClock};
+
+pub trait LocalTime: Clock {
+    fn local(&self, t: DateTime<Utc>) -> DateTime<FixedOffset> {
+        let seconds = (self.to_local(t) - t.naive_utc()).num_seconds();
+        let offset = FixedOffset::east_opt(seconds as i32).unwrap_or(Utc.fix());
+        t.with_timezone(&offset)
+    }
 
     fn now_local(&self) -> DateTime<FixedOffset> {
         self.local(self.now())
     }
 }
 
-pub struct SystemClock;
-
-impl Clock for SystemClock {
-    fn now(&self) -> DateTime<Utc> {
-        Utc::now()
-    }
-    fn local(&self, t: DateTime<Utc>) -> DateTime<FixedOffset> {
-        t.with_timezone(&Local).fixed_offset()
-    }
-}
+impl<C: Clock + ?Sized> LocalTime for C {}

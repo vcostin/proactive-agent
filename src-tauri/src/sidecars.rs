@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -74,7 +74,7 @@ fn embed_args(cfg: &AppConfig) -> Vec<String> {
         "--host", SIDECAR_HOST,
         "--port", &cfg.embed_port.to_string(),
         "--device", "none",
-        "--n-gpu-layers", "0",
+        "--threads", "4",
         "--ctx-size", "2048",
         // A text has to fit one physical batch to be embedded.
         "--batch-size", "2048",
@@ -87,29 +87,35 @@ fn embed_args(cfg: &AppConfig) -> Vec<String> {
     .into()
 }
 
+/// Processes we started that have not exited.
+#[derive(Default)]
+struct Processes {
+    pids: Vec<u32>,
+    /// The app is quitting: nothing may be started any more.
+    closing: bool,
+}
+
 pub struct Sidecars {
     log: SharedEventLog,
-    /// Processes we started that have not exited.
-    pids: Mutex<Vec<u32>>,
+    processes: Arc<Mutex<Processes>>,
     chat: watch::Sender<ServerState>,
     /// Serialises stopping and starting the chat server.
     lifecycle: tokio::sync::Mutex<()>,
     /// Number of the latest start or stop request. Older ones give up.
     request: AtomicU64,
-    embed_running: AtomicBool,
-    closing: AtomicBool,
+    /// The embedding server, if it was ever started. Held while starting it.
+    embed: tokio::sync::Mutex<Option<u32>>,
 }
 
 impl Sidecars {
     pub fn new(log: SharedEventLog) -> Arc<Self> {
         Arc::new(Self {
             log,
-            pids: Mutex::default(),
+            processes: Default::default(),
             chat: watch::Sender::new(ServerState::NotConfigured),
             lifecycle: Default::default(),
             request: Default::default(),
-            embed_running: Default::default(),
-            closing: Default::default(),
+            embed: Default::default(),
         })
     }
 
@@ -163,8 +169,7 @@ impl Sidecars {
         }
         let child = self
             .spawn("llama (chat)", launch.port, launch.args())
-            .await
-            .map_err(|why| format!("{why} Then select the model again in the Models tab."))?;
+            .await?;
         let pid = child.id().unwrap_or_default();
         self.chat.send_replace(ServerState::Running { pid });
         let me = self.clone();
@@ -185,26 +190,31 @@ impl Sidecars {
 
     /// Start the embedding server unless it runs already or its model is not there yet.
     pub async fn ensure_embed(self: &Arc<Self>, cfg: &AppConfig) {
+        let mut current = self.embed.lock().await;
+        if current.is_some_and(|pid| self.is_running(pid)) {
+            return;
+        }
         if !cfg.embed_model_path().is_file() {
             self.note("llama (embed): model not installed — open Setup repair");
             return;
         }
-        if self.embed_running.swap(true, Ordering::SeqCst) {
-            return;
-        }
         match self.spawn("llama (embed)", cfg.embed_port, embed_args(cfg)).await {
             Ok(child) => {
+                *current = child.id();
                 let me = self.clone();
-                tauri::async_runtime::spawn(async move {
-                    me.supervise(child, "llama (embed)").await;
-                    me.embed_running.store(false, Ordering::SeqCst);
-                });
+                tauri::async_runtime::spawn(async move { me.supervise(child, "llama (embed)").await });
             }
-            Err(why) => {
-                self.embed_running.store(false, Ordering::SeqCst);
-                self.note(format!("llama (embed): {why}"));
-            }
+            Err(why) => self.note(format!("llama (embed): {why}")),
         }
+    }
+
+    /// Start the embedding server from the files as they are now.
+    pub async fn restart_embed(self: &Arc<Self>, cfg: &AppConfig) {
+        let old = *self.embed.lock().await;
+        if let Some(pid) = old {
+            self.stop_process(pid).await;
+        }
+        self.ensure_embed(cfg).await;
     }
 
     async fn spawn(&self, name: &str, port: u16, args: Vec<String>) -> Result<Child, String> {
@@ -216,7 +226,8 @@ impl Sidecars {
             if waiting.elapsed() > Duration::from_secs(2) {
                 return Err(format!(
                     "Port {port} is in use by another program, so the model server cannot start. \
-                     Close that program (it may be a llama-server from an earlier run)."
+                     Close that program (it may be a llama-server from an earlier run), then select \
+                     the model again in the Models tab."
                 ));
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -224,14 +235,10 @@ impl Sidecars {
         self.note(format!("{name} launching → {} {}", binary.display(), args.join(" ")));
         let mut cmd = make_cmd(&binary);
         cmd.args(args);
-        let child = spawn_tied_to_app(cmd).await.map_err(|e| format!("llama-server could not be started: {e}"))?;
-        let pid = child.id().unwrap_or_default();
-        self.pids().push(pid);
-        self.note(format!("{name} started (pid {pid})"));
-        if self.closing.load(Ordering::SeqCst) {
-            // The app began to exit while we were starting.
-            signal_group(pid, true);
-        }
+        let child = spawn_tied_to_app(cmd, self.processes.clone())
+            .await
+            .map_err(|e| format!("llama-server could not be started: {e}"))?;
+        self.note(format!("{name} started (pid {})", child.id().unwrap_or_default()));
         Ok(child)
     }
 
@@ -248,7 +255,7 @@ impl Sidecars {
             },
             Err(e) => e.to_string(),
         };
-        self.pids().retain(|p| *p != pid);
+        self.processes().pids.retain(|p| *p != pid);
         self.note(format!("{name} exited: {why}"));
         match last_error.into_inner().unwrap_or_else(|e| e.into_inner()) {
             Some(line) => format!("{why}: {line}"),
@@ -280,7 +287,7 @@ impl Sidecars {
         let started = Instant::now();
         signal_group(pid, false);
         let mut forced = false;
-        while self.pids().contains(&pid) && started.elapsed() < STOP_LIMIT {
+        while self.is_running(pid) && started.elapsed() < STOP_LIMIT {
             if !forced && started.elapsed() > STOP_LIMIT / 2 {
                 signal_group(pid, true);
                 forced = true;
@@ -291,8 +298,11 @@ impl Sidecars {
 
     /// Stop everything at once. Blocks briefly; meant for app exit and safe to call twice.
     pub fn kill_all(&self) {
-        self.closing.store(true, Ordering::SeqCst);
-        let pids = self.pids().clone();
+        let pids = {
+            let mut processes = self.processes();
+            processes.closing = true;
+            processes.pids.clone()
+        };
         if pids.is_empty() {
             return;
         }
@@ -305,8 +315,12 @@ impl Sidecars {
         }
     }
 
-    fn pids(&self) -> std::sync::MutexGuard<'_, Vec<u32>> {
-        self.pids.lock().unwrap_or_else(|e| e.into_inner())
+    fn processes(&self) -> std::sync::MutexGuard<'_, Processes> {
+        self.processes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn is_running(&self, pid: u32) -> bool {
+        self.processes().pids.contains(&pid)
     }
 
     fn note(&self, message: impl Into<String>) {
@@ -348,7 +362,17 @@ fn signal_group(pid: u32, force: bool) {
 /// Spawn so that the process ends with the app, even if the app crashes: a leftover server
 /// would hold the port and the GPU memory. Linux only; elsewhere a leftover is reported
 /// when its port turns out to be taken.
-async fn spawn_tied_to_app(mut cmd: Command) -> std::io::Result<Child> {
+async fn spawn_tied_to_app(mut cmd: Command, processes: Arc<Mutex<Processes>>) -> std::io::Result<Child> {
+    // Spawned and registered in one step, so that it cannot slip past `kill_all`.
+    let start = move |cmd: &mut Command| {
+        let mut processes = processes.lock().unwrap_or_else(|e| e.into_inner());
+        if processes.closing {
+            return Err(std::io::Error::other("the app is quitting"));
+        }
+        let child = cmd.spawn()?;
+        processes.pids.extend(child.id());
+        Ok(child)
+    };
     #[cfg(target_os = "linux")]
     {
         // The kernel watches the *thread* that spawned the process, so that has to be one
@@ -372,13 +396,13 @@ async fn spawn_tied_to_app(mut cmd: Command) -> std::io::Result<Child> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let job: Job = Box::new(move || {
             let _runtime = runtime.enter();
-            let _ = tx.send(cmd.spawn());
+            let _ = tx.send(start(&mut cmd));
         });
         SPAWNER.send(job).map_err(|_| std::io::Error::other("the spawner thread is gone"))?;
         rx.await.map_err(std::io::Error::other)?
     }
     #[cfg(not(target_os = "linux"))]
-    cmd.spawn()
+    start(&mut cmd)
 }
 
 /// Locate a sidecar binary.
@@ -475,6 +499,14 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn nothing_starts_once_the_app_is_quitting() {
+        let sidecars = Sidecars::new(crate::monitor::new_event_log());
+        sidecars.kill_all();
+        let started = spawn_tied_to_app(Command::new("true"), sidecars.processes.clone()).await;
+        assert!(started.is_err() && sidecars.processes().pids.is_empty());
+    }
+
+    #[tokio::test]
     async fn a_server_that_exits_is_reported_with_its_reason() {
         if find_sidecar("llama-server").is_none() {
             return;
@@ -491,7 +523,7 @@ mod tests {
             .unwrap()
             .clone();
         assert!(matches!(&down, ServerState::Down(why) if why.contains("stopped")), "{down:?}");
-        assert!(sidecars.pids().is_empty());
+        assert!(sidecars.processes().pids.is_empty());
         let _ = std::fs::remove_file(model);
     }
 }

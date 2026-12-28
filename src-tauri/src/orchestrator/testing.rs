@@ -7,22 +7,29 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
-use chrono::{DateTime, FixedOffset, NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, FixedOffset, MappedLocalTime, NaiveDateTime, TimeZone, Utc};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use uuid::Uuid;
 
-use super::clock::Clock;
+use super::clock::{Clock, LocalTime};
 use crate::proactivity::{Followup, FollowupBook, NewFollowup, When};
 
 /// Always the same moment, in a fixed time zone.
 pub struct FixedClock(pub DateTime<FixedOffset>);
 
+#[async_trait]
 impl Clock for FixedClock {
     fn now(&self) -> DateTime<Utc> {
         self.0.to_utc()
     }
-    fn local(&self, t: DateTime<Utc>) -> DateTime<FixedOffset> {
-        t.with_timezone(self.0.offset())
+    fn to_local(&self, t: DateTime<Utc>) -> NaiveDateTime {
+        t.with_timezone(self.0.offset()).naive_local()
+    }
+    fn from_local(&self, t: NaiveDateTime) -> MappedLocalTime<DateTime<Utc>> {
+        self.0.offset().from_local_datetime(&t).map(|t| t.to_utc())
+    }
+    async fn sleep_until(&self, _: DateTime<Utc>) {
+        std::future::pending().await
     }
 }
 
@@ -165,8 +172,11 @@ pub async fn serve_embeddings() -> Result<HttpStub> {
             .ok()
             .and_then(|v| v["input"].as_str().map(str::to_lowercase))
             .unwrap_or_default();
+        // Only the text itself, not the prefix that tells a query from a document.
+        let input = input.rsplit(['|', '\n']).next().unwrap_or_default().trim();
+        let input = input.trim_start_matches("query: ").trim_start_matches("text: ");
         let mut v = vec![0.0f32; 768];
-        for word in input.split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() > 3 && !w.starts_with("search")) {
+        for word in input.split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() > 3) {
             let hash = word.bytes().fold(5381usize, |h, b| h.wrapping_mul(33) ^ b as usize);
             v[hash % 768] += 1.0;
         }

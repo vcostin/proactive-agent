@@ -1,30 +1,26 @@
-import { invoke } from '@tauri-apps/api/core';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
+import { api } from '../ipc.ts';
 
-/** Polls the live mic energy level (0–1) at 50ms intervals while listening. */
+/** Polls the live mic level (0–1) while listening. */
 export function useAudioEnergy(listening: boolean) {
   const [energy, setEnergy] = useState(0);
-  const frameRef = useRef<number>(0);
 
   useEffect(() => {
-    if (!listening) { setEnergy(0); return; }
-
+    if (!listening) return;
     let active = true;
+    let timer: number | undefined;
     const poll = async () => {
-      if (!active) return;
       try {
-        const raw = await invoke<number>('get_audio_energy');
-        // Raw RMS is 0.001–0.05 range. Scale to 0–1 for the visualiser.
-        // sqrt gives a more natural-feeling response curve.
-        setEnergy(Math.min(1, Math.sqrt(raw) * 4));
-      } catch { /* ignore */ }
-      frameRef.current = window.setTimeout(poll, 50);
+        const raw = await api.getAudioEnergy();
+        // Raw RMS is about 0.001–0.05; sqrt gives a natural response curve.
+        if (active) setEnergy(Math.min(1, Math.sqrt(raw) * 4));
+      } catch { /* the meter is cosmetic */ }
+      if (active) timer = window.setTimeout(poll, 80);
     };
-    poll();
-
+    void poll();
     return () => {
       active = false;
-      clearTimeout(frameRef.current);
+      clearTimeout(timer);
       setEnergy(0);
     };
   }, [listening]);

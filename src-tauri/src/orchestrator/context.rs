@@ -7,7 +7,7 @@ use futures::future::join_all;
 use serde::{Deserialize, Serialize};
 
 use super::adapter::{Message, ToolSpec};
-use super::clock::Clock;
+use super::clock::{Clock, LocalTime};
 use super::prompt;
 use super::server::ModelServer;
 use crate::memory::{Recall, Role, StoredTurn};

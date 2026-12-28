@@ -8,7 +8,6 @@ pub mod adapter;
 pub mod clock;
 pub mod context;
 mod prompt;
-pub mod scheduler;
 pub mod server;
 mod initiative;
 mod reply;
@@ -424,17 +423,13 @@ impl Agent {
         }
     }
 
-    /// Save a turn. The user gets the text even when saving fails or embedding is slow.
+    /// Save a turn. The user gets the text even when saving fails or embedding is slow: the
+    /// text is stored first, and an embedding cut off here is made up for by the memory loop.
     async fn save(&self, role: Role, content: String, created_at: chrono::DateTime<chrono::Utc>) -> StoredTurn {
-        let memory = self.memory().clone();
         let new = NewTurn { role, content: content.clone(), created_at };
-        // Spawned, so that embedding goes on after we stop waiting for it.
-        let saving = tokio::spawn(async move { memory.record_turn(new).await });
-        match tokio::time::timeout(SAVE_LIMIT, saving).await {
-            Ok(Ok(Ok(turn))) => return turn,
-            Ok(Ok(Err(e))) => eprintln!("[MEMORY] could not save turn: {e:#}"),
-            Ok(Err(e)) => eprintln!("[MEMORY] could not save turn: {e}"),
-            // The text is stored before the embedding is made, so the turn is there.
+        match tokio::time::timeout(SAVE_LIMIT, self.memory().record_turn(new)).await {
+            Ok(Ok(turn)) => return turn,
+            Ok(Err(e)) => eprintln!("[MEMORY] could not save turn: {e:#}"),
             Err(_) => {
                 let recent = self.memory().recent_turns(4).unwrap_or_default();
                 let same = |t: &StoredTurn| t.role == role && t.created_at == created_at && t.content == content;

@@ -7,7 +7,7 @@ use chrono::{DateTime, Duration, FixedOffset, NaiveDateTime, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::clock::Clock;
+use super::clock::{Clock, LocalTime};
 use crate::memory::{Fact, Role, StoredTurn};
 use crate::proactivity::{Followup, FollowupKind};
 

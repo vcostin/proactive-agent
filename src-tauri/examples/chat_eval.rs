@@ -18,7 +18,7 @@ use futures::StreamExt;
 use proactive_agent_lib::config::AppConfig;
 use proactive_agent_lib::memory::{MemoryStore, NewTurn, Role};
 use proactive_agent_lib::orchestrator::adapter::{ChatRequest, Completion, Delta, LlamaCppAdapter, ModelAdapter};
-use proactive_agent_lib::orchestrator::clock::Clock;
+use proactive_agent_lib::orchestrator::clock::{Clock, LocalTime};
 use proactive_agent_lib::orchestrator::server::{LlamaServer, ModelServer};
 use proactive_agent_lib::orchestrator::testing::{serve_embeddings, FixedClock, InMemoryFollowups};
 use proactive_agent_lib::orchestrator::{Agent, ChatEvent, EventSink};

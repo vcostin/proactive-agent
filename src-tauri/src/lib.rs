@@ -18,21 +18,21 @@ pub use sidecars::find_sidecar;
 use config::AppConfig;
 use monitor::{new_event_log, run_monitor_loop, SharedEventLog};
 use orchestrator::adapter::LlamaCppAdapter;
-use orchestrator::clock::{Clock, SystemClock};
 use orchestrator::server::LlamaServer;
-use orchestrator::{scheduler::ProactivityScheduler, Agent};
+use orchestrator::Agent;
+use proactivity::{desktop, Proactivity, SystemClock};
 use sidecars::{kill_all_sidecars, Sidecars};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tauri::{Emitter, Manager};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::RwLock;
 
 pub type SharedConfig = Arc<RwLock<AppConfig>>;
 /// The conversation, or the reason there is none, worded for the user.
 pub type SharedAgent = Result<Arc<Agent>, String>;
 /// The llama.cpp processes this app started.
 pub type SharedSidecars = Arc<Sidecars>;
-pub type SharedScheduler = Arc<Mutex<ProactivityScheduler>>;
+pub type SharedProactivity = Arc<Proactivity>;
 /// Active VoiceSession. None = not recording.
 pub type SharedVoiceSession = Arc<std::sync::Mutex<Option<audio::VoiceSession>>>;
 /// Cancels in-flight Piper playback when a new speak/preview starts (owned by PiperSpeak).
@@ -48,9 +48,12 @@ pub fn run() {
     audio::quiet_backend_probe_noise();
 
     tauri::Builder::default()
+        // First, so that a second launch hands over before it starts anything.
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| desktop::on_second_launch(app, &args)))
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            desktop::exit_if_only_asked_to_quit();
             let app_handle = app.handle().clone();
 
             let data_dir = app.path().app_data_dir().expect("cannot resolve app data dir");
@@ -66,21 +69,8 @@ pub fn run() {
 
             let models_dir = cfg.models_dir.clone();
             let config: SharedConfig = Arc::new(RwLock::new(cfg));
-            // Load persisted deferred queue; overdue items flush when the UI mounts
-            // (invoke return path — avoids losing events before listeners attach).
-            let queue_path = ProactivityScheduler::queue_path_beside_config(&config_path);
-            let scheduler: SharedScheduler = Arc::new(Mutex::new(
-                ProactivityScheduler::load(queue_path.clone()).unwrap_or_else(|e| {
-                    eprintln!("[SCHEDULER] failed to load deferred queue: {e}");
-                    ProactivityScheduler::with_persist(queue_path)
-                }),
-            ));
             let event_log: SharedEventLog = new_event_log();
             let sidecars: SharedSidecars = Sidecars::new(event_log.clone());
-            let agent = build_agent(&config, &sidecars);
-            if let Err(why) = &agent {
-                monitor::push_event(&event_log, "[ORCHESTRATOR]", why.clone());
-            }
             let voice_session: SharedVoiceSession = Arc::new(std::sync::Mutex::new(None));
             let piper_speak: SharedPiperSpeak = Arc::new(audio::PiperSpeak::new(
                 models_dir,
@@ -91,8 +81,6 @@ pub fn run() {
             let stt_engine: SharedSttEngine = Arc::new(std::sync::Mutex::new(None));
 
             app.manage(config.clone());
-            app.manage(agent.clone());
-            app.manage(scheduler.clone());
             app.manage(event_log.clone());
             app.manage(sidecars.clone());
             app.manage(voice_session.clone());
@@ -100,37 +88,26 @@ pub fn run() {
             app.manage(audio_energy.clone());
             app.manage(stt_engine.clone());
 
-            // Host STT: soft-fail load — Core agent stays up; rich diagnostics on failure.
-            {
-                let log = event_log.clone();
-                let handle = app_handle.clone();
-                let engine_slot = stt_engine.clone();
-                match try_load_stt_engine() {
-                    Ok(client) => {
-                        *engine_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(client);
-                        monitor::push_event(
-                            &log,
-                            "[STT]",
-                            "Host STT path ready (in-process ort, CPU)",
-                        );
-                    }
-                    Err(e) => {
-                        let msg = format!(
-                            "Host STT soft-fail — Core agent continues; transcription off. \
-                             Open Setup Wizard / Setup repair.\n{e:#}"
-                        );
-                        monitor::push_event(&log, "[STT]", &msg);
-                        let _ = handle.emit(
-                            "debug_event",
-                            monitor::DebugEvent {
-                                timestamp: chrono::Utc::now(),
-                                component: "[STT]".into(),
-                                message: msg,
-                            },
-                        );
-                    }
+            let proactivity = desktop::start(&app_handle, config_path.parent().unwrap_or(&config_path));
+            let agent = build_agent(&config, &sidecars, proactivity.clone());
+            match &agent {
+                Ok(agent) => {
+                    let memory = agent.memory().clone();
+                    proactivity.connect(agent.clone(), Arc::new(memory.clone()));
+                    let replying = agent.clone();
+                    tauri::async_runtime::spawn(memory::run_memory_loop(
+                        memory,
+                        agent.model(),
+                        Arc::new(move || replying.is_busy()),
+                        Default::default(),
+                    ));
                 }
+                Err(why) => monitor::push_event(&event_log, "[ORCHESTRATOR]", why.clone()),
             }
+            app.manage(agent);
+
+            // The app works without speech recognition, and the failure is in the event log.
+            let _ = load_stt_engine(&app_handle);
 
             let cfg_sidecars = config.clone();
             tauri::async_runtime::spawn(async move {
@@ -149,12 +126,6 @@ pub fn run() {
                 }
             });
 
-            let sched_loop = scheduler.clone();
-            let handle_sched = app_handle.clone();
-            tauri::async_runtime::spawn(async move {
-                orchestrator::scheduler::run_scheduler_loop(sched_loop, handle_sched).await;
-            });
-
             let cfg_monitor = config.clone();
             let log_monitor = event_log.clone();
             let handle_monitor = app_handle.clone();
@@ -167,14 +138,14 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::setup::get_setup_status,
             commands::setup::check_binaries_ready,
-            commands::setup::download_required_binaries,
+            commands::setup::get_setup_overview,
+            commands::setup::install_component,
+            commands::setup::download_chat_model,
+            commands::setup::cancel_download,
+            commands::setup::discard_model_download,
             commands::setup::verify_platform_artifacts,
-            commands::setup::get_artifact_catalog,
             commands::setup::check_system_deps,
-            commands::setup::install_vcredist,
-            #[cfg(debug_assertions)] commands::setup::open_llama_diagnostic,
             commands::setup::pick_model_file,
-            commands::setup::download_required_models,
             commands::voice::download_curated_voice,
             commands::voice::list_curated_voices,
             commands::voice::get_tts_voice,
@@ -186,18 +157,24 @@ pub fn run() {
             commands::models::swap_model,
             commands::models::clear_model,
             commands::memory::get_memories,
+            commands::memory::list_facts,
+            commands::memory::forget_fact,
             commands::debug::get_system_status,
             commands::chat::get_last_context,
-            commands::proactivity::fire_deferred_now,
-            commands::proactivity::cancel_deferred,
-            commands::proactivity::flush_due_deferred,
+            commands::proactivity::list_followups,
+            commands::proactivity::cancel_followup,
+            commands::proactivity::fire_followup_now,
+            commands::proactivity::get_proactivity_settings,
+            commands::proactivity::set_proactivity_settings,
+            commands::proactivity::proactivity_ready,
+            commands::proactivity::quit_app,
             commands::models::list_models,
             commands::debug::get_debug_events,
             commands::models::get_gen_settings,
             commands::models::set_gen_settings,
-            #[cfg(debug_assertions)] commands::proactivity::test_defer,
             #[cfg(debug_assertions)] commands::debug::diagnose_chat_server,
             commands::voice::speak_text,
+            commands::voice::stop_speaking,
             commands::chat::reset_chat,
             commands::voice::start_voice_input,
             commands::voice::stop_voice_input,
@@ -212,31 +189,29 @@ pub fn run() {
                 tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => {
                     kill_all_sidecars(app_handle);
                 }
-                tauri::RunEvent::WindowEvent { event, .. } => {
-                    if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
-                        kill_all_sidecars(app_handle);
-                    }
-                }
+                tauri::RunEvent::WindowEvent {
+                    event: tauri::WindowEvent::CloseRequested { api, .. }, ..
+                } => desktop::on_close_requested(app_handle, &api),
+                #[cfg(target_os = "macos")]
+                tauri::RunEvent::Reopen { .. } => desktop::show_window(app_handle),
                 _ => {}
             }
         });
 }
 
 /// Opening the memory database is quick, so this runs before the window needs anything.
-fn build_agent(config: &SharedConfig, sidecars: &Sidecars) -> SharedAgent {
+fn build_agent(config: &SharedConfig, sidecars: &Sidecars, followups: SharedProactivity) -> SharedAgent {
     let cfg = config.blocking_read();
-    let memory = memory::MemoryStore::open(&cfg.db_path, cfg.embed_port)
+    let profile = memory::EmbedderProfile::for_model_file(&cfg.embed_model_file);
+    let memory = memory::MemoryStore::open_with(&cfg.db_path, cfg.embed_port, profile)
         .map_err(|e| format!("The memory database could not be opened, so chat is unavailable. {e:#}"))?;
-    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    // STUB until the proactivity engine is merged: follow-ups are kept but never delivered.
-    let followups = Arc::new(orchestrator::testing::InMemoryFollowups::new(clock.clone()));
     Ok(Arc::new(Agent::new(
         Arc::new(LlamaCppAdapter::new(cfg.llama_port)),
         Arc::new(LlamaServer::managed(cfg.llama_port, sidecars.chat_state())),
         memory,
         followups,
         config.clone(),
-        clock,
+        Arc::new(SystemClock),
     )))
 }
 
@@ -265,20 +240,9 @@ pub fn binaries_dir() -> PathBuf {
 }
 
 /// Platform-specific AppData path for release binaries.
-/// Mirrors the path Tauri uses for its own app data (same identifier).
 #[cfg(not(debug_assertions))]
 fn release_binaries_dir() -> PathBuf {
-    #[cfg(target_os = "windows")]
-    let base = std::env::var("APPDATA").map(PathBuf::from).unwrap_or_default();
-    #[cfg(target_os = "macos")]
-    let base = std::env::var("HOME")
-        .map(|h| PathBuf::from(h).join("Library/Application Support"))
-        .unwrap_or_default();
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let base = std::env::var("HOME")
-        .map(|h| PathBuf::from(h).join(".local/share"))
-        .unwrap_or_default();
-    base.join("com.proactive.agent").join("binaries")
+    platform::paths::release_binaries_dir()
 }
 
 #[cfg(debug_assertions)]
@@ -314,9 +278,28 @@ pub fn sidecar_file_usable(p: &Path) -> bool {
     }
 }
 
-fn try_load_stt_engine() -> anyhow::Result<Arc<audio::SttClient>> {
-    let model_dir = AppConfig::stt_model_dir();
-    let ort_dir = AppConfig::ort_lib_dir();
-    let client = audio::SttClient::new(&model_dir, &ort_dir)?;
-    Ok(Arc::new(client))
+/// Load speech recognition, at startup and again once its files have been installed. Takes a
+/// moment and blocks. On failure an engine loaded earlier stays in use.
+fn load_stt_engine(app: &tauri::AppHandle) -> Result<(), String> {
+    let loaded = audio::SttClient::new(&AppConfig::stt_model_dir(), &AppConfig::ort_lib_dir());
+    let (message, result) = match loaded {
+        Ok(client) => {
+            let slot = app.state::<SharedSttEngine>();
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(client));
+            ("Host STT path ready (in-process ort, CPU)".to_string(), Ok(()))
+        }
+        Err(e) => (
+            format!(
+                "Host STT soft-fail — Core agent continues; transcription off. \
+                 Open Setup Wizard / Setup repair.\n{e:#}"
+            ),
+            Err(format!("{e:#}")),
+        ),
+    };
+    monitor::push_event(&app.state::<SharedEventLog>(), "[STT]", message.clone());
+    let _ = app.emit(
+        "debug_event",
+        monitor::DebugEvent { timestamp: chrono::Utc::now(), component: "[STT]".into(), message },
+    );
+    result
 }

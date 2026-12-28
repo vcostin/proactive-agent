@@ -19,13 +19,15 @@ use tokio::sync::MutexGuard;
 use tokio::time::Instant;
 
 use super::adapter::{ChatRequest, GenParams, Message};
+use super::clock::LocalTime;
 use super::prompt::{self, Ahead, IdleVerdict};
 use super::{tools, Agent};
 use crate::memory::{Role, StoredTurn};
-use crate::proactivity::{Followup, FollowupKind, NewFollowup, Occasion, SpeakUp, When};
+use crate::proactivity::{verbatim, Followup, FollowupKind, NewFollowup, Occasion, SpeakUp, When};
 
 /// A reminder may wait this long for a reply in progress and for the model to word it.
-/// Below the delivery engine's own limit, so that this fallback is the one that applies.
+/// With `SAVE_LIMIT` this stays below the delivery engine's own limit of 20 s, so that
+/// nothing is cut off halfway.
 const DUE_LIMIT: Duration = Duration::from_secs(15);
 /// For work that nobody is waiting for.
 const BACKGROUND_LIMIT: Duration = Duration::from_secs(60);
@@ -57,7 +59,7 @@ impl Agent {
         };
         let text = composed.unwrap_or_else(|e| {
             eprintln!("[SCHEDULER] sending the follow-up as it was written: {e:#}");
-            plain_text(items)
+            verbatim(items, &*self.tools.clock)
         });
         self.save(Role::Proactive, text, self.tools.clock.now()).await
     }
@@ -178,13 +180,5 @@ impl Agent {
         };
         let reply = self.model.chat(req, &mut |_| {}).await?;
         serde_json::from_str(reply.content.trim()).context("the model did not answer in the requested form")
-    }
-}
-
-/// The follow-ups in the words they were scheduled with.
-fn plain_text(items: &[Followup]) -> String {
-    match items {
-        [one] => one.message.trim().to_string(),
-        many => many.iter().map(|f| format!("- {}", f.message.trim())).collect::<Vec<_>>().join("\n"),
     }
 }
