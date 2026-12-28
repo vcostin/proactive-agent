@@ -124,6 +124,7 @@ export const api = {
 
   // Voice
   speak: (text: string) => call<void>('speak_text', { text }),
+  stopSpeaking: () => call<void>('stop_speaking'),
   startVoiceInput: () => call<void>('start_voice_input'),
   stopVoiceInput: () => call<void>('stop_voice_input'),
   getAudioEnergy: () => call<number>('get_audio_energy'),

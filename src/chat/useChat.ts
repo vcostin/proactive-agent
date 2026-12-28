@@ -1,3 +1,4 @@
+import { api } from '../ipc.ts';
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { loadVoiceOutput, saveVoiceOutput } from '../lib/prefs.ts';
 import { createChatSession } from './session.ts';
@@ -21,10 +22,10 @@ export function useChat(onVoiceError: (error: string) => void) {
   }, [session]);
 
   const toggleSpeakReplies = useCallback(() => {
-    setSpeakReplies(on => {
-      saveVoiceOutput(!on);
-      return !on;
-    });
+    const on = !speakRef.current;
+    saveVoiceOutput(on);
+    setSpeakReplies(on);
+    if (!on) api.stopSpeaking().catch(e => console.error('[tts] could not stop:', e));
   }, []);
 
   return { state, session, speakReplies, toggleSpeakReplies };

@@ -172,6 +172,7 @@ function handle(cmd: string, args: Record<string, unknown>): unknown {
       return null;
     case 'quit_app': throw 'The fake backend cannot quit. Close the browser tab.';
 
+    case 'stop_speaking': return null;
     case 'speak_text': console.info('[fake] speak:', args.text); return null;
     case 'start_voice_input':
       setTimeout(() => void emit('voice_transcript', 'What do I have tomorrow?'), 4000);
