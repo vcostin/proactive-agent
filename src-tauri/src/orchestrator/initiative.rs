@@ -1,0 +1,190 @@
+//! What the agent does without being asked: noticing things to follow up on, and writing
+//! to the user first.
+//!
+//! In each case the model only fills in a form (a JSON schema). Whether anything happens
+//! follows from its answers in code, because small models are bad at restraint and at
+//! comparing times, and good at extracting facts.
+
+use std::future::Future;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
+use serde_json::Value;
+use tokio::sync::MutexGuard;
+use tokio::time::Instant;
+
+use super::adapter::{ChatRequest, GenParams, Message};
+use super::prompt::{self, Ahead, IdleVerdict};
+use super::{tools, Agent};
+use crate::memory::{Role, StoredTurn};
+use crate::proactivity::{Followup, FollowupKind, NewFollowup, Occasion, SpeakUp, When};
+
+/// A reminder may wait this long for a reply in progress and for the model to word it.
+/// Below the delivery engine's own limit, so that this fallback is the one that applies.
+const DUE_LIMIT: Duration = Duration::from_secs(15);
+/// For work that nobody is waiting for.
+const BACKGROUND_LIMIT: Duration = Duration::from_secs(60);
+/// How long after an event to ask about it.
+const AFTER_EVENT: chrono::Duration = chrono::Duration::hours(1);
+/// Two check-ins closer together than this are most likely about the same thing.
+const SAME_CHECK_IN: chrono::Duration = chrono::Duration::hours(3);
+
+#[async_trait]
+impl SpeakUp for Agent {
+    async fn speak_up(&self, occasion: Occasion) -> Result<Option<StoredTurn>> {
+        match occasion {
+            Occasion::Due(items) if items.is_empty() => Ok(None),
+            Occasion::Due(items) => Ok(Some(self.deliver(&items).await)),
+            Occasion::Idle { since } => self.consider_speaking(since).await,
+        }
+    }
+}
+
+impl Agent {
+    async fn deliver(&self, items: &[Followup]) -> StoredTurn {
+        let deadline = Instant::now() + DUE_LIMIT;
+        self.give_way.notify_waiters();
+        // Keep the queue until the message is saved, so that no reply starts without it.
+        let turn = tokio::time::timeout_at(deadline, self.queue.lock()).await;
+        let composed = match &turn {
+            Ok(_) => tokio::time::timeout_at(deadline, self.compose_due(items)).await.unwrap_or_else(|e| Err(e.into())),
+            Err(_) => Err(anyhow::anyhow!("a reply is still in progress")),
+        };
+        let text = composed.unwrap_or_else(|e| {
+            eprintln!("[SCHEDULER] sending the follow-up as it was written: {e:#}");
+            plain_text(items)
+        });
+        self.save(Role::Proactive, text, self.tools.clock.now()).await
+    }
+
+    async fn compose_due(&self, items: &[Followup]) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Draft {
+            message: String,
+        }
+        self.server.wait_ready(&|| {}).await?;
+        let request = prompt::due_request(items, self.tools.clock.now(), &*self.tools.clock);
+        let cfg = self.config.read().await.clone();
+        let about: Vec<&str> = items.iter().map(|f| f.message.as_str()).collect();
+        let prompt = self.prompt_for(&request, Some(&about.join("\n")), items, &cfg).await?;
+        let draft: Draft = self.fill_in(prompt.messages, prompt::due_schema()).await?;
+        Some(draft.message.trim().to_string()).filter(|m| !m.is_empty()).context("the model wrote nothing")
+    }
+
+    async fn consider_speaking(&self, since: DateTime<Utc>) -> Result<Option<StoredTurn>> {
+        let epoch = self.epoch.load(Ordering::SeqCst);
+        if self.memory().turn_count()? == 0 {
+            return Ok(None);
+        }
+        let verdict = self.unless_needed(async {
+            self.server.wait_ready(&|| {}).await?;
+            let now = self.tools.clock.now();
+            let cfg = self.config.read().await.clone();
+            let prompt = self.prompt_for(&prompt::idle_request(since, now), None, &[], &cfg).await?;
+            self.fill_in::<IdleVerdict>(prompt.messages, prompt::idle_schema()).await
+        });
+        let Some((_turn, verdict)) = verdict.await? else { return Ok(None) };
+
+        let text = verdict.text.trim();
+        let over = prompt::parse_time(&verdict.over_at).is_some_and(|t| t <= self.tools.clock.now_local().naive_local());
+        let silent = prompt::is_none(&verdict.matter) || verdict.outcome_known || verdict.raised_before || !over;
+        if silent || prompt::is_none(text) || self.check_epoch(epoch).is_err() {
+            return Ok(None);
+        }
+        Ok(Some(self.save(Role::Proactive, text.to_string(), self.tools.clock.now()).await))
+    }
+
+    /// After a reply that used no follow-up tool: if the user mentioned an event ahead of them,
+    /// plan to ask how it went. If they turned down such a question, drop it. This is not left
+    /// to the tools, because smaller models just answer, or claim to have done it.
+    pub(super) async fn notice(&self, mut exchange: Vec<Message>, epoch: u64) -> Result<()> {
+        let pending = self.tools.followups.pending().await;
+        // Only the agent's own ideas may be dropped here. Losing a reminder over a
+        // misunderstanding would be worse than one too many.
+        let check_ins: Vec<&Followup> = pending.iter().filter(|f| f.kind == FollowupKind::CheckIn).collect();
+        exchange.push(Message::new("user", prompt::ahead_request(&check_ins)));
+        let form = self.unless_needed(self.fill_in::<Ahead>(exchange, prompt::ahead_schema(&check_ins)));
+        let Some((_turn, ahead)) = form.await? else { return Ok(()) };
+
+        let unwanted: Vec<_> =
+            check_ins.iter().filter(|f| ahead.drop.iter().any(|id| id == prompt::short_id(&f.id))).collect();
+        if !unwanted.is_empty() {
+            for f in unwanted {
+                self.tools.followups.cancel(&f.id).await?;
+            }
+            return Ok(());
+        }
+        let Some(starts) = prompt::parse_time(&ahead.starts_at) else { return Ok(()) };
+        let now = self.tools.clock.now_local().naive_local();
+        let nothing = prompt::is_none(&ahead.event) || prompt::is_none(&ahead.question) || !ahead.worth_asking;
+        if nothing || starts <= now || self.check_epoch(epoch).is_err() {
+            return Ok(());
+        }
+        let ask_at = starts + chrono::Duration::minutes((ahead.hours.clamp(0.0, 999.0) * 60.0) as i64) + AFTER_EVENT;
+        let covered = check_ins
+            .iter()
+            .any(|f| (self.tools.clock.local(f.fire_at).naive_local() - ask_at).abs() < SAME_CHECK_IN);
+        if covered {
+            return Ok(());
+        }
+        let new = NewFollowup {
+            kind: FollowupKind::CheckIn,
+            message: ahead.question.trim().to_string(),
+            reason: format!("The user mentioned: {}", ahead.event.trim()),
+            when: When::AtLocal(ask_at.format("%Y-%m-%dT%H:%M").to_string()),
+        };
+        self.tools.followups.schedule(new).await.map(|_| ())
+    }
+
+    /// Do background work on the model while nobody needs it. `None` if someone does. On
+    /// success the queue stays held through the returned guard.
+    async fn unless_needed<T>(
+        &self,
+        work: impl Future<Output = Result<T>>,
+    ) -> Result<Option<(MutexGuard<'_, ()>, T)>> {
+        let Ok(turn) = self.queue.try_lock() else { return Ok(None) };
+        let needed = self.give_way.notified();
+        tokio::pin!(needed);
+        needed.as_mut().enable();
+        if self.users.load(Ordering::SeqCst) > 0 {
+            return Ok(None);
+        }
+        tokio::select! {
+            biased;
+            _ = needed => Ok(None),
+            r = tokio::time::timeout(BACKGROUND_LIMIT, work) => Ok(Some((turn, r.context("the model took too long")??))),
+        }
+    }
+
+    /// One model call answered in the form of `schema`.
+    async fn fill_in<T: DeserializeOwned>(&self, messages: Vec<Message>, schema: Value) -> Result<T> {
+        let (temperature, top_p) = {
+            let cfg = self.config.read().await;
+            (cfg.temperature, cfg.top_p)
+        };
+        let req = ChatRequest {
+            messages,
+            tools: tools::specs(),
+            // Facts, not prose: little variation wanted.
+            params: GenParams { temperature: temperature.min(0.3), top_p },
+            thinking: false,
+            max_tokens: Some(700),
+            json_schema: Some(schema),
+        };
+        let reply = self.model.chat(req, &mut |_| {}).await?;
+        serde_json::from_str(reply.content.trim()).context("the model did not answer in the requested form")
+    }
+}
+
+/// The follow-ups in the words they were scheduled with.
+fn plain_text(items: &[Followup]) -> String {
+    match items {
+        [one] => one.message.trim().to_string(),
+        many => many.iter().map(|f| format!("- {}", f.message.trim())).collect::<Vec<_>>().join("\n"),
+    }
+}

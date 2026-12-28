@@ -234,6 +234,25 @@ impl MemoryStore {
     }
 }
 
+/// Replies the user ended early. Kept in `meta`, so that turns need no extra column.
+impl MemoryStore {
+    pub fn mark_stopped(&self, turn_id: &str) -> Result<()> {
+        self.with_db(|db| {
+            db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('stopped:' || ?1, '1')", [turn_id])?;
+            Ok(())
+        })
+    }
+
+    /// Ids of all turns marked with `mark_stopped`.
+    pub fn stopped_turns(&self) -> Result<std::collections::HashSet<String>> {
+        self.with_db(|db| {
+            let mut stmt = db.prepare("SELECT substr(key, 9) FROM meta WHERE key LIKE 'stopped:%'")?;
+            let ids = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            Ok(ids)
+        })
+    }
+}
+
 fn row_to_turn(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredTurn> {
     Ok(StoredTurn {
         id: r.get(0)?,
