@@ -1,0 +1,123 @@
+/* Theme follows the system. The setup screens use these variables too. */
+:root {
+  color-scheme: light dark;
+  --bg: #f7f6f3;
+  --bg-panel: #ffffff;
+  --bg-input: #ffffff;
+  --bg-hover: #eeece7;
+  --text: #1f2126;
+  --text-muted: #5c606a;
+  --accent: #2458b8;
+  --accent-text: #ffffff;
+  --accent-dim: #e3ecfb;
+  --border: #d8d5ce;
+  --border-strong: #8a8780;
+  --user-bubble: #e3ecfb;
+  --asst-bubble: #ffffff;
+  --pro-bubble: #fdf2dc;
+  --pro-border: #9a6200;
+  --error: #b02a2a;
+  --error-dim: #fbe9e9;
+  --success: #1e7a43;
+  --warning: #8a5a00;
+  --font: system-ui, -apple-system, 'Segoe UI', Roboto, 'Noto Sans', sans-serif;
+  --mono: ui-monospace, 'JetBrains Mono', 'Cascadia Code', monospace;
+  --radius: 8px;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #15171b;
+    --bg-panel: #1d2025;
+    --bg-input: #23262d;
+    --bg-hover: #2c3038;
+    --text: #e8e9ec;
+    --text-muted: #a3a8b3;
+    --accent: #8ab4ff;
+    --accent-text: #10131a;
+    --accent-dim: #21314f;
+    --border: #353a44;
+    --border-strong: #707686;
+    --user-bubble: #21314f;
+    --asst-bubble: #1d2025;
+    --pro-bubble: #332a17;
+    --pro-border: #e0a94a;
+    --error: #ff8f8f;
+    --error-dim: #3a2224;
+    --success: #6fd096;
+    --warning: #e5b45a;
+  }
+}
+
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+html, body, #root { height: 100%; }
+html { font-size: 16px; }
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font);
+  font-size: 0.95rem;
+  line-height: 1.55;
+}
+
+h1 { font-size: 1.35rem; line-height: 1.3; }
+h2 { font-size: 1.05rem; }
+
+button, input, select, textarea { font: inherit; color: var(--text); }
+
+button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 0.35rem;
+  min-height: 2.25rem;
+  padding: 0.3rem 0.85rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-panel);
+  cursor: pointer;
+}
+button:hover:not(:disabled) { background: var(--bg-hover); }
+button:disabled { opacity: 0.5; cursor: default; }
+button[aria-pressed='true'] { border-color: var(--accent); background: var(--accent-dim); }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+button.primary:hover:not(:disabled) { background: var(--accent); filter: brightness(1.1); }
+button.danger { color: var(--error); border-color: var(--error); }
+button.danger-fill { color: var(--bg-panel); background: var(--error); border-color: var(--error); }
+button.danger-fill:hover:not(:disabled) { background: var(--error); filter: brightness(1.1); }
+button.quiet { border-color: transparent; background: transparent; color: var(--text-muted); }
+button.quiet[aria-pressed='true'] { color: var(--text); background: var(--accent-dim); border-color: transparent; }
+
+input:not([type='checkbox'], [type='range']), select, textarea {
+  min-height: 2.25rem;
+  min-width: 0;
+  padding: 0.35rem 0.6rem;
+  background: var(--bg-input);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+}
+input[type='checkbox'] { width: 1.1rem; height: 1.1rem; flex: none; accent-color: var(--accent); }
+input[type='range'] { accent-color: var(--accent); min-width: 0; }
+
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+
+a { color: var(--accent); }
+pre, code { font-family: var(--mono); }
+
+.muted { color: var(--text-muted); }
+.small { font-size: 0.85rem; }
+.block { display: block; }
+.error-text { color: var(--error); overflow-wrap: anywhere; }
+.sr-only {
+  position: absolute; width: 1px; height: 1px; overflow: hidden;
+  clip-path: inset(50%); white-space: nowrap;
+}
+.icon {
+  width: 1.15rem; height: 1.15rem; flex: none;
+  fill: none; stroke: currentColor; stroke-width: 1.8;
+  stroke-linecap: round; stroke-linejoin: round;
+}
+
+@keyframes spin { to { transform: rotate(360deg); } }
+@keyframes blink { 50% { opacity: 0.25; } }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; }
+}
