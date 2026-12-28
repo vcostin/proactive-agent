@@ -11,10 +11,16 @@
     "setup:mac": "bash scripts/fetch-sidecars-macos.sh",
     "setup:windows": "pwsh -File scripts/fetch-sidecars-windows.ps1",
     "parakeet:linux": "bash scripts/run-parakeet-linux.sh",
-    "test:chat": "deno test -A src/chat/"
+    "test:chat": "deno test -A src/chat/",
+    "test": "deno test -A src/"
   },
   "compilerOptions": {
-    "lib": ["deno.window", "deno.ns", "dom", "esnext"],
+    "lib": [
+      "deno.window",
+      "deno.ns",
+      "dom",
+      "esnext"
+    ],
     "strict": true
   },
   "exclude": [
