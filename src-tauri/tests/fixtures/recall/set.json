@@ -93,6 +93,9 @@
     {"lang": "ru", "text": "Сколько планет в Солнечной системе?", "relevant": []},
     {"lang": "ru", "text": "Привет, как дела?", "relevant": [], "ok": ["t6", "t7"]},
     {"lang": "ru", "text": "Переведи слово «облако» на английский", "relevant": []},
+    {"lang": "en", "text": "Do you think Mr. Tudose would let me paint the walls?", "relevant": ["t1"], "ok": ["t2", "f11"]},
+    {"lang": "en", "text": "Is Pixel a good name for a boat?", "relevant": ["f4"], "ok": ["f12"]},
+    {"lang": "ru", "text": "Может, позвонить Валентине в субботу и спросить про выходные?", "relevant": ["t21"], "ok": ["t19"]},
 
     {"holdout": true, "lang": "en", "text": "Which floor is my flat on?", "relevant": ["f11"]},
     {"holdout": true, "lang": "en", "text": "Where can I find the cabin wifi password?", "relevant": ["t24"]},
@@ -116,6 +119,7 @@
     {"holdout": true, "lang": "ru", "text": "Где живёт моя сестра?", "relevant": ["f1"], "ok": ["f11"]},
     {"holdout": true, "lang": "ru", "text": "Расскажи анекдот", "relevant": [], "ok": ["t31", "t32"]},
     {"holdout": true, "lang": "ru", "text": "Кто написал «Войну и мир»?", "relevant": [], "ok": ["t9"]},
-    {"holdout": true, "lang": "ru", "text": "На какой машине я езжу?", "relevant": ["f7"], "ok": ["t16", "t5"]}
+    {"holdout": true, "lang": "ru", "text": "На какой машине я езжу?", "relevant": ["f7"], "ok": ["t16", "t5"]},
+    {"holdout": true, "lang": "ro", "text": "Crezi că Marta e liberă sâmbătă la prânz?", "relevant": ["t25"], "ok": ["t26"]}
   ]
 }

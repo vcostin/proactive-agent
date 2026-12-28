@@ -26,7 +26,7 @@ async fn each_turn_is_handled_once_even_across_restarts() {
     say(&m, Role::User, "I have a cat", 0).await;
     say(&m, Role::User, "I play the cello", 1).await;
     model.finds(&[(1, "The user has a cat."), (2, "The user plays the cello.")]);
-    model.decides("add", 0, "");
+    model.decides("add", 0);
     assert_eq!(distill(&m, &model).await, Distilled::Batch { added: 2, updated: 0 });
     let prompt = model.prompt(0);
     assert!(prompt.find("I have a cat") < prompt.find("I play the cello"), "oldest first");
@@ -61,6 +61,26 @@ async fn only_the_users_words_are_learned_from() {
 }
 
 #[tokio::test]
+async fn dates_are_looked_up_and_never_left_dangling() {
+    let (dir, e, model) = (TempDir::new(), FakeEmbedder::start().await, FakeModel::new());
+    let m = dir.store(&e);
+    say(&m, Role::User, "I moved to Cluj last week", 0).await;
+    say(&m, Role::User, "The exam is tomorrow", 3 * 1440).await;
+    model.finds(&[(1, "The user moved to Cluj last week.")]).finds(&[(1, "The user has an exam on 5 December 2026.")]);
+    model.decides("add", 0);
+    while distill(&m, &model).await != Distilled::UpToDate {}
+    
+    // Each day is read on its own.
+    assert!(!model.prompt(1).contains("moved to Cluj"));
+    assert!(model.prompt(1).contains("sent on Friday 4 December 2026"));
+    assert!(model.prompt(1).contains("Tomorrow is Saturday 5 December 2026"));
+    assert_eq!(
+        fact_texts(&m),
+        ["The user has an exam on 5 December 2026.", "The user moved to Cluj last week (said on 1 December 2026)."]
+    );
+}
+
+#[tokio::test]
 async fn turns_without_user_text_need_no_model() {
     let (dir, e, model) = (TempDir::new(), FakeEmbedder::start().await, FakeModel::new());
     let m = dir.store(&e);
@@ -80,7 +100,7 @@ async fn a_changed_fact_replaces_the_old_one() {
     let id = m.list_facts().unwrap()[0].id.clone();
 
     say(&m, Role::User, "I live in Cluj now", 60).await;
-    model.finds(&[(1, "The user lives in Cluj.")]).decides("update", 1, "The user lives in Cluj.");
+    model.finds(&[(1, "The user lives in Cluj.")]).decides("update", 1);
     assert_eq!(distill(&m, &model).await, Distilled::Batch { added: 0, updated: 1 });
     let facts = m.list_facts().unwrap();
     assert_eq!((facts.len(), facts[0].text.as_str(), &facts[0].id), (1, "The user lives in Cluj.", &id));
@@ -90,7 +110,7 @@ async fn a_changed_fact_replaces_the_old_one() {
 
     // Repeating it, in the same or other words, changes nothing.
     say(&m, Role::User, "I live in Cluj", 61).await;
-    model.finds(&[(1, "The user lives in Cluj!"), (1, "The user currently lives in Cluj.")]).decides("ignore", 0, "");
+    model.finds(&[(1, "The user lives in Cluj!"), (1, "The user currently lives in Cluj.")]).decides("ignore", 0);
     assert_eq!(distill(&m, &model).await, Distilled::Batch { added: 0, updated: 0 });
     assert_eq!(fact_texts(&m), ["The user lives in Cluj."]);
 }
@@ -103,7 +123,7 @@ async fn two_changes_in_one_batch_leave_only_the_last() {
     say(&m, Role::User, "I live in Cluj now", 1).await;
     model
         .finds(&[(1, "The user lives in Bucharest."), (2, "The user lives in Cluj.")])
-        .decides("update", 1, "");
+        .decides("update", 1);
     assert_eq!(distill(&m, &model).await, Distilled::Batch { added: 1, updated: 0 });
     assert_eq!(fact_texts(&m), ["The user lives in Cluj."]);
 }
@@ -116,7 +136,7 @@ async fn older_statements_do_not_overwrite_newer_facts() {
     model.finds(&[(1, "The user lives in Cluj.")]);
     distill(&m, &model).await;
     say(&m, Role::User, "I live in Bucharest", 1).await; // as an import would add it
-    model.finds(&[(1, "The user lives in Bucharest.")]).decides("update", 1, "The user lives in Bucharest.");
+    model.finds(&[(1, "The user lives in Bucharest.")]).decides("update", 1);
     distill(&m, &model).await;
     assert_eq!(fact_texts(&m), ["The user lives in Cluj."]);
 }
@@ -127,7 +147,7 @@ async fn failures_lose_nothing() {
     let m = dir.store(&e);
     say(&m, Role::User, "I have a cat and a cat flap", 0).await;
     model.then(|| anyhow::bail!("server gone"));
-    model.then(|| Ok(r#"{"facts":[{"mess"#.into()));
+    model.then(|| Ok(r#"{"facts":[{"fa"#.into()));
     model.finds(&[(1, "The user has a cat."), (1, "The user has a cat flap.")]);
     model.then(|| anyhow::bail!("server gone between two calls"));
     for _ in 0..3 {
@@ -158,7 +178,7 @@ async fn a_forgotten_fact_does_not_come_back() {
 
     // Saying it again later is a new statement.
     say(&m, Role::User, "I have a cat", 2).await;
-    model.finds(&[(1, "The user has a cat.")]).decides("add", 0, "");
+    model.finds(&[(1, "The user has a cat.")]).decides("add", 0);
     distill(&m, &model).await;
     assert_eq!(m.fact_count().unwrap(), 2);
 }
@@ -171,7 +191,7 @@ async fn deleting_during_a_distillation_wins() {
     let wiped = m.clone();
     model.then(move || {
         wiped.clear_all()?;
-        Ok(r#"{"facts":[{"message":1,"category":"other","text":"The user has a cat."}]}"#.into())
+        Ok(r#"{"facts":[{"about":"user","fact":"The user has a cat.","kind":"other","message":1}]}"#.into())
     });
     assert_eq!(distill(&m, &model).await, Distilled::Interrupted);
     assert_eq!((m.fact_count().unwrap(), m.turn_count().unwrap()), (0, 0));
@@ -182,7 +202,7 @@ async fn deleting_during_a_distillation_wins() {
     let forgetting = m.clone();
     model.finds(&[(1, "The user has a cat called Pixel.")]).then(move || {
         forgetting.forget_fact(&forgetting.list_facts()?[0].id)?;
-        Ok(r#"{"action":"update","fact":1,"text":"The user has a cat called Pixel."}"#.into())
+        Ok(r#"{"comparison":"","decision":"update","fact":1}"#.into())
     });
     // The remembered fact is dated now, the turn long ago; only the deletion matters here.
     assert_eq!(distill(&m, &model).await, Distilled::Interrupted);

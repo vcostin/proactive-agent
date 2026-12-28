@@ -65,7 +65,7 @@ pub(super) fn search_terms(query: &str) -> Vec<Term> {
             let is_name = !sentence_start && word.chars().next().is_some_and(char::is_uppercase);
             let long_enough = word.chars().count() > 1 || word.chars().all(|c| c.is_ascii_digit());
             if long_enough && !stop.contains(without_diacritics(&lower).as_str()) && seen.insert(lower.clone()) {
-                terms.push(Term { fts: fts_prefix(&lower), weight: if is_name { 2.0 } else { 1.0 } });
+                terms.push(Term { fts: fts_prefix(&lower), weight: if is_name { 4.0 } else { 1.0 } });
             }
             sentence_start = false;
         }
@@ -175,7 +175,7 @@ mod tests {
     #[test]
     fn passages_fit_the_window_and_cover_the_text() {
         for unit in ["Ana are mere. ", "Андрей пришёл домой. ", "🍕", "x"] {
-            let text = unit.repeat(400);
+            let text = unit.repeat(2000);
             let parts = passages(&text);
             assert!(parts.len() > 1);
             assert!(parts.iter().all(|p| p.len() <= PASSAGE_BYTES), "{unit}");

@@ -152,14 +152,14 @@ impl FakeModel {
     pub fn finds(self: &Arc<Self>, facts: &[(usize, &str)]) -> &Arc<Self> {
         let facts: Vec<_> = facts
             .iter()
-            .map(|(n, t)| serde_json::json!({ "message": n, "category": "other", "text": t }))
+            .map(|(n, t)| serde_json::json!({ "about": "user", "fact": t, "kind": "other", "message": n }))
             .collect();
         self.then(move || Ok(serde_json::json!({ "facts": facts }).to_string()))
     }
 
     /// Answer the next comparison with known facts.
-    pub fn decides(self: &Arc<Self>, action: &str, fact: usize, text: &str) -> &Arc<Self> {
-        let reply = serde_json::json!({ "action": action, "fact": fact, "text": text }).to_string();
+    pub fn decides(self: &Arc<Self>, decision: &str, fact: usize) -> &Arc<Self> {
+        let reply = serde_json::json!({ "comparison": "", "decision": decision, "fact": fact }).to_string();
         self.then(move || Ok(reply))
     }
 

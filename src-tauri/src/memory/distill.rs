@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Local, NaiveDate, TimeDelta, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -23,12 +23,17 @@ pub type ChatBusy = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// User text per model call, in bytes. With the instructions and the answer this stays
 /// below 4096 tokens in English, Romanian and Russian.
-const BATCH_BYTES: usize = 5000;
+const BATCH_BYTES: usize = 4000;
 const MAX_FACTS_PER_BATCH: usize = 12;
 const MAX_FACT_CHARS: usize = 200;
 /// Known facts shown to the model next to a new one.
 const MAX_RELATED: usize = 5;
-const CATEGORIES: [&str; 6] = ["identity", "relationship", "preference", "work", "plan", "other"];
+/// Label for statements that are not about the user's life, such as a sentence to translate.
+/// Asking for the label works better than only forbidding them.
+const NOBODY: &str = "nobody";
+const PEOPLE: &str = "people and pets";
+const CATEGORIES: [&str; 8] =
+    ["identity", "home", PEOPLE, "work", "health", "preference", "plan", "other"];
 
 const EXTRACT: &str = "You maintain the long-term memory of a personal assistant. You are given numbered \
 messages the user sent. List the lasting facts about the user's life that would still be useful weeks later: \
@@ -36,23 +41,49 @@ who they are, people and pets in their life, home, work, health, preferences, ha
 plans or appointments with a date.
 
 Rules:
-- Only what the user states about themselves or people close to them. A question or a request is not a fact.
+- Only what the user states about themselves or people close to them. A question or a request is not a fact, \
+and neither is text they want translated, corrected or written.
 - Skip greetings, thanks, small talk, passing moods, tasks for the assistant and general knowledge.
-- One fact per item: a short English sentence starting with \"The user\", understandable on its own. Keep \
-names as the user wrote them.
-- Replace words like \"tomorrow\" with the real date, counted from the date of that message.
+- One fact per item, and a separate item for each person, pet or thing. Write a short English sentence that is \
+understandable on its own, usually starting with \"The user\". Keep names, written in Latin letters. If the \
+message does not say who a person is, use only the name.
+- Say exactly what the message says. When it tells news about a person or pet, the news is the fact, not \
+that the person or pet exists.
+- Never write \"tomorrow\", \"yesterday\", \"last week\" or \"next month\". Look up the real date in the calendar \
+or leave the time out.
 - Never guess. If the messages contain no lasting facts, return an empty list. That is common.
-- \"message\" is the number of the message the fact comes from.";
+- \"about\" says whose life it is: \"user\", \"someone close\", or \"nobody\" for sample text, fiction and \
+questions.
+- \"message\" is the number of the message the fact comes from.
 
-const RECONCILE: &str = "You maintain the long-term memory of a personal assistant. Compare a new fact about \
-the user with the facts already known and choose one action:
-- \"ignore\": a known fact already says this, or says it in more detail.
-- \"update\": the new fact changes, corrects, ends or extends one known fact, so both should not be kept side \
-by side. \"fact\" is the number of that known fact. \"text\" is the single sentence that replaces it: what is \
-true now, keeping details that are still valid.
-- \"add\": it is about something else, even if the topic is similar. Two different people, pets, things or \
-appointments are separate facts.
-For \"ignore\" and \"add\", set \"fact\" to 0 and \"text\" to an empty string.";
+Examples, for messages from Monday 4 May 2026:
+\"I moved to Oslo last week\" gives \"The user lives in Oslo.\"
+\"my brother Paul is having a baby in March\" gives \"The user's brother Paul is expecting a baby in March 2027.\"
+\"our rabbit Luna died yesterday\" gives \"The user's rabbit Luna died on 3 May 2026.\"
+\"I have a horse, Bruno, and I hate mushrooms\" gives two facts: \"The user has a horse named Bruno.\" and \
+\"The user hates mushrooms.\"
+\"can you play some music? I'm bored\" gives nothing.
+\"how do you say 'I am a doctor' in French?\" gives nothing.";
+
+/// The model only judges; it never rewrites. Small models asked to merge two facts drop
+/// or invent details, while two short facts side by side do no harm.
+const RECONCILE: &str = "You maintain the long-term memory of a personal assistant. A new fact about the user \
+has arrived. Compare it with the numbered facts already known. First write a short comparison, then decide:
+- \"ignore\": one known fact already says everything the new fact says.
+- \"update\": one known fact is no longer true because of the new fact, or the new fact repeats all of it with \
+more detail. The new fact will replace it, and everything else that known fact says will be lost. \"fact\" is \
+its number.
+- \"add\": both can be true at the same time. The new fact is kept next to the known ones.
+For \"ignore\" and \"add\", set \"fact\" to 0. The dates in brackets say when a fact was noted.
+
+Examples:
+Known \"The user works at a bank.\", new \"The user works at a bakery.\": update.
+Known \"The user has a rabbit named Luna.\", new \"The user's rabbit Luna died on 3 May 2026.\": update.
+Known \"The user has a horse named Bruno.\", new \"The user has a brown horse named Bruno.\": update.
+Known \"The user has a brown horse named Bruno.\", new \"The user has a horse named Bruno.\": ignore.
+Known \"The user's brother Paul lives in Rome.\", new \"The user's brother Paul is expecting a baby in March \
+2027.\": add.
+Known \"The user has a horse named Bruno.\", new \"The user has a rabbit named Luna.\": add.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Distilled {
@@ -78,6 +109,8 @@ struct Batch {
     to: Position,
     revision: i64,
     said: Vec<Said>,
+    /// Facts about people and pets, so that "Sofia" is recognised as the user's daughter.
+    people: Vec<String>,
     /// Facts the user deleted before these turns were handled, with the last turn affected.
     forgotten: Vec<(String, i64)>,
 }
@@ -97,19 +130,19 @@ struct Extracted {
 
 #[derive(Deserialize)]
 struct ExtractedFact {
-    text: String,
-    category: String,
+    about: String,
+    fact: String,
+    kind: String,
     message: usize,
 }
 
 #[derive(Deserialize)]
 struct Decision {
-    action: Action,
+    decision: Action,
     fact: usize,
-    text: String,
 }
 
-#[derive(Deserialize, PartialEq)]
+#[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Action {
     Add,
@@ -144,6 +177,8 @@ impl MemoryStore {
             let mut said = Vec::new();
             let mut room = BATCH_BYTES;
             let mut question = None;
+            // One day per batch, so that "tomorrow" means the same in every message.
+            let mut date = None;
 
             let mut stmt = db.prepare_cached(
                 "SELECT id, role, content, created_at, seq FROM turns
@@ -161,6 +196,10 @@ impl MemoryStore {
                 let question = question.take();
                 if seq < from.seq {
                     continue;
+                }
+                let said_on = local_date(turn.created_at);
+                if *date.get_or_insert(said_on) != said_on {
+                    break;
                 }
                 let start = if seq == from.seq { from.offset } else { 0 };
                 let rest = turn.content.get(start..).unwrap_or_default();
@@ -191,7 +230,13 @@ impl MemoryStore {
                 .prepare("SELECT text, through_seq FROM forgotten")?
                 .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<rusqlite::Result<_>>()?;
-            Ok(Some(Batch { from, to, revision: revision(db)?, said, forgotten }))
+            let people = facts(db)?
+                .into_iter()
+                .filter(|(_, f)| f.category == PEOPLE)
+                .take(10)
+                .map(|(_, f)| f.text)
+                .collect();
+            Ok(Some(Batch { from, to, revision: revision(db)?, said, people, forgotten }))
         })
     }
 
@@ -252,14 +297,14 @@ impl MemoryStore {
         if related.iter().any(|(_, i)| text::same_words(&known[*i].fact.text, &new.text)) {
             return Ok(true);
         }
-        let mut decision = Decision { action: Action::Add, fact: 0, text: String::new() };
+        let mut decision = Decision { decision: Action::Add, fact: 0 };
         if !related.is_empty() {
             let mut prompt = String::from("Known facts:\n");
             for (n, (_, i)) in related.iter().enumerate() {
                 let fact = &known[*i].fact;
-                prompt += &format!("{}. {} (noted {})\n", n + 1, fact.text, day(fact.created_at));
+                prompt += &format!("{}. [{}] {}\n", n + 1, day(fact.created_at), fact.text);
             }
-            prompt += &format!("\nNew fact:\n{} (noted {})", new.text, day(new.created_at));
+            prompt += &format!("\nNew fact:\n[{}] {}", day(new.created_at), new.text);
             let Some(reply) =
                 ask(model, busy, RECONCILE, prompt, reconcile_schema(related.len()), 300).await?
             else {
@@ -267,7 +312,7 @@ impl MemoryStore {
             };
             decision = reply;
         }
-        match decision.action {
+        match decision.decision {
             Action::Ignore => {}
             Action::Add => known.push(Known { fact: new, vector, stored: false, changed: false }),
             Action::Update => {
@@ -278,16 +323,8 @@ impl MemoryStore {
                 if old.fact.created_at > new.created_at {
                     return Ok(true);
                 }
-                let text = decision.text.trim();
-                if text.is_empty() || text == new.text {
-                    old.fact.text = new.text;
-                    old.vector = vector;
-                } else {
-                    old.vector = self.fact_vector(text).await?;
-                    old.fact.text = text.to_string();
-                }
-                old.fact.category = new.category;
-                old.fact.created_at = new.created_at;
+                old.fact = Fact { id: std::mem::take(&mut old.fact.id), ..new };
+                old.vector = vector;
                 old.changed = true;
             }
         }
@@ -345,13 +382,22 @@ async fn extract(model: &dyn ModelAdapter, busy: &ChatBusy, batch: &Batch) -> Re
         }
         prompt.push('\n');
     }
-    prompt += "Messages from the user:";
+    if !batch.people.is_empty() {
+        prompt += &format!(
+            "Already known, only to help you recognise names. Do not list these again:\n- {}\n\n",
+            batch.people.join("\n- ")
+        );
+    }
+    if let Some(first) = batch.said.first() {
+        prompt += &calendar(local_date(first.at));
+    }
+    prompt += "\n\nMessages from the user:";
     for (n, said) in batch.said.iter().enumerate() {
-        prompt += &format!("\n\n[{}] {}", n + 1, day(said.at));
+        prompt += &format!("\n\n[{}]", n + 1);
         if let Some(q) = &said.question {
             prompt += &format!(" (in reply to the question \"{q}\")");
         }
-        prompt += &format!("\n{}", said.text);
+        prompt += &format!(" {}", said.text);
     }
     let Some(found) =
         ask::<Extracted>(model, busy, EXTRACT, prompt, extract_schema(batch.said.len()), 2000).await?
@@ -362,14 +408,14 @@ async fn extract(model: &dyn ModelAdapter, busy: &ChatBusy, batch: &Batch) -> Re
         found
             .facts
             .into_iter()
-            .filter(|f| !f.text.trim().is_empty())
+            .filter(|f| f.about != NOBODY && !f.fact.trim().is_empty())
             .filter_map(|f| {
                 // A fact that names no message has no basis in what the user said.
                 let said = batch.said.get(f.message.checked_sub(1)?)?;
                 let fact = Fact {
                     id: Uuid::new_v4().to_string(),
-                    text: f.text.trim().to_string(),
-                    category: f.category,
+                    text: anchor_relative_time(f.fact.trim(), said.at),
+                    category: f.kind,
                     created_at: said.at,
                 };
                 Some((fact, said.seq))
@@ -378,6 +424,8 @@ async fn extract(model: &dyn ModelAdapter, busy: &ChatBusy, batch: &Batch) -> Re
     ))
 }
 
+/// The model fills in properties in this order, which is also alphabetical because
+/// `serde_json` sorts keys. The fact comes before its kind so that its kind is chosen knowing it.
 fn extract_schema(messages: usize) -> Value {
     json!({
         "type": "object",
@@ -387,11 +435,12 @@ fn extract_schema(messages: usize) -> Value {
             "items": {
                 "type": "object",
                 "properties": {
-                    "message": { "type": "integer", "enum": (1..=messages).collect::<Vec<_>>() },
-                    "category": { "type": "string", "enum": CATEGORIES },
-                    "text": { "type": "string", "maxLength": MAX_FACT_CHARS }
+                    "about": { "type": "string", "enum": ["user", "someone close", NOBODY] },
+                    "fact": { "type": "string", "maxLength": MAX_FACT_CHARS },
+                    "kind": { "type": "string", "enum": CATEGORIES },
+                    "message": { "type": "integer", "enum": (1..=messages).collect::<Vec<_>>() }
                 },
-                "required": ["message", "category", "text"],
+                "required": ["about", "fact", "kind", "message"],
                 "additionalProperties": false
             }
         } },
@@ -404,11 +453,12 @@ fn reconcile_schema(known: usize) -> Value {
     json!({
         "type": "object",
         "properties": {
-            "action": { "type": "string", "enum": ["add", "update", "ignore"] },
-            "fact": { "type": "integer", "enum": (0..=known).collect::<Vec<_>>() },
-            "text": { "type": "string", "maxLength": MAX_FACT_CHARS }
+            // Comparing in words before deciding makes a small model decide better.
+            "comparison": { "type": "string", "maxLength": 200 },
+            "decision": { "type": "string", "enum": ["add", "update", "ignore"] },
+            "fact": { "type": "integer", "enum": (0..=known).collect::<Vec<_>>() }
         },
-        "required": ["action", "fact", "text"],
+        "required": ["comparison", "decision", "fact"],
         "additionalProperties": false
     })
 }
@@ -456,8 +506,42 @@ fn closing_question(message: &str) -> Option<String> {
     (!question.is_empty() && question.len() <= 300).then(|| format!("{question}?"))
 }
 
+/// The days around `today`, so that "next Tuesday" is looked up and not calculated: small
+/// models get date arithmetic wrong.
+fn calendar(today: NaiveDate) -> String {
+    let date = |n: i64| (today + TimeDelta::days(n)).format("%A %-d %B %Y").to_string();
+    let later: Vec<_> = (3..=14).map(date).collect();
+    format!(
+        "Calendar: the messages were sent on {}. Yesterday was {}. Tomorrow is {}. The day after tomorrow is {}. \
+         Then follow {}.",
+        date(0),
+        date(-1),
+        date(1),
+        date(2),
+        later.join(", ")
+    )
+}
+
+/// Models sometimes keep "last week" in spite of the instructions. Saying when it was said
+/// keeps such a fact true for as long as it is remembered.
+fn anchor_relative_time(fact: &str, said: DateTime<Utc>) -> String {
+    const RELATIVE: [&str; 12] = [
+        "today", "tonight", "tomorrow", "yesterday", "recently", "last week", "next week", "this week", "last month",
+        "next month", "last year", "next year",
+    ];
+    let words = format!(" {} ", text::words(fact).join(" "));
+    if !RELATIVE.iter().any(|r| words.contains(&format!(" {r} "))) {
+        return fact.to_string();
+    }
+    format!("{} (said on {}).", fact.trim_end_matches('.'), local_date(said).format("%-d %B %Y"))
+}
+
+fn local_date(at: DateTime<Utc>) -> NaiveDate {
+    at.with_timezone(&Local).date_naive()
+}
+
 fn day(at: DateTime<Utc>) -> String {
-    at.with_timezone(&Local).format("%A %-d %B %Y").to_string()
+    local_date(at).format("%-d %B %Y").to_string()
 }
 
 /// Pacing of the background loop.

@@ -37,7 +37,7 @@ impl EmbedderProfile {
         let (query_prefix, document_prefix, cutoff, related) = if id.contains("nomic-embed-text-v1.5") {
             ("search_query: ", "search_document: ", 0.74, 0.66)
         } else if id.contains("embeddinggemma") {
-            ("task: search result | query: ", "title: none | text: ", 0.44, 0.50)
+            ("task: search result | query: ", "title: none | text: ", 0.42, 0.50)
         } else if id.contains("qwen3-embedding") {
             (
                 "Instruct: Given a message from the user, retrieve earlier statements and facts that help answer it\nQuery:",
