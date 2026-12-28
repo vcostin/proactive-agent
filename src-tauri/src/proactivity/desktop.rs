@@ -22,6 +22,10 @@ const QUIT_FLAG: &str = "--quit";
 
 /// Create the engine, manage it as `SharedProactivity` and start everything around it.
 pub fn start(app: &AppHandle, config_dir: &Path) -> SharedProactivity {
+    #[cfg(not(target_os = "linux"))]
+    if let Err(e) = app.plugin(tauri_plugin_notification::init()) {
+        log(app, &format!("notifications are unavailable: {e}"));
+    }
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let (book, trouble) = Book::open(config_dir, clock.clone());
     let replying = Arc::new(AtomicBool::new(false));
@@ -300,7 +304,7 @@ mod notifications {
                 actions.extend(["quit", "Quit"]);
             }
         }
-        let body = if can("body-markup") { escape(&notice.body) } else { notice.body };
+        let body = if can("body-markup") { escape(&notice.body) } else { notice.body.clone() };
         let mut signals = server.inner().receive_all_signals().await?;
         let id = server
             .notify(
@@ -311,7 +315,12 @@ mod notifications {
                 &body,
                 &actions,
                 HashMap::from([("urgency", Value::U8(1))]),
-                if notice.keep { 0 } else { -1 },
+                match notice {
+                    // Long enough to read, but it must not outlive the app for long.
+                    Notice { offer_quit: true, .. } => 20_000,
+                    Notice { keep: true, .. } => 0,
+                    _ => -1,
+                },
             )
             .await?;
         let app = app.clone();

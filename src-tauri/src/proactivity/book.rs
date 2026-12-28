@@ -412,7 +412,7 @@ pub mod tests {
             Self(dir)
         }
         pub fn queue(&self) -> PathBuf {
-            self.0.join(FILE_NAME)
+            self.0.join("deferred_queue.json") // the name earlier versions used
         }
         pub fn set_aside(&self) -> Vec<PathBuf> {
             let all = std::fs::read_dir(&self.0).unwrap().map(|e| e.unwrap().path());
