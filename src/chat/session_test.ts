@@ -8,6 +8,7 @@ const turn = (id: string, role: ChatTurn['role'], content: string, extra: Partia
 
 /** A backend whose replies the test releases one at a time. */
 function backend() {
+  localStorage.clear();
   const history: ChatTurn[] = [];
   const pending: { message: string; reply: (text: string, extra?: Partial<ChatTurn>) => void; fail: (e: string) => void }[] = [];
   let n = 0;
@@ -184,5 +185,53 @@ Deno.test('voice errors are passed on', async () => {
   const session = await started(false, e => errors.push(e));
   fake.emit('voice_error', 'mic unplugged');
   assertEquals(errors, ['mic unplugged']);
+  session.stop();
+});
+
+Deno.test('a message without an answer survives the end of the app', async () => {
+  const fake = backend();
+  const first = await started();
+  first.send('answered');
+  first.send('lost');
+  await settle();
+  fake.pending[0].reply('yes');
+  await settle();
+  first.stop(); // the app ends while "lost" is being answered
+
+  const second = await started();
+  assertEquals(second.getState().outbox.map(m => [m.text, m.status]), [['lost', 'failed']]);
+  second.retry(second.getState().outbox[0].key);
+  await settle();
+  fake.pending[2].reply('now');
+  await settle();
+  second.stop();
+
+  const third = await started();
+  assertEquals(third.getState().outbox, []);
+  third.stop();
+});
+
+Deno.test('a message the backend did save is not offered again', async () => {
+  const sent = new Date(Date.now() - 1000).toISOString();
+  const fake = backend();
+  localStorage.setItem('unanswered_messages', JSON.stringify([{ text: 'hi', source: 'typed', createdAt: sent }]));
+  fake.history.push(turn('t1', 'user', 'hi'), turn('t2', 'assistant', 'hello'));
+  const session = await started();
+  assertEquals(session.getState().outbox, []);
+  assertEquals(localStorage.getItem('unanswered_messages'), null);
+  session.stop();
+});
+
+Deno.test('older messages can be shown on request', async () => {
+  const all = Array.from({ length: 450 }, (_, i) => turn(`t${i}`, 'user', `${i}`));
+  localStorage.clear();
+  fakeTransport({ get_history: ({ limit }) => all.slice(-(limit as number)) });
+  const session = await started();
+  const view = () => [session.getState().turns[0].id, session.getState().older];
+  assertEquals(view(), ['t250', true]);
+  await session.showOlder();
+  assertEquals(view(), ['t50', true]);
+  await session.showOlder();
+  assertEquals(view(), ['t0', false]);
   session.stop();
 });

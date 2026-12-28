@@ -41,7 +41,7 @@ pub async fn stop_generation(agent: State<'_, SharedAgent>) -> CmdResult<()> {
 /// The latest turns, oldest first. Fails if memory could not be opened.
 #[tauri::command]
 pub async fn get_history(agent: State<'_, SharedAgent>, limit: usize) -> CmdResult<Vec<ChatTurn>> {
-    get_agent(&agent)?.history(limit.min(1000)).map_err(describe)
+    get_agent(&agent)?.history(limit.min(20_000)).map_err(describe)
 }
 
 /// Forget every turn and fact. A reply in progress is dropped.

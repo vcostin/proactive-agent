@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useLoad } from '../../hooks/useLoad.ts';
 import { api, subscribe } from '../../ipc.ts';
+import { keepFocus } from '../../lib/focus.ts';
 import { friendlyWhen } from '../../lib/time.ts';
 
 export function RemindersView() {
@@ -54,7 +55,7 @@ export function RemindersView() {
               {f.reason && <div className="muted small">Why: {f.reason}</div>}
             </div>
             <div className="row-actions">
-              <button type="button" aria-label={`Cancel: ${f.message}`} onClick={() => void cancel(f.id)}>
+              <button type="button" aria-label={`Cancel: ${f.message}`} onClick={() => void keepFocus(() => cancel(f.id))}>
                 Cancel
               </button>
             </div>

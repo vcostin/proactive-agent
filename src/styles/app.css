@@ -64,6 +64,12 @@ output { min-width: 2.5rem; font-variant-numeric: tabular-nums; }
   border-bottom: 1px solid var(--border);
   overflow-wrap: anywhere;
 }
+.banner.own { background: var(--pro-bubble); border-left: 5px solid var(--pro-border); }
+.own-text { max-height: 4.7em; overflow-y: auto; white-space: pre-wrap; }
+.banner button { flex: none; }
+.badge {
+  position: relative; width: 0.55rem; height: 0.55rem; border-radius: 50%; background: var(--pro-border);
+}
 .banner.warning { background: var(--error-dim); color: var(--error); }
 
 .dialog {

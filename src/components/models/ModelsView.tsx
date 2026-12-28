@@ -79,6 +79,7 @@ export function ModelsView({ activeModel, modelState, onModelLoaded, onModelClea
           const name = basename(model.filename);
           const active = name === basename(activeModel);
           const path = model.path ?? model.filename;
+          const stopped = active && modelState === 'offline';
           return (
             <li key={model.filename} className={active ? 'row card active' : 'row card'}>
               <div className="row-text">
@@ -91,11 +92,11 @@ export function ModelsView({ activeModel, modelState, onModelLoaded, onModelClea
               <div className="row-actions">
                 <button
                   type="button"
-                  aria-label={`Use ${name}`}
-                  disabled={active || loading !== null}
+                  aria-label={`${stopped ? 'Restart' : 'Use'} ${name}`}
+                  disabled={(active && !stopped) || loading !== null}
                   onClick={() => void load(path)}
                 >
-                  {loading === path ? 'Loading…' : active ? 'In use' : 'Use'}
+                  {loading === path ? 'Loading…' : stopped ? 'Restart' : active ? 'In use' : 'Use'}
                 </button>
               </div>
             </li>

@@ -11,11 +11,13 @@ interface Props {
   chat: Chat;
   voice: VoiceInput;
   modelState: ReturnType<typeof useModelState>;
+  onRestartModel: () => Promise<void>;
 }
 
-export function ChatView({ chat, voice, modelState }: Props) {
+export function ChatView({ chat, voice, modelState, onRestartModel }: Props) {
   const { state, session, speakReplies, toggleSpeakReplies } = chat;
   const [draft, setDraft] = useState('');
+  const [restartError, setRestartError] = useState<string | null>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   const busy = !!state.reply || state.outbox.some(m => m.status === 'queued');
 
@@ -45,6 +47,11 @@ export function ChatView({ chat, voice, modelState }: Props) {
     input.current?.focus();
   };
 
+  const restart = () => {
+    setRestartError(null);
+    onRestartModel().catch(e => setRestartError(String(e)));
+  };
+
   const stop = () => {
     session.stopReply().catch(e => console.error('could not stop the reply:', e));
   };
@@ -55,7 +62,10 @@ export function ChatView({ chat, voice, modelState }: Props) {
         <div className="banner" role="status">The model is loading. Messages you send now wait for it.</div>
       )}
       {modelState === 'offline' && (
-        <div className="banner warning" role="status">The model is not running. See Models.</div>
+        <div className="banner warning" role="status">
+          <span>{restartError ? `The model could not be restarted: ${restartError}` : 'The model is not running.'}</span>
+          <button type="button" onClick={restart}>Restart the model</button>
+        </div>
       )}
       {state.history === 'error' && (
         <div className="banner warning" role="status">
@@ -73,6 +83,7 @@ export function ChatView({ chat, voice, modelState }: Props) {
         state={state}
         onRetry={session.retry}
         onEdit={edit}
+        onShowOlder={() => void session.showOlder()}
         empty={
           <div className="empty">
             {state.history === 'loading'

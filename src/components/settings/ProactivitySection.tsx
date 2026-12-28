@@ -3,6 +3,7 @@ import { useLoad } from '../../hooks/useLoad.ts';
 import { api } from '../../ipc.ts';
 import type { ProactivityConfig } from '../../types.ts';
 
+const MAX_PER_DAY = 50;
 const TIME = /^([01]\d|2[0-3]):[0-5]\d$/;
 
 /** Each change is saved at once. */
@@ -18,6 +19,10 @@ export function ProactivitySection() {
     if (!TIME.test(next.quiet_start) || !TIME.test(next.quiet_end)
       || !Number.isInteger(next.max_check_ins_per_day) || next.max_check_ins_per_day < 0) {
       setStatus('Not saved yet: finish the value.');
+      return;
+    }
+    if (next.max_check_ins_per_day > MAX_PER_DAY) {
+      setStatus(`Not saved: at most ${MAX_PER_DAY} check-ins per day.`);
       return;
     }
     try {
@@ -50,7 +55,7 @@ export function ProactivitySection() {
           <label className="field">
             <span>Check-ins per day, at most</span>
             <input
-              type="number" min={0} max={50} step={1}
+              type="number" min={0} max={MAX_PER_DAY} step={1}
               disabled={!data.check_ins}
               value={Number.isNaN(data.max_check_ins_per_day) ? '' : data.max_check_ins_per_day}
               onChange={e => void change({ max_check_ins_per_day: e.target.valueAsNumber })}

@@ -64,7 +64,8 @@ export function SettingsView({ chat, onCheckSetup, onQuit }: Props) {
       <section className="card" aria-labelledby="app-heading">
         <h2 id="app-heading">App</h2>
         <p className="muted">
-          Closing the window only hides it, so reminders can still reach you. Quit stops everything.
+          With “Keep running in the background” on, closing the window only hides it, so reminders can
+          still reach you. Quit stops everything.
         </p>
         <div className="button-row">
           <button type="button" onClick={onCheckSetup}>Check setup…</button>

@@ -5,12 +5,13 @@
  */
 import { api, connect } from '../ipc.ts';
 import type { ChatTurn } from '../types.ts';
-import { removeOldHistory } from '../lib/prefs.ts';
+import { loadUnanswered, removeOldHistory, saveUnanswered, type Unanswered } from '../lib/prefs.ts';
 import { speechText } from '../lib/speech.ts';
 import {
   type ChatAction, type ChatState, chatReducer, initialChatState, nextToSend, type Source,
 } from './reducer.ts';
 
+/** Messages shown at first, and added by "Show older messages". */
 export const HISTORY_LIMIT = 200;
 const RETRY_DELAYS = [500, 1000, 2000, 5000, 10000];
 
@@ -27,12 +28,19 @@ export function createChatSession({ speakEnabled, onVoiceError }: SessionOptions
   let disconnect: (() => void) | null = null;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let attempts = 0;
+  let limit = HISTORY_LIMIT;
+  let unanswered: Unanswered[] = []; // from the last run, until history shows what became of them
   let erasing = false; // nothing new is sent meanwhile
 
   function dispatch(action: ChatAction) {
     const next = chatReducer(state, action);
     if (next === state) return;
+    const outboxChanged = next.outbox !== state.outbox;
     state = next;
+    // The backend saves a message only with its answer.
+    if (outboxChanged) {
+      saveUnanswered([...unanswered, ...state.outbox.map(({ text, source, createdAt }) => ({ text, source, createdAt }))]);
+    }
     for (const listener of listeners) listener();
     void drain();
   }
@@ -43,18 +51,32 @@ export function createChatSession({ speakEnabled, onVoiceError }: SessionOptions
     if (text) api.speak(text).catch(e => console.error('[tts] speak failed:', e));
   }
 
-  async function readHistory(): Promise<ChatTurn[]> {
-    const turns = await api.getHistory(HISTORY_LIMIT);
+  async function readHistory(): Promise<{ turns: ChatTurn[]; older: boolean }> {
+    const turns = await api.getHistory(limit + 1); // one more, to know whether there are more
     removeOldHistory();
-    return turns;
+    return { turns: turns.slice(-limit), older: turns.length > limit };
+  }
+
+  function restoreUnanswered(turns: ChatTurn[]) {
+    const lost = unanswered.filter(m => !turns.some(t =>
+      t.role === 'user' && t.content === m.text && Date.parse(t.created_at) >= Date.parse(m.createdAt)));
+    unanswered = [];
+    dispatch({
+      type: 'restore',
+      messages: lost.map(m => ({
+        ...m, key: `out-${++counter}`, status: 'failed', error: 'The app was closed before it could answer.',
+      })),
+    });
   }
 
   async function loadHistory() {
     clearTimeout(retryTimer);
     const asked = generation;
     try {
-      const turns = await readHistory();
-      if (asked === generation) dispatch({ type: 'history', turns });
+      const { turns, older } = await readHistory();
+      if (asked !== generation) return;
+      dispatch({ type: 'history', turns, older });
+      restoreUnanswered(turns);
     } catch (e) {
       if (!disconnect || asked !== generation) return;
       dispatch({ type: 'history_failed', error: String(e) });
@@ -74,7 +96,7 @@ export function createChatSession({ speakEnabled, onVoiceError }: SessionOptions
       // Read back before sending the next one, so it cannot appear twice.
       const history = await readHistory().catch(() => undefined);
       if (sentIn !== generation) return;
-      dispatch({ type: 'replied', key: message.key, turn, history });
+      dispatch({ type: 'replied', key: message.key, turn, history: history?.turns, older: history?.older });
       if (!turn.stopped) say(turn);
     } catch (e) {
       if (sentIn === generation) dispatch({ type: 'failed', key: message.key, error: String(e) });
@@ -95,6 +117,7 @@ export function createChatSession({ speakEnabled, onVoiceError }: SessionOptions
     },
 
     start() {
+      unanswered = loadUnanswered();
       disconnect = connect({
         chat_delta: delta => dispatch({ type: 'delta', delta }),
         chat_state: ({ state: phase }) => dispatch({ type: 'phase', phase }),
@@ -115,6 +138,10 @@ export function createChatSession({ speakEnabled, onVoiceError }: SessionOptions
     },
 
     send,
+    async showOlder() {
+      limit += HISTORY_LIMIT;
+      await loadHistory();
+    },
     retry: (key: string) => dispatch({ type: 'retry', key }),
     withdraw: (key: string) => dispatch({ type: 'withdraw', key }),
     async stopReply() {
@@ -128,6 +155,7 @@ export function createChatSession({ speakEnabled, onVoiceError }: SessionOptions
         if (state.reply) await api.stopGeneration().catch(() => {});
         await api.resetChat();
         generation++;
+        limit = HISTORY_LIMIT;
         dispatch({ type: 'reset' });
       } finally {
         erasing = false;

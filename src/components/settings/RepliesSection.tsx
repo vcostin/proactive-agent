@@ -5,12 +5,21 @@ import type { GenSettings } from '../../types.ts';
 
 const CONTEXT_SIZES = [2048, 4096, 8192, 16384, 32768, 65536, 131072];
 
+/** Changes not saved yet. Kept outside, so that looking at another tab does not drop them. */
+let unsaved: GenSettings | null = null;
+
 export function RepliesSection() {
-  const { data, setData, error, reload } = useLoad(api.getGenSettings);
+  const { data: saved, error, reload } = useLoad(api.getGenSettings);
+  const [draft, setDraft] = useState(unsaved);
   const [status, setStatus] = useState<string | null>(null);
+  const data = draft ?? saved;
+  const edit = (next: GenSettings | null) => {
+    unsaved = next;
+    setDraft(next);
+  };
 
   const change = (patch: Partial<GenSettings>) => {
-    setData(current => current && { ...current, ...patch });
+    if (data) edit({ ...data, ...patch });
     setStatus(null);
   };
 
@@ -20,8 +29,9 @@ export function RepliesSection() {
     setStatus('Saving…');
     try {
       await api.setGenSettings(data);
-      setStatus('Saved.');
       await reload();
+      edit(null);
+      setStatus('Saved.');
     } catch (err) {
       setStatus(`Not saved: ${String(err)}`);
     }
@@ -94,7 +104,8 @@ export function RepliesSection() {
 
           <div className="button-row">
             <button type="submit" className="primary">Save</button>
-            <span role="status">{status}</span>
+            {draft && <button type="button" onClick={() => { edit(null); setStatus(null); }}>Undo changes</button>}
+            <span role="status">{status ?? (draft && 'Not saved yet.')}</span>
           </div>
           <p className="muted small">Changing the context size or graphics card restarts the model.</p>
         </form>

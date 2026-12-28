@@ -25,6 +25,8 @@ export interface ChatState {
   turns: ChatTurn[];
   history: 'loading' | 'ready' | 'error';
   historyError: string | null;
+  /** There are messages before the first one in `turns`. */
+  older: boolean;
   outbox: Outgoing[];
   /** Present exactly while a message is being sent. */
   reply: LiveReply | null;
@@ -34,20 +36,23 @@ export const initialChatState: ChatState = {
   turns: [],
   history: 'loading',
   historyError: null,
+  older: false,
   outbox: [],
   reply: null,
 };
 
 export type ChatAction =
-  | { type: 'history'; turns: ChatTurn[] }
+  | { type: 'history'; turns: ChatTurn[]; older?: boolean }
   | { type: 'history_failed'; error: string }
+  /** Messages left unanswered when the app ended. */
+  | { type: 'restore'; messages: Outgoing[] }
   | { type: 'enqueue'; key: string; text: string; source: Source; at: string }
   | { type: 'start'; key: string }
   | { type: 'delta'; delta: ChatDelta }
   | { type: 'phase'; phase: ChatPhase }
   | { type: 'stopping' }
   /** `history` is the backend's view after the reply, if it could be read. */
-  | { type: 'replied'; key: string; turn: ChatTurn; history?: ChatTurn[] }
+  | { type: 'replied'; key: string; turn: ChatTurn; history?: ChatTurn[]; older?: boolean }
   | { type: 'failed'; key: string; error: string }
   | { type: 'retry'; key: string }
   | { type: 'withdraw'; key: string }
@@ -88,12 +93,16 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         history: 'ready',
         historyError: null,
         turns: mergeHistory(state.turns, action.turns),
+        older: action.older ?? state.older,
       };
 
     case 'history_failed':
       return state.history === 'ready'
         ? state
         : { ...state, history: 'error', historyError: action.error };
+
+    case 'restore':
+      return { ...state, outbox: [...action.messages, ...state.outbox] };
 
     case 'enqueue': {
       const text = action.text.trim();
@@ -140,6 +149,7 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         turns: action.history ? mergeHistory(turns, action.history) : turns,
         history: action.history ? 'ready' : state.history,
         historyError: action.history ? null : state.historyError,
+        older: action.older ?? state.older,
         outbox: state.outbox.filter(m => m.key !== action.key),
         reply: null,
       };
@@ -179,6 +189,11 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
     case 'reset':
       return { ...initialChatState, history: 'ready' };
   }
+}
+
+/** The latest message the assistant sent on its own. */
+export function lastOwnMessage(turns: ChatTurn[]): ChatTurn | undefined {
+  return turns.filter(t => t.role === 'proactive').pop();
 }
 
 /** One row of the conversation. */

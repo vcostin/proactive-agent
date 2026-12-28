@@ -94,6 +94,7 @@ input:not([type='checkbox'], [type='range']), select, textarea {
   border: 1px solid var(--border-strong);
   border-radius: var(--radius);
 }
+::placeholder { color: var(--text-muted); opacity: 1; }
 input[type='checkbox'] { width: 1.1rem; height: 1.1rem; flex: none; accent-color: var(--accent); }
 input[type='range'] { accent-color: var(--accent); min-width: 0; }
 

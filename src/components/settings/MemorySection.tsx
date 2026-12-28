@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { useLoad } from '../../hooks/useLoad.ts';
 import { api } from '../../ipc.ts';
+import { keepFocus } from '../../lib/focus.ts';
 
 export function MemorySection() {
   const { data, error, reload } = useLoad(api.listFacts);
@@ -41,7 +42,7 @@ export function MemorySection() {
               </div>
             </div>
             <div className="row-actions">
-              <button type="button" aria-label={`Forget: ${fact.text}`} onClick={() => void forget(fact.id)}>
+              <button type="button" aria-label={`Forget: ${fact.text}`} onClick={() => void keepFocus(() => forget(fact.id))}>
                 Forget
               </button>
             </div>

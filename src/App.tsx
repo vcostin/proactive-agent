@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { lastOwnMessage } from './chat/reducer.ts';
 import { useChat } from './chat/useChat.ts';
 import { ChatView } from './components/chat/ChatView.tsx';
 import { DebugPanel } from './components/debug/DebugPanel.tsx';
@@ -35,6 +36,13 @@ export default function App() {
   const voice = useVoiceInput();
   const chat = useChat(voice.fail);
   const modelState = useModelState();
+
+  // Something the assistant said on its own while another tab was open. The desktop shows
+  // no notification then, because the window is in front.
+  const lastOwn = lastOwnMessage(chat.state.turns);
+  const [seenOwn, setSeenOwn] = useState<string>();
+  if (tab === 'chat' && seenOwn !== lastOwn?.id) setSeenOwn(lastOwn?.id);
+  const unseen = tab !== 'chat' && lastOwn && lastOwn.id !== seenOwn ? lastOwn : null;
 
   const refreshStatus = useCallback(() => {
     api.getSetupStatus()
@@ -89,17 +97,24 @@ export default function App() {
               aria-current={tab === id ? 'page' : undefined}
               onClick={() => setTab(id)}
             >
-              {label}
+              {label}{id === 'chat' && unseen && <span className="badge"><span className="sr-only">, new message</span></span>}
             </button>
           ))}
         </nav>
         <button type="button" className="quit" onClick={() => setQuitting(true)}>Quit</button>
       </header>
 
+      {unseen && (
+        <div className="banner own" role="alert">
+          <span className="own-text">{unseen.content}</span>
+          <button type="button" onClick={() => setTab('chat')}>Open chat</button>
+        </div>
+      )}
+
       <main>
         {/* The chat stays mounted to keep the draft and scroll position. */}
         <div className={tab === 'chat' ? 'view' : 'view hidden'}>
-          <ChatView chat={chat} voice={voice} modelState={modelState} />
+          <ChatView chat={chat} voice={voice} modelState={modelState} onRestartModel={() => api.swapModel(activeModel)} />
         </div>
         {tab === 'reminders' && <div className="view scroll"><RemindersView /></div>}
         {tab === 'models' && (

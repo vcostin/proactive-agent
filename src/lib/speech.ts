@@ -16,11 +16,16 @@ export function plainText(markdown: string): string {
     .replace(/<?https?:\/\/[^\s>)]+>?/g, 'a link')
     .replace(/^\s*\|?[\s:|-]*-{3,}[\s:|-]*$/gm, '')
     .replace(/^\s{0,3}(#{1,6}|>|[-*+])\s+/gm, '')
+    .replace(/(\d) ?\* ?(?=\d)/g, '$1 × ')
+    // Emoji and arrows would be read by their names.
+    .replace(/[\u2190-\u21ff\u27f0-\u27ff\u2900-\u297f\u2b00-\u2b11]\ufe0f?/g, ', ')
+    .replace(/\p{Extended_Pictographic}|\p{Emoji_Modifier}|\p{Regional_Indicator}|[\u2500-\u27bf\u200d\ufe0f\u20e3]/gu, ' ')
     .replace(/[*`~]+|(?<!\w)_+|_+(?!\w)/g, '')
     .replace(/\|/g, ' ')
     // A line without punctuation (heading, list item) still ends a sentence.
     .replace(/([^\s.!?:;,…)])[ \t]*\n\s*/g, '$1. ')
     .replace(/\s+/g, ' ')
+    .replace(/ (?=[,.!?;:])/g, '')
     .trim();
 }
 

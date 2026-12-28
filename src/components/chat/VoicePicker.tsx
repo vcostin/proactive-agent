@@ -4,6 +4,7 @@
  */
 import { useCallback, useEffect, useState } from 'react';
 import { api, subscribe } from '../../ipc.ts';
+import { keepFocus } from '../../lib/focus.ts';
 import type { CuratedPiperVoice, DownloadProgress } from '../../types.ts';
 
 export function VoicePicker() {
@@ -27,7 +28,7 @@ export function VoicePicker() {
     download_progress: p => { if (p.voice_id) setProgress(p); },
   }).close, []);
 
-  const run = async (id: string, action: () => Promise<void>) => {
+  const run = (id: string, action: () => Promise<void>) => keepFocus(async () => {
     setError(null);
     setBusyId(id);
     setProgress(null);
@@ -40,7 +41,7 @@ export function VoicePicker() {
       setBusyId(null);
       setProgress(null);
     }
-  };
+  });
 
   const percent = progress && progress.total > 0
     ? Math.min(100, Math.round(100 * progress.downloaded / progress.total))
