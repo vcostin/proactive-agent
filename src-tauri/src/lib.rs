@@ -3,10 +3,11 @@ pub mod binary_store;
 mod commands;
 pub mod constants;
 mod config;
-mod memory;
+pub mod memory;
 mod monitor;
-mod orchestrator;
+pub mod orchestrator;
 pub mod platform;
+pub mod proactivity;
 pub mod setup;
 
 /// Re-export for ergonomic use across all sibling modules.
@@ -163,27 +164,6 @@ pub fn run() {
                 orchestrator::scheduler::run_scheduler_loop(sched_loop, handle_sched).await;
             });
 
-            // ── Semantic distillation loop (every 10 min) ────────────────────
-            let orch_distill = orchestrator.clone();
-            let log_distill = event_log.clone();
-            tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_secs(constants::DISTILLATION_STARTUP_DELAY_SECS)).await;
-                let mut interval = tokio::time::interval(std::time::Duration::from_secs(constants::DISTILLATION_INTERVAL_SECS));
-                loop {
-                    interval.tick().await;
-                    let mut lock = orch_distill.lock().await;
-                    if let Some(ref mut orch) = *lock {
-                        match orch.distill().await {
-                            Ok(n) if n > 0 => monitor::push_event(&log_distill, "[MEMORY]",
-                                format!("distilled {n} new semantic facts")),
-                            Ok(_) => {}
-                            Err(e) => monitor::push_event(&log_distill, "[MEMORY]",
-                                format!("distillation error: {e}")),
-                        }
-                    }
-                }
-            });
-
             let cfg_monitor = config.clone();
             let log_monitor = event_log.clone();
             let handle_monitor = app_handle.clone();
@@ -194,41 +174,41 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            commands::get_setup_status,
-            commands::check_binaries_ready,
-            commands::download_required_binaries,
-            commands::verify_platform_artifacts,
-            commands::get_artifact_catalog,
-            commands::check_system_deps,
-            commands::install_vcredist,
-            #[cfg(debug_assertions)] commands::open_llama_diagnostic,
-            commands::pick_model_file,
-            commands::download_required_models,
-            commands::download_curated_voice,
-            commands::list_curated_voices,
-            commands::get_tts_voice,
-            commands::set_tts_voice,
-            commands::preview_voice,
-            commands::send_message,
-            commands::swap_model,
-            commands::clear_model,
-            commands::get_memories,
-            commands::get_system_status,
-            commands::get_last_context,
-            commands::fire_deferred_now,
-            commands::cancel_deferred,
-            commands::flush_due_deferred,
-            commands::list_models,
-            commands::get_debug_events,
-            commands::get_gen_settings,
-            commands::set_gen_settings,
-            #[cfg(debug_assertions)] commands::test_defer,
-            #[cfg(debug_assertions)] commands::diagnose_chat_server,
-            commands::speak_text,
-            commands::reset_chat,
-            commands::start_voice_input,
-            commands::stop_voice_input,
-            commands::get_audio_energy,
+            commands::setup::get_setup_status,
+            commands::setup::check_binaries_ready,
+            commands::setup::download_required_binaries,
+            commands::setup::verify_platform_artifacts,
+            commands::setup::get_artifact_catalog,
+            commands::setup::check_system_deps,
+            commands::setup::install_vcredist,
+            #[cfg(debug_assertions)] commands::setup::open_llama_diagnostic,
+            commands::setup::pick_model_file,
+            commands::setup::download_required_models,
+            commands::voice::download_curated_voice,
+            commands::voice::list_curated_voices,
+            commands::voice::get_tts_voice,
+            commands::voice::set_tts_voice,
+            commands::voice::preview_voice,
+            commands::chat::send_message,
+            commands::models::swap_model,
+            commands::models::clear_model,
+            commands::memory::get_memories,
+            commands::debug::get_system_status,
+            commands::chat::get_last_context,
+            commands::proactivity::fire_deferred_now,
+            commands::proactivity::cancel_deferred,
+            commands::proactivity::flush_due_deferred,
+            commands::models::list_models,
+            commands::debug::get_debug_events,
+            commands::models::get_gen_settings,
+            commands::models::set_gen_settings,
+            #[cfg(debug_assertions)] commands::proactivity::test_defer,
+            #[cfg(debug_assertions)] commands::debug::diagnose_chat_server,
+            commands::voice::speak_text,
+            commands::chat::reset_chat,
+            commands::voice::start_voice_input,
+            commands::voice::stop_voice_input,
+            commands::voice::get_audio_energy,
         ])
         .build(tauri::generate_context!())
         .expect("error building tauri application")

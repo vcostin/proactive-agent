@@ -7,14 +7,15 @@ use chrono::Utc;
 use regex::Regex;
 use serde::Deserialize;
 use std::sync::{Arc, OnceLock};
+use tauri::Emitter;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::config::AppConfig;
-use crate::memory::MemoryStore;
+use crate::memory::{MemoryStore, NewTurn, Role};
 use crate::monitor::DeferredMessage;
 
-use adapter::{LlamaCppAdapter, ModelAdapter};
+use adapter::{ChatRequest, Delta, GenParams, LlamaCppAdapter, ModelAdapter};
 use context::{AssembledContext, Turn};
 
 static DEFER_RE: OnceLock<Regex> = OnceLock::new();
@@ -31,7 +32,6 @@ pub struct Orchestrator {
     pub memory: MemoryStore,
     pub last_context: Option<AssembledContext>,
     recent_turns: Vec<Turn>,
-    session_id: String,
     config: Arc<RwLock<AppConfig>>,
 }
 
@@ -40,23 +40,20 @@ impl Orchestrator {
         let (db_path, embed_port, llama_port) = {
             let cfg = config.read().await;
             (
-                cfg.db_path.to_str().unwrap_or("data/memory").to_string(),
+                cfg.db_path.clone(),
                 cfg.embed_port,
                 cfg.llama_port,
             )
         };
 
-        let memory = MemoryStore::open(&db_path, embed_port).await?;
-        let adapter: Box<dyn ModelAdapter + Send + Sync> =
-            // "llama-chat" matches the --alias flag in start_chat_server
-            Box::new(LlamaCppAdapter::new(llama_port, "llama-chat"));
+        let memory = MemoryStore::open(&db_path, embed_port)?;
+        let adapter = Box::new(LlamaCppAdapter::new(llama_port));
 
         Ok(Self {
             adapter,
             memory,
             last_context: None,
             recent_turns: Vec::new(),
-            session_id: Uuid::new_v4().to_string(),
             config,
         })
     }
@@ -81,33 +78,15 @@ impl Orchestrator {
             )
         };
 
-        // 1. Embed input — best-effort: if the embed server is down, proceed without memory.
-        //    Chat still works; memory retrieval is silently skipped until the server is up.
-        let embedding = self.memory.embedding.embed(&user_input).await.ok();
-
-        // 2. Retrieve memories (skipped when embedding unavailable)
-        let (episodic, semantic) = if let Some(ref emb) = embedding {
-            let ep = self.memory.episodic.retrieve_similar(emb.clone(), top_k_ep).await
-                .unwrap_or_default();
-            let sem = self.memory.semantic.retrieve_relevant(emb.clone(), top_k_sem).await
-                .unwrap_or_default();
-            (ep, sem)
-        } else {
-            (vec![], vec![])
-        };
-
-        // 3. Assemble context
-        let semantic_facts: Vec<String> = semantic.iter().map(|f| f.fact.clone()).collect();
+        // Best-effort: with the embed server down, chat continues without recall.
+        let recall = self.memory.recall(&user_input, top_k_sem, top_k_ep, &[]).await.unwrap_or_default();
+        let semantic_facts: Vec<String> = recall.facts.iter().map(|f| f.text.clone()).collect();
         // Prefix each episodic entry with its role so the LLM always knows
         // whether a retrieved memory snippet was said by the user or itself.
         // Prevents role-blurring when past assistant turns are retrieved.
-        let episodic_texts: Vec<String> = episodic.iter().map(|e| {
-            let label = match e.role.as_str() {
-                "user" => "User",
-                "assistant" => "Assistant",
-                other => other,
-            };
-            format!("{label}: {}", e.content)
+        let episodic_texts: Vec<String> = recall.turns.iter().map(|t| {
+            let label = if t.role == Role::User { "User" } else { "Assistant" };
+            format!("{label}: {}", t.content)
         }).collect();
 
         let recent: Vec<Turn> = self
@@ -149,37 +128,26 @@ impl Orchestrator {
             user_input.clone(),
         );
 
-        // 4. Call LLM with streaming — tokens emitted as chat_token events
-        let params = crate::orchestrator::adapter::GenParams { temperature, top_p };
-        let response = self.adapter.complete_streaming(ctx.clone(), app_handle, params).await?;
+        let req = ChatRequest {
+            messages: ctx.to_messages(),
+            params: GenParams { temperature, top_p },
+            ..Default::default()
+        };
+        let mut on_delta = |d: Delta| {
+            if let Delta::Content(text) = d {
+                let _ = app_handle.emit("chat_token", text);
+            }
+        };
+        let response = self.adapter.chat(req, &mut on_delta).await?;
 
         // 5. Parse <defer> tags
         let (clean, deferred) = parse_defer(&response.content);
 
-        // 6. Store both turns — best-effort, skipped when embed server is unavailable
-        use crate::memory::episodic::{RawTurn, Role};
-        if let Ok(user_embed) = self.memory.embedding.embed(&user_input).await {
-            let importance = importance_heuristic(&user_input);
-            let _ = self.memory.episodic.store(
-                RawTurn {
-                    session_id: self.session_id.clone(),
-                    role: Role::User,
-                    content: user_input.clone(),
-                    importance_score: importance,
-                },
-                user_embed,
-            ).await;
-        }
-        if let Ok(asst_embed) = self.memory.embedding.embed(&clean).await {
-            let _ = self.memory.episodic.store(
-                RawTurn {
-                    session_id: self.session_id.clone(),
-                    role: Role::Assistant,
-                    content: clean.clone(),
-                    importance_score: 0.7,
-                },
-                asst_embed,
-            ).await;
+        for (role, content) in [(Role::User, &user_input), (Role::Assistant, &clean)] {
+            let turn = NewTurn { role, content: content.clone(), created_at: Utc::now() };
+            if let Err(e) = self.memory.record_turn(turn).await {
+                eprintln!("[MEMORY] could not save turn: {e:#}");
+            }
         }
 
         // 7. Update recent-turns window
@@ -192,33 +160,12 @@ impl Orchestrator {
         Ok((clean, deferred))
     }
 
-    /// Replace the chat adapter without touching memory or persona.
-    /// The alias is always "llama-chat" — matches --alias in start_chat_server.
-    pub fn swap_adapter(&mut self, port: u16, _model_path: impl Into<String>) {
-        self.adapter = Box::new(LlamaCppAdapter::new(port, "llama-chat"));
-    }
-
-    /// Full memory reset: clears episodic + semantic tables and the recent turns window.
-    /// Frees the model from past conversation context entirely.
-    pub async fn reset_memory(&mut self) -> anyhow::Result<()> {
-        // Delete all rows from both LanceDB tables
-        self.memory.episodic.clear_all().await?;
-        self.memory.semantic.clear_all().await?;
-        // Reset the in-memory recent turns window
+    /// Forget everything: stored turns, facts and the recent window.
+    pub fn reset_memory(&mut self) -> anyhow::Result<()> {
+        self.memory.clear_all()?;
         self.recent_turns.clear();
         self.last_context = None;
         Ok(())
-    }
-
-    /// Run one distillation pass: read recent episodic turns, ask the LLM to
-    /// extract durable facts, store them in semantic memory.
-    /// Called from a background task — never blocks conversation.
-    pub async fn distill(&mut self) -> anyhow::Result<usize> {
-        let turns = self.memory.episodic.retrieve_recent(30).await?;
-        let count = self.memory.semantic
-            .distill_from_episodic(&turns, self.adapter.as_ref(), &self.memory.embedding)
-            .await?;
-        Ok(count)
     }
 }
 
@@ -262,11 +209,4 @@ fn parse_defer(response: &str) -> (String, Option<DeferredMessage>) {
     }
 
     (response.to_string(), None)
-}
-
-/// Rough importance heuristic — very short turns are low-signal.
-/// EXTEND: replace with LLM-scored importance
-fn importance_heuristic(text: &str) -> f32 {
-    let words = text.split_whitespace().count();
-    if words < 5 { 0.3 } else if words > 50 { 0.9 } else { 0.7 }
 }

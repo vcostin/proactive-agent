@@ -96,10 +96,3 @@ pub const CHAT_SERVER_RESTART_DELAY_MS: u64 = 600;
 /// Milliseconds to wait after startup before emitting system_deps_checked,
 /// giving the frontend time to mount its event listener.
 pub const DEPS_CHECK_STARTUP_DELAY_MS: u64 = 800;
-
-/// Seconds between semantic distillation runs.
-pub const DISTILLATION_INTERVAL_SECS: u64 = 600; // 10 minutes
-
-/// Seconds to wait after startup before the first distillation run,
-/// giving the orchestrator time to initialise.
-pub const DISTILLATION_STARTUP_DELAY_SECS: u64 = 60;

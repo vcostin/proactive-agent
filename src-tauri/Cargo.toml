@@ -10,8 +10,6 @@ crate-type = ["lib", "cdylib", "staticlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
-# lance-encoding/lance-file use prost-build which requires protoc — vendor it so no system install is needed
-protoc-bin-vendored = "3"
 
 [dependencies]
 tauri = { version = "2", features = [] }
@@ -26,12 +24,7 @@ reqwest = { version = "0.12", features = ["json", "stream", "multipart", "blocki
 async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
 
-# Pin exactly — the lancedb Rust API has had breaking changes between minor versions.
-# Run `cargo tree -i lancedb` and verify arrow-array version matches before updating.
-lancedb = "0.14"
-# Must match lancedb 0.14's transitive arrow dep (confirmed via `cargo tree -i arrow-array`)
-arrow-array = "53"
-arrow-schema = "53"
+rusqlite = { version = "0.44", features = ["bundled"] }
 futures = "0.3"
 
 cpal = "0.15"

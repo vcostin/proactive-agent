@@ -37,6 +37,46 @@ pub struct AppConfig {
     /// Stable Piper voice id for speak (e.g. `en_US-lessac-medium`).
     #[serde(default = "default_tts_voice_id")]
     pub tts_voice_id: String,
+
+    /// Let reasoning models think before replying. Off keeps replies immediate.
+    #[serde(default)]
+    pub thinking: bool,
+
+    /// Layers kept on the GPU. `None` lets llama.cpp fit the model to free VRAM.
+    #[serde(default)]
+    pub gpu_layers: Option<u32>,
+
+    #[serde(default)]
+    pub proactivity: ProactivityConfig,
+}
+
+/// When and how the agent may speak up on its own.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProactivityConfig {
+    /// Unprompted check-ins. Reminders the user asked for always fire.
+    pub check_ins: bool,
+    /// At most this many unprompted check-ins per local day.
+    pub max_check_ins_per_day: u32,
+    /// Local `HH:MM` window in which check-ins are held back.
+    pub quiet_start: String,
+    pub quiet_end: String,
+    pub desktop_notifications: bool,
+    /// Closing the window keeps the agent running so reminders can fire.
+    pub keep_running_in_background: bool,
+}
+
+impl Default for ProactivityConfig {
+    fn default() -> Self {
+        Self {
+            check_ins: true,
+            max_check_ins_per_day: 3,
+            quiet_start: "22:00".into(),
+            quiet_end: "08:00".into(),
+            desktop_notifications: true,
+            keep_running_in_background: true,
+        }
+    }
 }
 
 fn default_tts_voice_id() -> String {
@@ -85,16 +125,34 @@ impl AppConfig {
             temperature: 0.7,
             top_p: 0.95,
             tts_voice_id: default_tts_voice_id(),
+            thinking: false,
+            gpu_layers: None,
+            proactivity: ProactivityConfig::default(),
         }
     }
 
+    /// Read the config, filling in defaults field by field. A missing or invalid
+    /// field never discards the rest of the user's settings.
     pub fn load(config_path: &std::path::Path, data_dir: PathBuf) -> Self {
-        if let Ok(text) = std::fs::read_to_string(config_path) {
-            if let Ok(cfg) = serde_json::from_str::<AppConfig>(&text) {
-                return cfg;
+        let defaults = Self::with_data_dir(data_dir);
+        let Ok(text) = std::fs::read_to_string(config_path) else { return defaults };
+        let saved = match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(serde_json::Value::Object(map)) => map,
+            _ => {
+                eprintln!("[CONFIG] {} is not valid JSON, using defaults", config_path.display());
+                let _ = std::fs::copy(config_path, config_path.with_extension("json.invalid"));
+                return defaults;
+            }
+        };
+        let mut merged = serde_json::to_value(&defaults).expect("config always serialises");
+        for (key, value) in saved {
+            let previous = std::mem::replace(&mut merged[key.as_str()], value);
+            if serde_json::from_value::<AppConfig>(merged.clone()).is_err() {
+                eprintln!("[CONFIG] ignoring invalid value for {key:?}");
+                merged[key.as_str()] = previous;
             }
         }
-        Self::with_data_dir(data_dir)
+        serde_json::from_value(merged).unwrap_or(defaults)
     }
 
     pub fn save(&self, config_path: &std::path::Path) -> anyhow::Result<()> {
@@ -193,5 +251,13 @@ mod tests {
         assert_eq!(loaded.tts_voice_id, "en_US-joe-medium");
         let _ = std::fs::remove_file(&path);
     }
-}
 
+    #[test]
+    fn one_bad_field_does_not_reset_the_rest() {
+        let path = temp_config_path("bad-field");
+        std::fs::write(&path, r#"{"chat_model":"/m/a.gguf","llama_port":"nope","temperature":0.2}"#).unwrap();
+        let cfg = AppConfig::load(&path, PathBuf::from("/tmp/pa-data"));
+        assert_eq!((cfg.chat_model.as_str(), cfg.llama_port, cfg.temperature), ("/m/a.gguf", 18080, 0.2));
+        let _ = std::fs::remove_file(&path);
+    }
+}

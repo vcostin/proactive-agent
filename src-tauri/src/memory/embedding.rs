@@ -4,10 +4,23 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-/// Embedding dimension for nomic-embed-text v1.
-/// If you switch embedding models, update this constant and wipe the DB —
-/// existing vectors will be incompatible.
-pub const EMBED_DIM: usize = 768;
+/// nomic-embed-text is trained with task prefixes; leaving them out hurts retrieval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmbedKind {
+    /// Text being stored.
+    Document,
+    /// Text being searched with.
+    Query,
+}
+
+impl EmbedKind {
+    fn prefix(self) -> &'static str {
+        match self {
+            EmbedKind::Document => "search_document: ",
+            EmbedKind::Query => "search_query: ",
+        }
+    }
+}
 
 pub struct EmbeddingService {
     client: Client,
@@ -41,11 +54,11 @@ impl EmbeddingService {
     }
 
     /// Embed `text` using the locked nomic-embed-text model.
-    /// Returns a EMBED_DIM-dimensional vector.
-    pub async fn embed(&self, text: &str) -> Result<Vec<f32>> {
+    pub async fn embed(&self, text: &str, kind: EmbedKind) -> Result<Vec<f32>> {
         let start = std::time::Instant::now();
+        let input = format!("{}{text}", kind.prefix());
 
-        let req = EmbedRequest { input: text, model: crate::constants::EMBED_MODEL_ALIAS };
+        let req = EmbedRequest { input: &input, model: crate::constants::EMBED_MODEL_ALIAS };
         let resp: EmbedResponse = self
             .client
             .post(format!("{}/v1/embeddings", self.base_url))

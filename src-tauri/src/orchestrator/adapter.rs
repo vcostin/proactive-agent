@@ -1,20 +1,57 @@
-use anyhow::Result;
+//! Chat model client. Knows the wire protocol, nothing about Tauri or the UI,
+//! so the whole conversation loop can be tested against a fake model.
+
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use futures::StreamExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
-use tauri::Emitter;
-use tokio::sync::RwLock;
+use serde_json::{json, Value};
 
-use super::context::{AssembledContext, Message};
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ModelResponse {
+/// One chat message in OpenAI wire format.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Message {
+    pub role: String,
     pub content: String,
-    pub tokens_per_sec: f64,
-    pub prompt_tokens: u32,
-    pub completion_tokens: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCall>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+}
+
+impl Message {
+    pub fn new(role: impl Into<String>, content: impl Into<String>) -> Self {
+        Self { role: role.into(), content: content.into(), ..Default::default() }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    #[serde(rename = "type", default = "function_type")]
+    pub kind: String,
+    pub function: FunctionCall,
+}
+
+fn function_type() -> String {
+    "function".into()
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FunctionCall {
+    pub name: String,
+    /// JSON text exactly as the model produced it. May be invalid: validate before use.
+    pub arguments: String,
+}
+
+/// A function the model may call. `parameters` is a JSON Schema object.
+#[derive(Debug, Clone)]
+pub struct ToolSpec {
+    pub name: &'static str,
+    pub description: String,
+    pub parameters: Value,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -24,271 +61,269 @@ pub struct GenParams {
 }
 
 impl Default for GenParams {
-    fn default() -> Self { Self { temperature: 0.7, top_p: 0.95 } }
+    fn default() -> Self {
+        Self { temperature: 0.7, top_p: 0.95 }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ChatRequest {
+    pub messages: Vec<Message>,
+    pub tools: Vec<ToolSpec>,
+    pub params: GenParams,
+    /// Let reasoning models think before answering (slower first word).
+    pub thinking: bool,
+    pub max_tokens: Option<u32>,
+    /// Constrain the reply to this JSON Schema.
+    pub json_schema: Option<Value>,
+}
+
+/// Incremental output while a reply is generated.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Delta {
+    Reasoning(String),
+    Content(String),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Completion {
+    pub content: String,
+    pub reasoning: String,
+    pub tool_calls: Vec<ToolCall>,
+    pub finish_reason: Option<String>,
+    pub prompt_tokens: u32,
+    pub completion_tokens: u32,
+    pub tokens_per_sec: f64,
 }
 
 #[async_trait]
 pub trait ModelAdapter: Send + Sync {
-    async fn complete(&self, context: AssembledContext) -> Result<ModelResponse>;
-    async fn complete_streaming(
+    /// Run one model call, reporting output through `on_delta` as it arrives.
+    /// Dropping the returned future aborts generation on the server.
+    async fn chat(
         &self,
-        context: AssembledContext,
-        app_handle: &tauri::AppHandle,
-        params: GenParams,
-    ) -> Result<ModelResponse>;
-    fn model_id(&self) -> &str;
+        req: ChatRequest,
+        on_delta: &mut (dyn FnMut(Delta) + Send),
+    ) -> Result<Completion>;
 }
 
 pub struct LlamaCppAdapter {
     client: Client,
     base_url: String,
-    fallback_alias: String,
-    discovered_id: Arc<RwLock<Option<String>>>,
 }
 
 impl LlamaCppAdapter {
-    pub fn new(port: u16, fallback_alias: impl Into<String>) -> Self {
-        Self {
-            client: Client::new(),
-            base_url: format!("http://{}:{port}", crate::SIDECAR_HOST),
-            fallback_alias: fallback_alias.into(),
-            discovered_id: Arc::new(RwLock::new(None)),
-        }
+    pub fn new(port: u16) -> Self {
+        Self::with_base_url(format!("http://{}:{port}", crate::SIDECAR_HOST))
     }
 
-    async fn discover_model_id(&self) -> Option<String> {
-        let raw = match self.client
-            .get(format!("{}/v1/models", self.base_url))
-            .timeout(std::time::Duration::from_secs(10))
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => { eprintln!("[ADAPTER] GET /v1/models error: {e}"); return None; }
-        };
-        let status = raw.status();
-        let body = raw.text().await.unwrap_or_default();
-        if !status.is_success() { return None; }
-
-        #[derive(Deserialize)]
-        struct ModelsResp { models: Option<Vec<LlamaEntry>>, data: Option<Vec<OaiEntry>> }
-        #[derive(Deserialize)]
-        struct LlamaEntry { model: String }
-        #[derive(Deserialize)]
-        struct OaiEntry { id: String }
-
-        serde_json::from_str::<ModelsResp>(&body).ok().and_then(|m| {
-            m.models.and_then(|v| v.into_iter().next().map(|e| e.model))
-                .or_else(|| m.data.and_then(|v| v.into_iter().next().map(|e| e.id)))
-        })
+    pub fn with_base_url(base_url: impl Into<String>) -> Self {
+        let client = Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            // Per-read, not total: long replies are fine, a hung server is not.
+            // Generous because a cold prompt on CPU can take minutes.
+            .read_timeout(Duration::from_secs(300))
+            .build()
+            .expect("static HTTP client config is valid");
+        Self { client, base_url: base_url.into() }
     }
 
-    async fn resolve_model_id(&self) -> String {
-        {
-            let guard = self.discovered_id.read().await;
-            if let Some(ref id) = *guard { return id.clone(); }
+    fn body(req: &ChatRequest) -> Value {
+        let mut body = json!({
+            "model": "llama-chat",
+            "messages": req.messages,
+            "stream": true,
+            "stream_options": { "include_usage": true },
+            "temperature": req.params.temperature,
+            "top_p": req.params.top_p,
+            "chat_template_kwargs": { "enable_thinking": req.thinking },
+        });
+        if !req.tools.is_empty() {
+            body["tools"] = req.tools.iter().map(|t| json!({
+                "type": "function",
+                "function": { "name": t.name, "description": t.description, "parameters": t.parameters },
+            })).collect();
         }
-        if let Some(id) = self.discover_model_id().await {
-            *self.discovered_id.write().await = Some(id.clone());
-            return id;
+        if let Some(n) = req.max_tokens {
+            body["max_tokens"] = json!(n);
         }
-        self.fallback_alias.clone()
-    }
-
-    /// Try /v1/chat/completions with streaming=true.
-    /// Returns Ok(None) on 404 so caller can fall back.
-    async fn stream_v1_chat(
-        &self,
-        model_id: &str,
-        messages: Vec<Message>,
-        app_handle: &tauri::AppHandle,
-        params: GenParams,
-    ) -> Result<Option<ModelResponse>> {
-        #[derive(Serialize)]
-        struct ChatReq<'a> { model: &'a str, messages: Vec<Message>, stream: bool, temperature: f32, top_p: f32 }
-        #[derive(Deserialize)]
-        struct StreamEvent { choices: Vec<StreamChoice>, timings: Option<Timings> }
-        #[derive(Deserialize)]
-        struct StreamChoice { delta: Delta, #[allow(dead_code)] finish_reason: Option<String> }
-        #[derive(Deserialize)]
-        struct Delta { content: Option<String> }
-        #[derive(Deserialize)]
-        struct Timings { predicted_per_second: Option<f64> }
-
-        let req = ChatReq { model: model_id, messages, stream: true, temperature: params.temperature, top_p: params.top_p };
-        let raw = self.client
-            .post(format!("{}/v1/chat/completions", self.base_url))
-            .json(&req)
-            .send()
-            .await?;
-
-        if raw.status().as_u16() == 404 {
-            return Ok(None);
+        if let Some(schema) = &req.json_schema {
+            body["response_format"] =
+                json!({ "type": "json_schema", "json_schema": { "name": "reply", "schema": schema } });
         }
-        if !raw.status().is_success() {
-            let status = raw.status();
-            let body = raw.text().await.unwrap_or_default();
-            *self.discovered_id.write().await = None;
-            return Err(anyhow::anyhow!("model='{}' → {} — {}", model_id, status, &body[..body.len().min(200)]));
-        }
-
-        let mut byte_stream = raw.bytes_stream();
-        let mut full_content = String::new();
-        let mut buffer = String::new();
-        let mut tps = 0.0f64;
-
-        while let Some(chunk) = byte_stream.next().await {
-            let chunk = chunk?;
-            buffer.push_str(&String::from_utf8_lossy(&chunk));
-
-            // Extract complete SSE lines from buffer
-            loop {
-                let Some(nl) = buffer.find('\n') else { break };
-                let line = buffer[..nl].trim().to_string();
-                buffer = buffer[nl + 1..].to_string();
-
-                if !line.starts_with("data:") { continue; }
-                let data = line["data:".len()..].trim();
-                if data == "[DONE]" { break; }
-
-                if let Ok(event) = serde_json::from_str::<StreamEvent>(data) {
-                    if let Some(t) = event.timings.and_then(|t| t.predicted_per_second) {
-                        tps = t;
-                    }
-                    if let Some(token) = event.choices.first()
-                        .and_then(|c| c.delta.content.as_deref())
-                    {
-                        full_content.push_str(token);
-                        let _ = app_handle.emit("chat_token", token);
-                    }
-                }
-            }
-        }
-
-        Ok(Some(ModelResponse {
-            content: full_content,
-            tokens_per_sec: tps,
-            prompt_tokens: 0,
-            completion_tokens: 0,
-        }))
-    }
-
-    /// Non-streaming /v1/chat/completions (fallback path).
-    async fn try_v1_chat(
-        &self,
-        model_id: &str,
-        messages: Vec<Message>,
-    ) -> Result<Option<ModelResponse>> {
-        #[derive(Serialize)]
-        struct ChatReq<'a> { model: &'a str, messages: Vec<Message>, stream: bool }
-        #[derive(Deserialize)]
-        struct ChatResp { choices: Vec<Choice>, usage: Option<Usage>, timings: Option<Timings> }
-        #[derive(Deserialize)]
-        struct Choice { message: WireMsg }
-        #[derive(Deserialize)]
-        struct WireMsg { content: String }
-        #[derive(Deserialize)]
-        struct Usage { prompt_tokens: u32, completion_tokens: u32 }
-        #[derive(Deserialize)]
-        struct Timings { predicted_per_second: Option<f64> }
-
-        let req = ChatReq { model: model_id, messages, stream: false };
-        let raw = self.client
-            .post(format!("{}/v1/chat/completions", self.base_url))
-            .json(&req)
-            .send()
-            .await?;
-
-        if raw.status().as_u16() == 404 { return Ok(None); }
-        if !raw.status().is_success() {
-            let status = raw.status();
-            let body = raw.text().await.unwrap_or_default();
-            *self.discovered_id.write().await = None;
-            return Err(anyhow::anyhow!("model='{}' → {} — {}", model_id, status, &body[..body.len().min(200)]));
-        }
-
-        let resp: ChatResp = raw.json().await?;
-        let content = resp.choices.into_iter().next().map(|c| c.message.content).unwrap_or_default();
-        let tps = resp.timings.and_then(|t| t.predicted_per_second).unwrap_or(0.0);
-        let (pt, ct) = resp.usage.map(|u| (u.prompt_tokens, u.completion_tokens)).unwrap_or((0, 0));
-        Ok(Some(ModelResponse { content, tokens_per_sec: tps, prompt_tokens: pt, completion_tokens: ct }))
-    }
-
-    async fn native_completion(&self, messages: Vec<Message>) -> Result<ModelResponse> {
-        #[derive(Serialize)]
-        struct NativeReq { prompt: String, stop: Vec<&'static str>, stream: bool }
-        #[derive(Deserialize)]
-        struct NativeResp { content: String, timings: Option<NativeTimings> }
-        #[derive(Deserialize)]
-        struct NativeTimings { predicted_per_second: Option<f64> }
-
-        let prompt = format_llama3_prompt(&messages);
-        let req = NativeReq {
-            prompt,
-            stop: vec!["<|eot_id|>", "<|eom_id|>", "<|im_end|>"],
-            stream: false,
-        };
-        let raw = self.client
-            .post(format!("{}/completion", self.base_url))
-            .json(&req)
-            .send()
-            .await?;
-
-        if !raw.status().is_success() {
-            let status = raw.status();
-            let body = raw.text().await.unwrap_or_default();
-            return Err(anyhow::anyhow!("/completion → {} — {}", status, &body[..body.len().min(200)]));
-        }
-        let resp: NativeResp = raw.json().await?;
-        let tps = resp.timings.and_then(|t| t.predicted_per_second).unwrap_or(0.0);
-        Ok(ModelResponse { content: resp.content, tokens_per_sec: tps, prompt_tokens: 0, completion_tokens: 0 })
+        body
     }
 }
-
-fn format_llama3_prompt(messages: &[Message]) -> String {
-    let mut s = String::from("<|begin_of_text|>");
-    for m in messages {
-        s.push_str(&format!(
-            "<|start_header_id|>{}<|end_header_id|>\n\n{}<|eot_id|>",
-            m.role, m.content
-        ));
-    }
-    s.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
-    s
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
 
 #[async_trait]
 impl ModelAdapter for LlamaCppAdapter {
-    async fn complete(&self, context: AssembledContext) -> Result<ModelResponse> {
-        let model_id = self.resolve_model_id().await;
-        let messages = context.to_messages();
-        match self.try_v1_chat(&model_id, messages.clone()).await? {
-            Some(r) => Ok(r),
-            None => self.native_completion(messages).await,
-        }
-    }
-
-    async fn complete_streaming(
+    async fn chat(
         &self,
-        context: AssembledContext,
-        app_handle: &tauri::AppHandle,
-        params: GenParams,
-    ) -> Result<ModelResponse> {
-        let model_id = self.resolve_model_id().await;
-        let messages = context.to_messages();
+        req: ChatRequest,
+        on_delta: &mut (dyn FnMut(Delta) + Send),
+    ) -> Result<Completion> {
+        let resp = self
+            .client
+            .post(format!("{}/v1/chat/completions", self.base_url))
+            .json(&Self::body(&req))
+            .send()
+            .await
+            .context("chat model is not reachable")?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            bail!("chat model returned {status}: {}", server_message(&body));
+        }
 
-        match self.stream_v1_chat(&model_id, messages.clone(), app_handle, params).await? {
-            Some(r) => Ok(r),
-            None => {
-                // Server doesn't support streaming — fall back and emit single token
-                let r = self.native_completion(messages).await?;
-                let _ = app_handle.emit("chat_token", &r.content);
-                Ok(r)
+        let mut stream = resp.bytes_stream();
+        let mut lines = SseLines::default();
+        let mut out = Completion::default();
+        while let Some(chunk) = stream.next().await {
+            for data in lines.push(&chunk.context("chat stream interrupted")?) {
+                if data == "[DONE]" {
+                    return Ok(out);
+                }
+                apply_event(&data, &mut out, on_delta)?;
             }
         }
+        // A server that dies mid-reply closes the socket without a finish reason.
+        if out.finish_reason.is_none() {
+            bail!("chat model stopped before finishing its reply");
+        }
+        Ok(out)
+    }
+}
+
+/// Splits an SSE byte stream into `data:` payloads. Buffers bytes, not text, so a
+/// multi-byte character split across network chunks survives.
+#[derive(Default)]
+struct SseLines {
+    buf: Vec<u8>,
+}
+
+impl SseLines {
+    fn push(&mut self, chunk: &[u8]) -> Vec<String> {
+        self.buf.extend_from_slice(chunk);
+        let mut out = Vec::new();
+        while let Some(nl) = self.buf.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = self.buf.drain(..=nl).collect();
+            if let Some(data) = String::from_utf8_lossy(&line).trim().strip_prefix("data:") {
+                out.push(data.trim().to_string());
+            }
+        }
+        out
+    }
+}
+
+fn apply_event(
+    data: &str,
+    out: &mut Completion,
+    on_delta: &mut (dyn FnMut(Delta) + Send),
+) -> Result<()> {
+    let ev: Value = serde_json::from_str(data).context("malformed event from chat model")?;
+    if let Some(err) = ev.get("error") {
+        bail!("chat model error: {}", err["message"].as_str().unwrap_or("unknown"));
+    }
+    if let Some(n) = ev["usage"]["prompt_tokens"].as_u64() {
+        out.prompt_tokens = n as u32;
+    }
+    if let Some(n) = ev["usage"]["completion_tokens"].as_u64() {
+        out.completion_tokens = n as u32;
+    }
+    if let Some(tps) = ev["timings"]["predicted_per_second"].as_f64() {
+        out.tokens_per_sec = tps;
+    }
+    let choice = &ev["choices"][0];
+    if let Some(reason) = choice["finish_reason"].as_str() {
+        out.finish_reason = Some(reason.to_string());
+    }
+    let delta = &choice["delta"];
+    if let Some(text) = delta["reasoning_content"].as_str().filter(|t| !t.is_empty()) {
+        out.reasoning.push_str(text);
+        on_delta(Delta::Reasoning(text.to_string()));
+    }
+    if let Some(text) = delta["content"].as_str().filter(|t| !t.is_empty()) {
+        out.content.push_str(text);
+        on_delta(Delta::Content(text.to_string()));
+    }
+    for part in delta["tool_calls"].as_array().into_iter().flatten() {
+        // Fragments of one call share an index; a bogus index must not allocate wildly.
+        let idx = part["index"].as_u64().unwrap_or(0) as usize;
+        if idx >= 32 {
+            bail!("chat model requested too many tool calls");
+        }
+        while out.tool_calls.len() <= idx {
+            out.tool_calls.push(ToolCall { kind: function_type(), ..Default::default() });
+        }
+        let call = &mut out.tool_calls[idx];
+        if let Some(id) = part["id"].as_str() {
+            call.id = id.to_string();
+        }
+        if let Some(name) = part["function"]["name"].as_str() {
+            call.function.name.push_str(name);
+        }
+        if let Some(args) = part["function"]["arguments"].as_str() {
+            call.function.arguments.push_str(args);
+        }
+    }
+    Ok(())
+}
+
+fn server_message(body: &str) -> String {
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v["error"]["message"].as_str().map(str::to_string))
+        .unwrap_or_else(|| body.chars().take(200).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(events: &[&str]) -> (Completion, Vec<Delta>) {
+        let mut out = Completion::default();
+        let mut seen = Vec::new();
+        for e in events {
+            apply_event(e, &mut out, &mut |d| seen.push(d)).unwrap();
+        }
+        (out, seen)
     }
 
-    fn model_id(&self) -> &str { &self.fallback_alias }
+    #[test]
+    fn multibyte_text_split_across_chunks_is_not_corrupted() {
+        let line = "data: {\"x\":\"mâine 🍕\"}\n".as_bytes();
+        for cut in 0..line.len() {
+            let mut s = SseLines::default();
+            let mut got = s.push(&line[..cut]);
+            got.extend(s.push(&line[cut..]));
+            assert_eq!(got, ["{\"x\":\"mâine 🍕\"}"], "cut at {cut}");
+        }
+    }
+
+    #[test]
+    fn reasoning_is_kept_apart_from_the_reply() {
+        let (out, seen) = run(&[
+            r#"{"choices":[{"delta":{"reasoning_content":"hmm"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"Hi"},"finish_reason":"stop"}]}"#,
+        ]);
+        assert_eq!((out.reasoning.as_str(), out.content.as_str()), ("hmm", "Hi"));
+        assert_eq!(seen, [Delta::Reasoning("hmm".into()), Delta::Content("Hi".into())]);
+    }
+
+    #[test]
+    fn tool_call_fragments_are_joined() {
+        let (out, _) = run(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"f","arguments":"{\"x\""}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":":1}"}}]}}]}"#,
+        ]);
+        assert_eq!(out.tool_calls.len(), 1);
+        assert_eq!(out.tool_calls[0].function.arguments, r#"{"x":1}"#);
+    }
+
+    #[test]
+    fn server_errors_in_the_stream_are_reported() {
+        let mut out = Completion::default();
+        let err = apply_event(r#"{"error":{"message":"context full"}}"#, &mut out, &mut |_| {}).unwrap_err();
+        assert!(err.to_string().contains("context full"));
+    }
 }

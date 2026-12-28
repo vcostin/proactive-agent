@@ -1,6 +1,8 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use super::adapter::Message;
+
 /// A single labeled block in the assembled context, with a pre-computed token estimate.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContextBlock {
@@ -25,12 +27,6 @@ pub struct Turn {
     pub content: String,
 }
 
-/// OpenAI-compatible message used when serialising the context for the adapter.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Message {
-    pub role: String,
-    pub content: String,
-}
 
 /// Fully assembled context for one LLM call.
 /// The persona block is always first and is never derived from memory retrieval.
@@ -92,16 +88,15 @@ impl AssembledContext {
             ));
         }
 
-        let mut messages = vec![Message {
-            role: "system".to_string(),
-            content: system_parts.join("\n\n"),
-        }];
+        let mut messages = vec![Message::new("system", system_parts.join("
+
+"))];
 
         for turn in &self.recent_turns {
-            messages.push(Message { role: turn.role.clone(), content: turn.content.clone() });
+            messages.push(Message::new(&turn.role, &turn.content));
         }
 
-        messages.push(Message { role: "user".to_string(), content: self.user_input.clone() });
+        messages.push(Message::new("user", &self.user_input));
         messages
     }
 
