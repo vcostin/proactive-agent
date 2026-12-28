@@ -18,7 +18,6 @@ export function ComponentsStep({ components, progress, refresh, onNext }: Props)
   const [skipped, setSkipped] = useState<Set<string>>(new Set());
   const [active, setActive] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [installed, setInstalled] = useState(false);
   const stopRequested = useRef(false);
 
   const pending = components.filter(c => c.state !== 'ready' && c.downloadable);
@@ -34,7 +33,6 @@ export function ComponentsStep({ components, progress, refresh, onNext }: Props)
         if (stopRequested.current) break;
         setActive(component.id);
         await invoke('install_component', { component: component.id });
-        setInstalled(true);
         await refresh();
       }
     } catch (e) {
@@ -95,11 +93,6 @@ export function ComponentsStep({ components, progress, refresh, onNext }: Props)
       </ul>
 
       {error && <p className="setup-error" role="alert">{error}</p>}
-      {installed && active === null && (
-        <p className="setup-muted">
-          Restart Proactive Agent after setup so that newly downloaded parts are loaded.
-        </p>
-      )}
 
       <div className="setup-actions">
         {active !== null ? (

@@ -72,5 +72,5 @@ SHA-256 and size together. Setup repair then offers the update.
   run `binaries/llama/llama-server-x86_64-unknown-linux-gnu --version`.
 - **Replies are very slow.** Check that a Vulkan driver is installed and that the
   model fits in your graphics memory.
-- **Voice typing is off after downloading it.** Restart the app; the speech engine
-  is loaded at start.
+- **Voice typing is off after downloading it.** The Debug tab's event log says why
+  the speech engine could not be loaded (`[STT]`).

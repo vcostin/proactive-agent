@@ -79,6 +79,26 @@ impl Default for ProactivityConfig {
     }
 }
 
+/// Tone only. How tools and the context block work is explained by the orchestrator.
+const DEFAULT_PERSONA: &str = "\
+You are the user's personal assistant. You know them from earlier conversations, you are warm \
+and practical, and you follow up on what matters to them. Answer in the language the user \
+writes in. Your replies may be read aloud: keep them short and conversational unless the user \
+asks for detail, and use lists or headings only when they help.";
+
+/// The default before follow-ups became a tool. Its `<defer>` instructions no longer work.
+const OLD_DEFAULT_PERSONA: &str = concat!(
+    "You are a helpful, proactive assistant with persistent memory. ",
+    "You remember facts about the user across conversations. ",
+    "\n\nPROACTIVITY: When a topic is unresolved or would benefit from a follow-up, ",
+    "append a <defer> tag AFTER your response (not inside it). Format exactly:\n",
+    "<defer>{\"message\":\"Your follow-up message here\",\"after_minutes\":60,\"trigger\":\"reason\"}</defer>\n",
+    "Use this sparingly — only for genuinely useful follow-ups like:\n",
+    "- Checking on a task the user mentioned\n",
+    "- Reminding about something time-sensitive\n",
+    "- Following up on an unresolved question",
+);
+
 fn default_tts_voice_id() -> String {
     crate::constants::TTS_DEFAULT_VOICE_ID.to_string()
 }
@@ -107,17 +127,7 @@ impl AppConfig {
             audio_device: None,
             embed_model: crate::constants::EMBED_MODEL_ALIAS.to_string(),
             embed_model_file: crate::constants::EMBED_MODEL_FILE.to_string(),
-            persona_prompt: concat!(
-                "You are a helpful, proactive assistant with persistent memory. ",
-                "You remember facts about the user across conversations. ",
-                "\n\nPROACTIVITY: When a topic is unresolved or would benefit from a follow-up, ",
-                "append a <defer> tag AFTER your response (not inside it). Format exactly:\n",
-                "<defer>{\"message\":\"Your follow-up message here\",\"after_minutes\":60,\"trigger\":\"reason\"}</defer>\n",
-                "Use this sparingly — only for genuinely useful follow-ups like:\n",
-                "- Checking on a task the user mentioned\n",
-                "- Reminding about something time-sensitive\n",
-                "- Following up on an unresolved question",
-            ).to_string(),
+            persona_prompt: DEFAULT_PERSONA.to_string(),
             context_window_tokens: 4096,
             top_k_episodic: 5,
             top_k_semantic: 5,
@@ -153,6 +163,9 @@ impl AppConfig {
             }
         }
         let mut cfg: Self = serde_json::from_value(merged).unwrap_or(defaults);
+        if cfg.persona_prompt == OLD_DEFAULT_PERSONA {
+            cfg.persona_prompt = DEFAULT_PERSONA.to_string();
+        }
         if crate::constants::RETIRED_EMBED_MODEL_FILES.contains(&cfg.embed_model_file.as_str()) {
             cfg.embed_model_file = crate::constants::EMBED_MODEL_FILE.to_string();
         }
@@ -264,5 +277,18 @@ mod tests {
         let cfg = AppConfig::load(&path, PathBuf::from("/tmp/pa-data"));
         assert_eq!((cfg.chat_model.as_str(), cfg.llama_port, cfg.temperature), ("/m/a.gguf", 18080, 0.2));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn only_the_untouched_old_persona_is_replaced() {
+        // As saved by earlier versions.
+        let old = "You are a helpful, proactive assistant with persistent memory. You remember facts about the user across conversations. \n\nPROACTIVITY: When a topic is unresolved or would benefit from a follow-up, append a <defer> tag AFTER your response (not inside it). Format exactly:\n<defer>{\"message\":\"Your follow-up message here\",\"after_minutes\":60,\"trigger\":\"reason\"}</defer>\nUse this sparingly — only for genuinely useful follow-ups like:\n- Checking on a task the user mentioned\n- Reminding about something time-sensitive\n- Following up on an unresolved question";
+        for (saved, want) in [(old.to_string(), DEFAULT_PERSONA), (format!("{old}\nBe brief."), "keep")] {
+            let path = temp_config_path("persona");
+            std::fs::write(&path, serde_json::json!({ "persona_prompt": saved }).to_string()).unwrap();
+            let got = AppConfig::load(&path, PathBuf::from("/tmp/pa-data")).persona_prompt;
+            assert_eq!(got, if want == "keep" { saved } else { want.to_string() });
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }

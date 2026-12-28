@@ -22,6 +22,8 @@ pub struct SidecarHealth {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelInfo {
     pub filename: String,
+    /// Absolute path, as `swap_model` expects it.
+    pub path: String,
     /// Parsed from filename: Q4_K_M, Q5_K_S, etc.
     pub quant_type: String,
     /// Parsed from filename: 7B, 13B, 70B, etc.
@@ -31,6 +33,21 @@ pub struct ModelInfo {
 }
 
 impl ModelInfo {
+    /// Describe the model file at `path`. Size and date are zero if it cannot be read.
+    pub fn from_path(path: &std::path::Path) -> Self {
+        let filename = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let (quant_type, param_count) = Self::parse_filename(&filename);
+        let meta = std::fs::metadata(path).ok();
+        Self {
+            filename,
+            path: path.to_string_lossy().into_owned(),
+            quant_type,
+            param_count,
+            file_size_bytes: meta.as_ref().map_or(0, |m| m.len()),
+            last_modified: meta.and_then(|m| m.modified().ok()).map(Into::into).unwrap_or_default(),
+        }
+    }
+
     /// Best-effort parse of quant and param count from a GGUF filename.
     pub fn parse_filename(filename: &str) -> (String, String) {
         let upper = filename.to_uppercase();

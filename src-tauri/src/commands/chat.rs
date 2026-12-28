@@ -1,46 +1,61 @@
 use super::*;
+use crate::orchestrator::adapter::Delta;
+use crate::orchestrator::{ChatEvent, ChatTurn, EventSink};
 
+/// 32 KB is generous for any real message.
+const MAX_MESSAGE_BYTES: usize = 32 * 1024;
+
+/// Answer a message. Progress arrives as `chat_state` and `chat_delta` events; the returned
+/// turn is the final text. Waits for a loading model and for a reply already in progress.
 #[tauri::command]
 pub async fn send_message(
-    orchestrator: State<'_, SharedOrchestrator>,
-    proactivity: State<'_, SharedProactivity>,
+    agent: State<'_, SharedAgent>,
     app_handle: tauri::AppHandle,
     message: String,
-) -> CmdResult<String> {
-    // Guard against runaway input — 32 KB is generous for any real message
-    const MAX_MSG_BYTES: usize = 32 * 1024;
-    if message.len() > MAX_MSG_BYTES {
-        return Err(format!("message too long ({} bytes, max {MAX_MSG_BYTES})", message.len()));
+) -> CmdResult<ChatTurn> {
+    if message.len() > MAX_MESSAGE_BYTES {
+        return Err(format!("The message is too long ({} KB, at most 32 KB).", message.len() / 1024));
     }
-
-    let mut lock = orchestrator.lock().await;
-    let orch = lock.as_mut().ok_or("Orchestrator not yet initialised")?;
-
-    let (response, deferred) =
-        orch.send_message(message, &app_handle).await.map_err(to_cmd_err)?;
-
-    if let Some(new) = deferred {
-        // The model has finished talking by now, so a refusal cannot be corrected.
-        let _ = crate::proactivity::FollowupBook::schedule(&**proactivity, new).await;
-    }
-
-    Ok(response)
+    let on_event: EventSink = Arc::new(move |event| {
+        let _ = match event {
+            ChatEvent::State(state) => app_handle.emit("chat_state", serde_json::json!({ "state": state })),
+            ChatEvent::Delta(delta) => {
+                let (kind, text) = match delta {
+                    Delta::Reasoning(text) => ("reasoning", text),
+                    Delta::Content(text) => ("content", text),
+                };
+                app_handle.emit("chat_delta", serde_json::json!({ "kind": kind, "text": text }))
+            }
+        };
+    });
+    get_agent(&agent)?.send_message(message, on_event).await.map_err(describe)
 }
 
-/// Full reset: wipes episodic memory, semantic facts, and recent turns window.
-/// The model starts completely fresh with no knowledge of past conversations.
+/// End the reply in progress. `send_message` then returns the text so far, marked stopped.
 #[tauri::command]
-pub async fn reset_chat(orchestrator: State<'_, SharedOrchestrator>) -> CmdResult<()> {
-    let mut lock = orchestrator.lock().await;
-    if let Some(ref mut orch) = *lock {
-        orch.reset_memory().map_err(to_cmd_err)?;
-    }
+pub async fn stop_generation(agent: State<'_, SharedAgent>) -> CmdResult<()> {
+    get_agent(&agent)?.stop_generation();
     Ok(())
 }
 
+/// The latest turns, oldest first. Fails if memory could not be opened.
 #[tauri::command]
-pub async fn get_last_context(
-    orchestrator: State<'_, SharedOrchestrator>,
-) -> CmdResult<Option<AssembledContext>> {
-    Ok(orchestrator.lock().await.as_ref().and_then(|o| o.last_context.clone()))
+pub async fn get_history(agent: State<'_, SharedAgent>, limit: usize) -> CmdResult<Vec<ChatTurn>> {
+    get_agent(&agent)?.history(limit.min(1000)).map_err(describe)
+}
+
+/// Forget every turn and fact. A reply in progress is dropped.
+#[tauri::command]
+pub async fn reset_chat(agent: State<'_, SharedAgent>) -> CmdResult<()> {
+    get_agent(&agent)?.reset().await.map_err(describe)
+}
+
+#[tauri::command]
+pub async fn get_last_context(agent: State<'_, SharedAgent>) -> CmdResult<Option<AssembledContext>> {
+    Ok(get_agent(&agent)?.last_context())
+}
+
+/// An error with its causes: "chat model is not reachable: connection refused".
+fn describe(e: anyhow::Error) -> String {
+    format!("{e:#}")
 }

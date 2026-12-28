@@ -5,6 +5,8 @@ use crate::setup::chat_models::{self, ChatModelInfo};
 use crate::setup::components::{self, ComponentInfo};
 use crate::setup::download::{self, Job};
 use crate::setup::gpu;
+use crate::setup::install::InstallState;
+use crate::sidecars::ChatLaunch;
 
 pub use crate::setup::status::SetupStatus;
 pub use crate::setup::prerequisites::SystemDeps;
@@ -117,7 +119,7 @@ fn emit_progress(app: tauri::AppHandle, id: String) -> impl FnMut(u64, u64) + Se
     }
 }
 
-/// Download whatever one component is missing. Safe to repeat.
+/// Download whatever one component is missing and start using it. Safe to repeat.
 #[tauri::command]
 pub async fn install_component(
     config: State<'_, SharedConfig>,
@@ -127,11 +129,52 @@ pub async fn install_component(
     let found = components::find(&component).ok_or("unknown component")?;
     let roots = layout_roots(config.inner()).await;
     let job = Job::start(&component).map_err(to_cmd_err)?;
-    let mut progress = emit_progress(app_handle, component);
-    found
-        .install(current_module().artifacts(), &roots, &job, &mut progress)
-        .await
-        .map_err(to_cmd_err)
+    let catalog = current_module().artifacts();
+    let was_ready = found.info(catalog, &roots).state == InstallState::Ready;
+    let mut progress = emit_progress(app_handle.clone(), component);
+    found.install(catalog, &roots, &job, &mut progress).await.map_err(to_cmd_err)?;
+    if was_ready {
+        return Ok(());
+    }
+    start_component(&app_handle, found.id).await
+}
+
+/// Put newly installed files to use, so that the app need not be restarted.
+async fn start_component(app: &tauri::AppHandle, id: &str) -> CmdResult<()> {
+    let sidecars = app.state::<SharedSidecars>().inner().clone();
+    let config = app.state::<SharedConfig>().inner().clone();
+    match id {
+        "engine" => {
+            let agent = app.state::<SharedAgent>().inner().clone();
+            // In the background, because it waits for a reply in progress.
+            tauri::async_runtime::spawn(async move {
+                let restart = async {
+                    let cfg = config.read().await.clone();
+                    sidecars.start_chat(ChatLaunch::from_config(&cfg)).await;
+                    sidecars.restart_embed(&cfg).await;
+                };
+                match agent {
+                    Ok(agent) => agent.between_replies(restart).await,
+                    Err(_) => restart.await,
+                }
+            });
+            Ok(())
+        }
+        "memory" => {
+            let cfg = config.read().await.clone();
+            sidecars.restart_embed(&cfg).await;
+            Ok(())
+        }
+        "voice-input" => {
+            let app = app.clone();
+            tokio::task::spawn_blocking(move || crate::load_stt_engine(&app))
+                .await
+                .map_err(to_cmd_err)?
+                .map_err(|e| format!("Voice typing is installed but could not be started. {e}"))
+        }
+        // Spoken replies start a new process each time.
+        _ => Ok(()),
+    }
 }
 
 /// Download a curated chat model, resuming if part of it is already there.

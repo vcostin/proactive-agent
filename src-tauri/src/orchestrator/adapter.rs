@@ -74,7 +74,8 @@ pub struct ChatRequest {
     /// Let reasoning models think before answering (slower first word).
     pub thinking: bool,
     pub max_tokens: Option<u32>,
-    /// Constrain the reply to this JSON Schema.
+    /// Constrain the reply to this JSON Schema. Tools can then not be called. In patterns,
+    /// llama.cpp supports `[0-9]` but silently ignores `\d`.
     pub json_schema: Option<Value>,
 }
 
@@ -148,6 +149,12 @@ impl LlamaCppAdapter {
             body["max_tokens"] = json!(n);
         }
         if let Some(schema) = &req.json_schema {
+            if !req.tools.is_empty() {
+                // llama.cpp refuses a schema while tools may be called. They are still sent,
+                // because they are part of the prompt and leaving them out would make the
+                // server process the whole prompt again.
+                body["tool_choice"] = json!("none");
+            }
             body["response_format"] =
                 json!({ "type": "json_schema", "json_schema": { "name": "reply", "schema": schema } });
         }

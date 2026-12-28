@@ -86,19 +86,3 @@ pub trait SpeakUp: Send + Sync {
     /// fall back to the follow-up's own text when the model cannot be reached.
     async fn speak_up(&self, occasion: Occasion) -> Result<Option<StoredTurn>>;
 }
-
-/// Stand-in for the model: repeats follow-ups word for word and never starts a chat.
-pub struct PlainSpeaker(pub crate::memory::MemoryStore);
-
-#[async_trait]
-impl SpeakUp for PlainSpeaker {
-    async fn speak_up(&self, occasion: Occasion) -> Result<Option<StoredTurn>> {
-        let Occasion::Due(batch) = occasion else { return Ok(None) };
-        let turn = crate::memory::NewTurn {
-            role: crate::memory::Role::Proactive,
-            content: verbatim(&batch, &SystemClock),
-            created_at: Utc::now(),
-        };
-        self.0.record_turn(turn).await.map(Some)
-    }
-}

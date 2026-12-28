@@ -1,24 +1,14 @@
 use super::*;
-use crate::memory::{Fact, MemoryStore};
-
-/// Clone the store out so a running reply never blocks memory browsing.
-async fn memory_store(orchestrator: &SharedOrchestrator) -> CmdResult<MemoryStore> {
-    orchestrator
-        .lock()
-        .await
-        .as_ref()
-        .map(|o| o.memory.clone())
-        .ok_or_else(|| "Orchestrator not yet initialised".to_string())
-}
+use crate::memory::Fact;
 
 /// Search long-term memory. An empty list means nothing matched.
 #[tauri::command]
 pub async fn get_memories(
-    orchestrator: State<'_, SharedOrchestrator>,
+    agent: State<'_, SharedAgent>,
     query: String,
 ) -> CmdResult<Vec<String>> {
-    let recall =
-        memory_store(&orchestrator).await?.recall(&query, 5, 5, &[]).await.map_err(to_cmd_err)?;
+    let memory = get_agent(&agent)?.memory();
+    let recall = memory.recall(&query, 5, 5, &[]).await.map_err(to_cmd_err)?;
     Ok(recall
         .turns
         .into_iter()
@@ -29,12 +19,12 @@ pub async fn get_memories(
 
 /// Everything the agent has learned about the user, newest first.
 #[tauri::command]
-pub async fn list_facts(orchestrator: State<'_, SharedOrchestrator>) -> CmdResult<Vec<Fact>> {
-    memory_store(&orchestrator).await?.list_facts().map_err(to_cmd_err)
+pub async fn list_facts(agent: State<'_, SharedAgent>) -> CmdResult<Vec<Fact>> {
+    get_agent(&agent)?.memory().list_facts().map_err(to_cmd_err)
 }
 
 /// Succeeds as well when the fact is already gone.
 #[tauri::command]
-pub async fn forget_fact(orchestrator: State<'_, SharedOrchestrator>, id: String) -> CmdResult<()> {
-    memory_store(&orchestrator).await?.forget_fact(&id).map(drop).map_err(to_cmd_err)
+pub async fn forget_fact(agent: State<'_, SharedAgent>, id: String) -> CmdResult<()> {
+    get_agent(&agent)?.memory().forget_fact(&id).map(drop).map_err(to_cmd_err)
 }

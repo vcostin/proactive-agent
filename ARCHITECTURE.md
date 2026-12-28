@@ -30,6 +30,7 @@ React UI ──invoke / events── Rust back end ──HTTP──► llama-ser
 | Path | Responsibility |
 |--|--|
 | `orchestrator/` | The conversation loop. `adapter.rs` is the only part that knows the model's wire protocol (`ModelAdapter`), so the loop can be tested with a fake model. |
+| `sidecars.rs` | Starts, restarts and stops the two llama.cpp servers (chat and embeddings). Only stops processes it started. |
 | `memory/` | `MemoryStore`: turns and facts in SQLite, with exact cosine search over embeddings. |
 | `proactivity/` | Follow-ups: `FollowupBook` stores them, `SpeakUp` writes the message when one is due. |
 | `audio/` | Microphone capture, speech to text, Piper, voices. |
