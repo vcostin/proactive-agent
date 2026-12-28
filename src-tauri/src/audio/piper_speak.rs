@@ -84,6 +84,11 @@ where
         self.gate.clone()
     }
 
+    /// Silence whatever is being spoken.
+    pub fn stop(&self) {
+        self.gate.begin();
+    }
+
     fn tts_dir(&self) -> PathBuf {
         self.models_dir.join("tts")
     }
@@ -162,9 +167,6 @@ pub fn clean_for_speech(text: &str) -> String {
     s = s.replace('`', "");
     s = s.replace("**", "").replace("__", "").replace('*', "").replace('_', " ");
     if let Ok(re) = regex::Regex::new(r"https?://\S+") {
-        s = re.replace_all(&s, "").to_string();
-    }
-    if let Ok(re) = regex::Regex::new(r"(?s)<defer>.*?</defer>") {
         s = re.replace_all(&s, "").to_string();
     }
     s.split_whitespace().collect::<Vec<_>>().join(" ")

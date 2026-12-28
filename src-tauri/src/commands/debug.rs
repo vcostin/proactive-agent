@@ -8,7 +8,7 @@ pub async fn get_system_status(
     let orch_lock = orchestrator.lock().await;
     let sched_lock = scheduler.lock().await;
 
-    let active_model = orch_lock.as_ref().map(|o| {
+    let active_model = orch_lock.as_ref().map(|_| {
         let id = "llama-chat";
         let (quant_type, param_count) = ModelInfo::parse_filename(id);
         ModelInfo {

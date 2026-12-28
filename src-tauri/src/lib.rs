@@ -205,6 +205,7 @@ pub fn run() {
             #[cfg(debug_assertions)] commands::proactivity::test_defer,
             #[cfg(debug_assertions)] commands::debug::diagnose_chat_server,
             commands::voice::speak_text,
+            commands::voice::stop_speaking,
             commands::chat::reset_chat,
             commands::voice::start_voice_input,
             commands::voice::stop_voice_input,

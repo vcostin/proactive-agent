@@ -189,13 +189,15 @@ pub async fn start_voice_input(
     voice_session: State<'_, SharedVoiceSession>,
     audio_energy: State<'_, SharedAudioEnergy>,
     stt_engine: State<'_, SharedSttEngine>,
+    piper_speak: State<'_, SharedPiperSpeak>,
     app_handle: tauri::AppHandle,
 ) -> CmdResult<()> {
     let stt = stt_engine
         .inner()
         .lock()
         .map_err(|_| "STT engine lock poisoned".to_string())?
-        .clone();
+        .clone()
+        .ok_or("Voice input is not set up yet. Open Setup repair to install speech recognition.")?;
 
     // Stop any existing session (remount / restart safe).
     if let Ok(mut g) = voice_session.inner().lock() {
@@ -214,9 +216,9 @@ pub async fn start_voice_input(
         Box::new(crate::audio::CpalCaptureBackend),
         energy_arc,
         log,
-        stt,
+        Some(stt.clone()),
     )
-    .map_err(|e| format!("failed to start voice session: {e}"))?;
+    .map_err(|e| format!("Could not start voice input: {e}"))?;
 
     if let Ok(mut g) = voice_session.inner().lock() {
         *g = Some(session);
@@ -224,9 +226,13 @@ pub async fn start_voice_input(
 
     tauri::async_runtime::spawn(crate::audio::run_stt_loop(
         started.audio_rx,
-        started.stt,
+        stt,
         started.sample_rate,
         started.channels,
+        {
+            let playback = piper_speak.gate();
+            move || playback.is_audible()
+        },
         app_handle,
     ));
 
@@ -250,4 +256,10 @@ pub async fn stop_voice_input(
         }
     }
     Ok(())
+}
+
+/// Stop speaking immediately, for example when voice output is switched off.
+#[tauri::command]
+pub fn stop_speaking(piper_speak: State<'_, SharedPiperSpeak>) {
+    piper_speak.stop();
 }

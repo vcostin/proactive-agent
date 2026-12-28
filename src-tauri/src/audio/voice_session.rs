@@ -17,8 +17,6 @@ use super::stt::SttClient;
 
 const AUDIO_CHANNEL_BUF: usize = 128;
 const FORMAT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
-const DEFAULT_SAMPLE_RATE: u32 = 16_000;
-const DEFAULT_CHANNELS: u16 = 1;
 
 /// Soft-fail / capture diagnostics — production may emit Tauri debug events.
 pub trait SessionLog: Send + Sync {
@@ -184,9 +182,17 @@ impl VoiceSession {
             })
             .context("failed to spawn audio thread")?;
 
-        let (sample_rate, channels) = cfg_rx
-            .recv_timeout(FORMAT_HANDSHAKE_TIMEOUT)
-            .unwrap_or((DEFAULT_SAMPLE_RATE, DEFAULT_CHANNELS));
+        let (sample_rate, channels) = match cfg_rx.recv_timeout(FORMAT_HANDSHAKE_TIMEOUT) {
+            Ok(format) => format,
+            // The thread ended without reporting a format: the microphone did not open.
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                anyhow::bail!("no usable microphone was found")
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                stop.store(true, Ordering::Relaxed);
+                anyhow::bail!("the microphone did not respond")
+            }
+        };
 
         let session = Self {
             stop,
