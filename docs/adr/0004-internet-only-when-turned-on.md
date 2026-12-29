@@ -36,6 +36,13 @@ no account and is the default, but it is an encyclopedia; SearXNG is a server of
 Tavily is a service with a key. Reading a search engine's result page was rejected: it
 breaks often and is usually against the rules of the engine.
 
+**Code finds the place, the model reads it.** Given a long page part by part, Gemma 4 12B
+answered about half of eight questions about the middle of it, with three or four calls
+each; it gave up early, or said that something was not there. Now it says what it looks for,
+and gets the beginning and the passages with those words. That answered all eight, with one
+call each. A search with a past year that the user did not name is sent back once, because the
+model looked for the latest news of the year its training ended in.
+
 **Consequences:** the text of a page is in the prompt only while one message is answered,
 and is fetched or taken from a short-lived cache when the user asks more. It is not stored;
 the address and title are, with the answer. A page takes up to a third of the context, so

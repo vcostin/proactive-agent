@@ -81,14 +81,14 @@ the work and knows nothing about the conversation. [ADR
 2. The page is fetched (at most 20 s, 5 MB, 5 redirects, public addresses only) and reduced
    to its article with a port of Mozilla's Readability. If that finds next to nothing, all
    visible text is used; if there is none, the description of the page.
-3. A long page is cut into parts of at most 7/20 of the context. `Exchange::make_room` gives
-   up older messages and memories for as long as this reply lasts, and then earlier results
-   of the same reply.
+3. A page takes at most 7/20 of the context. Of a longer one the model gets the beginning and
+   the passages with the words it asked for in `about` (`passages.rs`), or, without such
+   words, the first part. `Exchange::make_room` gives up older messages and memories for as
+   long as this reply lasts, and then earlier results of the same reply.
 4. The steps are sent to the UI (`chat_web`) while they happen, and stored with the turn in
    `meta` as `web:<turn id>`. The text is not stored. Pages are kept in memory for 30
    minutes, so that a second question does not fetch them again.
-   Two notes help the model: one names the part in which words of the question appear, and
-   one says, after an answer about a page, that the page can be read again.
+   After an answer about a page, a note tells the model that it can read the page again.
 5. An attempt to look something up marks the conversation as exposed, also when it fails,
    for as long as the turn is in the prompt. While it is, `Agent::refusal` guards the tools
    that change something.
