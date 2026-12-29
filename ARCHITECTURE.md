@@ -102,6 +102,22 @@ time, and **check-ins**, the agent's own idea, which respect quiet hours and a
 daily limit. A proactive message becomes part of the history, so a reply to it
 makes sense to the model.
 
+**A reminder that was promised is set.** With thinking off, Gemma 4 12B often answered "I'll
+remind you" without calling the tool, above all in Romanian and Russian after a reminder in
+English: it sees its own earlier confirmations, but not the tool calls behind them. Two things
+guard against that:
+
+- `LlamaCppAdapter` forbids the token that opens a thought when thinking is off. The prompt then
+  already ends in an empty thought, and the model otherwise opened more of them, up to thousands,
+  or skipped the tool call. Not after a tool result: there the model has to open it itself.
+- `Agent::keep_word` looks over each answer that called no follow-up tool. If the model says, in
+  a form, that it claimed to have set, changed or cancelled something, it is made to call the
+  tool. The rules for text from the internet apply there too.
+
+Whatever the agent writes on its own, also the wording of a reminder, is written without text
+from the internet (`Agent::own_prompt`). The daily hello and idle check-ins are broken off as soon
+as a reminder is due.
+
 The third thing it can say unasked is the **daily hello**, off until the user turns it on, and only
 possible while check-ins are on. At about the chosen hour it comes back to an open topic from
 the notes, or asks how the day was. Reminders go first, then check-ins, then the hello, and
@@ -147,7 +163,9 @@ the work and knows nothing about the conversation. [ADR
    hundreds of turns.
 
 Check-ins are planned without the page, the answer about it and every answer after that
-(`lookup::without_web`), because those can repeat the page.
+(`lookup::without_web`), because those can repeat the page. That prompt takes the place of the
+conversation in the model server, so the conversation is read back in the background before the
+next message (`make_room_ahead`).
 
 `cargo run --example web_probe -- ADDRESS` shows what the app gets to see of a page.
 
