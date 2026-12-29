@@ -21,7 +21,7 @@ mod tools;
 mod tests;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -53,6 +53,8 @@ const SAVE_LIMIT: Duration = Duration::from_secs(3);
 /// Facts given to the model although they do not match the message. Whether an allergy matters
 /// for "suggest a dessert" is for the model to see, not for a search.
 const MAX_OTHER_FACTS: usize = 40;
+/// Notes about discussions given to the model although they do not match the message.
+const MAX_NEWEST_NOTES: usize = 3;
 /// With a smaller context, explaining the internet tools leaves no room for the conversation.
 const MIN_ONLINE_WINDOW: usize = 4096;
 /// A runaway reply ends here even if the context would allow more.
@@ -116,6 +118,8 @@ pub struct Agent {
     /// end and llama.cpp can reuse its cache.
     window_start: Mutex<Option<String>>,
     last_context: Mutex<Option<AssembledContext>>,
+    /// Text from the internet was in the latest prompt, so what came of it can repeat it.
+    exposed: AtomicBool,
 }
 
 impl Agent {
@@ -143,6 +147,7 @@ impl Agent {
             epoch: Default::default(),
             window_start: Default::default(),
             last_context: Default::default(),
+            exposed: Default::default(),
         }
     }
 
@@ -260,6 +265,9 @@ impl Agent {
         if text.is_empty() {
             // Stopped before the first word: nothing worth keeping.
             return Ok((ChatTurn { turn: unsaved(Role::Assistant, text, now), stopped, web }, None));
+        }
+        if !web.is_empty() {
+            self.exposed.store(true, Ordering::SeqCst);
         }
         let turn = self.save(Role::Assistant, text, now).await;
         if !web.is_empty() {
@@ -451,7 +459,7 @@ impl Agent {
 
     async fn parts_for(&self, input: &str, query: Option<&str>, with_pending: bool, cfg: &AppConfig) -> Result<Parts> {
         let history = self.conversation(cfg.recent_turns_window)?;
-        let recall = match query {
+        let mut recall = match query {
             Some(q) => self.recall(q, cfg.top_k_semantic, cfg.top_k_episodic, &history).await,
             None => Recall::default(),
         };
@@ -462,9 +470,25 @@ impl Agent {
             }),
             None => Vec::new(),
         };
+        // Only for replies: a reminder says what it has to say, and nothing else.
+        recall.notes = match query {
+            Some(_) if with_pending => {
+                let found = std::mem::take(&mut recall.notes);
+                self.memory().with_newest_notes(found, MAX_NEWEST_NOTES).unwrap_or_else(|e| {
+                    eprintln!("[MEMORY] could not read notes: {e:#}");
+                    Vec::new()
+                })
+            }
+            _ => Vec::new(),
+        };
+        let steps = self.web_steps();
+        // An answer after a look-up is recalled without it, and may be all that is left of the page.
+        let exposed = history.iter().any(|t| steps.contains_key(&t.id))
+            || recall.turns.iter().any(|t| self.memory().is_exposed(&t.id).unwrap_or(true));
+        self.exposed.store(exposed, Ordering::SeqCst);
         let followups = if with_pending { self.tools.followups.pending().await } else { Vec::new() };
         let internet = &cfg.internet;
-        let pages = if internet.read_links || internet.search { lookup::pages_read(&history, &self.web_steps()) } else { vec![] };
+        let pages = if internet.read_links || internet.search { lookup::pages_read(&history, &steps) } else { vec![] };
         Ok(Parts {
             system: prompt::system(&cfg.persona_prompt, internet),
             tools: tools::specs(internet),
@@ -534,18 +558,29 @@ impl Agent {
     async fn save(&self, role: Role, content: String, created_at: chrono::DateTime<chrono::Utc>) -> StoredTurn {
         let new = NewTurn { role, content: content.clone(), created_at };
         match tokio::time::timeout(SAVE_LIMIT, self.memory().record_turn(new)).await {
-            Ok(Ok(turn)) => return turn,
+            Ok(Ok(turn)) => return self.saved(turn),
             Ok(Err(e)) => eprintln!("[MEMORY] could not save turn: {e:#}"),
             Err(_) => {
                 let recent = self.memory().recent_turns(4).unwrap_or_default();
                 let same = |t: &StoredTurn| t.role == role && t.created_at == created_at && t.content == content;
                 if let Some(turn) = recent.into_iter().rev().find(same) {
-                    return turn;
+                    return self.saved(turn);
                 }
                 eprintln!("[MEMORY] saving a turn is taking too long");
             }
         }
         unsaved(role, content, created_at)
+    }
+
+    /// Note down whether a turn can repeat text from the internet. It must not reach the notes
+    /// about discussions, which stay in the prompt for much longer than the turn does.
+    fn saved(&self, turn: StoredTurn) -> StoredTurn {
+        if turn.role != Role::User && self.exposed.load(Ordering::SeqCst) {
+            if let Err(e) = self.memory().mark_exposed(&turn.id) {
+                eprintln!("[MEMORY] could not mark a turn: {e:#}");
+            }
+        }
+        turn
     }
 }
 
