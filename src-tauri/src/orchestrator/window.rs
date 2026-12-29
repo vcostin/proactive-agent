@@ -99,7 +99,9 @@ impl Agent {
                 return Ok(());
             }
             *lock(&self.window_start) = stretch.turns.first().map(|t| t.id.clone());
-            let prompt = self.prompt_for("…", None, true).await?;
+            let parts = self.parts_for("…", None, true, &cfg, limits).await?;
+            let prompt = context::fit(parts, limits, &*self.server, &*self.tools.clock).await?;
+            *lock(&self.window_start) = prompt.oldest_turn;
             self.check_epoch(epoch)?;
             let request = ChatRequest {
                 messages: prompt.messages,

@@ -87,8 +87,8 @@ impl Agent {
         self.server.wait_ready(&|| {}).await?;
         let request = prompt::due_request(items, self.tools.clock.now(), &*self.tools.clock, self.user_language(items));
         let about: Vec<&str> = items.iter().map(|f| f.message.as_str()).collect();
-        let prompt = self.prompt_for(&request, Some(&about.join("\n")), false).await?;
-        let draft: Draft = self.fill_in(prompt.messages, prompt::due_schema()).await?;
+        let messages = self.own_prompt(&request, Some(&about.join("\n")), false).await?;
+        let draft: Draft = self.fill_in(messages, prompt::due_schema()).await?;
         Some(draft.message.trim().to_string()).filter(|m| !m.is_empty()).context("the model wrote nothing")
     }
 
@@ -107,8 +107,8 @@ impl Agent {
         let verdict = self.unless_needed(async {
             self.server.wait_ready(&|| {}).await?;
             let now = self.tools.clock.now();
-            let prompt = self.prompt_for(&prompt::idle_request(since, now, self.user_language(&[])), None, true).await?;
-            self.fill_in::<IdleVerdict>(prompt.messages, prompt::idle_schema()).await
+            let request = prompt::idle_request(since, now, self.user_language(&[]));
+            self.fill_in::<IdleVerdict>(self.own_prompt(&request, None, true).await?, prompt::idle_schema()).await
         });
         let Some((_turn, verdict)) = verdict.await? else { return Ok(None) };
 
@@ -164,7 +164,7 @@ impl Agent {
         for attempt in 0..HELLO_ATTEMPTS {
             let request = prompt::hello_request(&topics, &resting, &earlier, talked, attempt, clock, language);
             let schema = prompt::hello_schema(topics.len());
-            let draft: HelloDraft = self.fill_in(self.hello_prompt(&request).await?, schema).await?;
+            let draft: HelloDraft = self.fill_in(self.own_prompt(&request, None, true).await?, schema).await?;
             let chosen = draft.topic(topics.len());
             if let Some(closed) = chosen.filter(|i| draft.closed.contains(&(i + 1))) {
                 topics.remove(closed);
@@ -175,20 +175,22 @@ impl Agent {
         anyhow::bail!("the model wrote nothing that could be used")
     }
 
-    /// The conversation without what came from the internet, so that a page has no say in what
-    /// the agent writes on its own.
-    async fn hello_prompt(&self, request: &str) -> Result<Vec<Message>> {
+    /// The prompt for what the agent writes on its own. What came from the internet is left out,
+    /// so that a page has no say in it.
+    async fn own_prompt(&self, request: &str, query: Option<&str>, with_pending: bool) -> Result<Vec<Message>> {
         let (cfg, limits) = self.settings().await;
-        let parts = self.parts_for(request, None, true, &cfg, limits).await?;
+        let mut parts = self.parts_for(request, query, with_pending, &cfg, limits).await?;
         // Answers that can repeat a page count like the one that read it, also when that one is
         // no longer in the prompt.
         let mut steps = self.web_steps();
-        for turn in &parts.history {
+        for turn in parts.history.iter().chain(&parts.recall.turns) {
             if self.memory().is_exposed(&turn.id).unwrap_or(true) {
                 steps.entry(turn.id.clone()).or_default();
             }
         }
-        let parts = lookup::without_web(parts, &steps);
+        if parts.history.iter().chain(&parts.recall.turns).any(|t| steps.contains_key(&t.id)) {
+            parts = lookup::without_web(parts, &steps);
+        }
         Ok(context::fit(parts, limits, &*self.server, &*self.tools.clock).await?.messages)
     }
 

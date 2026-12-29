@@ -38,7 +38,7 @@ use crate::web::{address, Web, WebStep};
 
 use adapter::{ChatRequest, Delta, GenParams, Message, ModelAdapter};
 use clock::Clock;
-use context::{AssembledContext, Exchange, Limits, Parts, Prompt};
+use context::{AssembledContext, Exchange, Limits, Parts};
 use lookup::Lookup;
 use reply::Reply;
 use server::ModelServer;
@@ -450,24 +450,10 @@ impl Agent {
         tokio::time::timeout(Duration::from_secs(1), check).await.unwrap_or(Ok(()))
     }
 
-    /// The prompt for `input`. `query` finds memories; `with_pending` lists the
-    /// follow-ups, which a due message must not mention; that is also the one with a deadline. Every kind of call starts with the same system prompt, tools and turns, so
-    /// that none of them costs another its prompt cache.
-    async fn prompt_for(
-        &self,
-        input: &str,
-        query: Option<&str>,
-        with_pending: bool,
-    ) -> Result<Prompt> {
-        let (cfg, limits) = self.settings().await;
-        let parts = self.parts_for(input, query, with_pending, &cfg, limits).await?;
-        let prompt = context::fit(parts, limits, &*self.server, &*self.tools.clock).await?;
-        if with_pending {
-            *lock(&self.window_start) = prompt.oldest_turn.clone();
-        }
-        Ok(prompt)
-    }
-
+    /// What goes into the prompt for `input`. `query` finds memories; `with_pending` lists the
+    /// follow-ups, which a due message must not mention; that is also the one with a deadline.
+    /// Every kind of call starts with the same system prompt, tools and turns, so that none of
+    /// them costs another its prompt cache.
     async fn parts_for(&self, input: &str, query: Option<&str>, with_pending: bool, cfg: &AppConfig, limits: Limits) -> Result<Parts> {
         let internet = &cfg.internet;
         let (system, tools) = (prompt::system(cfg.persona(), &cfg.agent_name, internet), tools::specs(internet));

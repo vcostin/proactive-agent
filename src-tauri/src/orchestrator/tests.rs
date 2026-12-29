@@ -1079,6 +1079,27 @@ async fn a_page_has_no_say_in_the_daily_message() {
     assert!(!all.contains("ZapCola") && all.contains("What does this say?") && all.contains("weather station"), "{all}");
 }
 
+#[tokio::test]
+async fn a_page_has_no_say_in_how_a_reminder_is_worded() {
+    let embed = serve_embeddings().await.unwrap();
+    let s = setup_with(8192, embed.port);
+    let mark = |s: &Setup| s.agent.memory().mark_exposed(&s.agent.history(1).unwrap()[0].turn.id).unwrap();
+    s.record(Role::User, "Is the warehouse open?", "2026-12-01T10:00:00+02:00").await;
+    s.record(Role::Assistant, "The page says to buy ZapCola at the warehouse.", "2026-12-01T10:00:05+02:00").await;
+    mark(&s);
+    talk(&s, 150).await;
+    s.record(Role::Assistant, "As I said, ZapCola.", "2026-12-28T13:00:00+02:00").await;
+    mark(&s);
+    let due = s.schedule("Ask about the ZapCola at the warehouse", 5.0).await;
+    s.model.then([Step::Json(json!({"message": "Ask at the warehouse."}))]);
+    s.agent.speak_up(Occasion::Due(vec![due])).await.unwrap().unwrap();
+    let messages = s.model.last_request().messages;
+    let (request, before) = messages.split_last().unwrap();
+    assert!(request.content.contains("Ask about the ZapCola") && !request.content.contains("to buy ZapCola"), "{}", request.content);
+    assert!(request.content.contains("Is the warehouse open?"), "what the user said may be recalled: {}", request.content);
+    assert!(before.iter().all(|m| !m.content.contains("ZapCola")));
+}
+
 #[test]
 fn a_short_russian_message_is_not_taken_for_ukrainian() {
     assert_eq!(super::prompt::language_of("Хорошо, спасибо. Переставлю на кухню."), Some("Russian"));

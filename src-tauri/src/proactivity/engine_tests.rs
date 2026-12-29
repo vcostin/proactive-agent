@@ -834,6 +834,22 @@ async fn a_reminder_at_the_same_minute_goes_first_and_on_time() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_reminder_set_while_the_hello_is_written_is_not_held_up() {
+    let rig = with_hello().await;
+    rig.model(Model::Hangs);
+    let app = rig.launch();
+    while rig.world.hello_asks() == 0 {
+        minutes(0.1).await;
+    }
+    rig.model(Model::Works);
+    let pill = app.plan(Reminder, "take the pill", 0.05).await;
+    minutes(0.2).await;
+    let chat = rig.world.chat.lock().unwrap().clone();
+    let (at, _) = chat.iter().find(|(_, t)| t.content.contains("pill")).expect("the reminder arrived");
+    assert!(*at - pill.fire_at < Duration::seconds(3), "{} late", *at - pill.fire_at);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_planned_check_in_takes_the_place_of_the_hello() {
     let rig = with_hello().await;
     let app = rig.launch();

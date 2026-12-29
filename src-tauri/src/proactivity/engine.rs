@@ -244,7 +244,7 @@ impl Proactivity {
                 .min();
             let hello = self.hello_verdict(now, busy, ui, &pending, session, &settings);
             if hello == Verdict::Speak {
-                self.say_hello(now, next_reminder, &settings, session).await;
+                self.say_hello(now, &settings, session).await;
                 continue;
             }
             let hello_at = match hello {
@@ -253,7 +253,7 @@ impl Proactivity {
             };
             let idle = match self.idle_verdict(now, busy, ui, hello, session, &settings) {
                 Verdict::Speak => {
-                    self.start_conversation(now, next_reminder, &settings, session).await;
+                    self.start_conversation(now, &settings, session).await;
                     continue;
                 }
                 Verdict::At(t) => Some(t),
@@ -363,21 +363,45 @@ impl Proactivity {
         }
     }
 
-    /// Ask the model side, in its own task so that a panic or hang there stays there.
+    /// Ask the model side, in its own task so that a panic or hang there stays there. What is
+    /// not due itself ends as soon as a reminder is.
     async fn speak(&self, occasion: Occasion, patience: StdDuration) -> Option<StoredTurn> {
         let deadline = Instant::now() + patience;
         let speaker = self.voice_within(patience).await?.speaker;
+        let yields = !matches!(occasion, Occasion::Due(_));
         let mut task = tokio::spawn(async move { speaker.speak_up(occasion).await });
-        match timeout_at(deadline, &mut task).await {
-            Ok(Ok(Ok(turn))) => turn.filter(|t| !t.content.trim().is_empty()),
-            Ok(_) => {
+        let written = tokio::select! {
+            biased;
+            written = timeout_at(deadline, &mut task) => written.ok(),
+            _ = self.reminder_due(), if yields => None,
+        };
+        match written {
+            Some(Ok(Ok(turn))) => turn.filter(|t| !t.content.trim().is_empty()),
+            Some(_) => {
                 self.around.log("writing a proactive message failed");
                 None
             }
-            Err(_) => {
+            None => {
                 task.abort();
                 let _ = timeout(StdDuration::from_secs(1), task).await;
                 None
+            }
+        }
+    }
+
+    /// Returns when a reminder is due or the user wants a follow-up right away, also when that
+    /// was planned only after the call began.
+    async fn reminder_due(&self) {
+        while self.fire_now.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+            let pending = self.book.pending();
+            let next = pending.iter().filter(|f| f.kind == FollowupKind::Reminder).map(|f| f.fire_at).min();
+            match next {
+                Some(at) if at <= self.clock.now() => return,
+                Some(at) => tokio::select! {
+                    _ = self.clock.sleep_until(at) => {}
+                    _ = self.wake.notified() => {}
+                },
+                None => self.wake.notified().await,
             }
         }
     }
@@ -459,7 +483,6 @@ impl Proactivity {
     async fn start_conversation(
         &self,
         now: DateTime<Utc>,
-        next_reminder: Option<DateTime<Utc>>,
         settings: &ProactivityConfig,
         session: &mut Session,
     ) {
@@ -473,8 +496,7 @@ impl Proactivity {
             .map(|t| t.created_at)
             .max()
             .unwrap_or(now);
-        let patience = patience_before(next_reminder, now, MODEL_PATIENCE);
-        let turn = match self.speak(Occasion::Idle { since }, patience).await {
+        let turn = match self.speak(Occasion::Idle { since }, MODEL_PATIENCE).await {
             Some(turn) => Some(turn),
             None => self.spoken_since(now),
         };
@@ -547,12 +569,11 @@ impl Proactivity {
     async fn say_hello(
         &self,
         now: DateTime<Utc>,
-        next_reminder: Option<DateTime<Utc>>,
         settings: &ProactivityConfig,
         session: &mut Session,
     ) {
         self.save(self.book.set_hello(HelloLog { begun: Some(now), ..self.book.hello() }));
-        let written = match self.speak(Occasion::Hello, patience_before(next_reminder, now, HELLO_PATIENCE)).await {
+        let written = match self.speak(Occasion::Hello, HELLO_PATIENCE).await {
             Some(turn) => Some(turn),
             None => self.spoken_since(now),
         };
@@ -622,11 +643,6 @@ impl FollowupBook for Proactivity {
 /// When the user last wrote anything.
 fn last_word(turns: &[StoredTurn]) -> Option<DateTime<Utc>> {
     turns.iter().filter(|t| t.role == Role::User).map(|t| t.created_at).max()
-}
-
-/// Do not let small talk hold up a reminder.
-fn patience_before(next_reminder: Option<DateTime<Utc>>, now: DateTime<Utc>, limit: StdDuration) -> StdDuration {
-    next_reminder.and_then(|t| (t - now).to_std().ok()).map_or(limit, |left| left.min(limit))
 }
 
 /// The message without a model: the follow-ups' own words, and when they were due if late.
