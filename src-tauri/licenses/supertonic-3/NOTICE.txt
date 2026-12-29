@@ -1,0 +1,34 @@
+Supertonic 3 speech model
+Copyright (c) 2026 Supertone Inc.
+Source: https://huggingface.co/supertone-oss-archive/supertonic-3
+Revision: aafc6e32416a594460b32413efc49d7fe4ce6d46
+
+The model is licensed under the BigScience Open RAIL-M License (LICENSE.txt).
+Its use is subject to the restrictions in paragraph 5 and Attachment A of that
+license, and so is everyone the model is passed on to. The app downloads the
+files unchanged. Supertone does not endorse this app.
+
+Parts of the app that run the model follow the sample code of
+https://github.com/supertone-oss-archive/supertonic:
+
+MIT License
+
+Copyright (c) 2025 Supertone Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

@@ -73,7 +73,10 @@ pub fn run() {
             let voice_session: SharedVoiceSession = Arc::new(std::sync::Mutex::new(None));
             let speaker = audio::Speaker::new(
                 audio::Voices::new(
-                    vec![Arc::new(audio::PiperEngine::new(models_dir.join("tts")))],
+                    vec![
+                        Arc::new(audio::PiperEngine::new(models_dir.join("tts"))),
+                        Arc::new(audio::SupertonicEngine::new(&models_dir.join("tts"), AppConfig::ort_lib_dir())),
+                    ],
                     constants::TTS_DEFAULT_VOICE_ID,
                 ),
                 audio::DefaultOutput,
@@ -183,6 +186,8 @@ pub fn run() {
             commands::models::get_gen_settings,
             commands::models::set_gen_settings,
             #[cfg(debug_assertions)] commands::debug::diagnose_chat_server,
+            commands::voice::get_voice_license,
+            commands::voice::prepare_speech,
             commands::voice::begin_reply_speech,
             commands::voice::add_reply_speech,
             commands::voice::speak_next,

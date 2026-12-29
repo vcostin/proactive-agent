@@ -30,16 +30,24 @@ export interface DownloadProgress {
   downloaded: number;
   total: number;
   done: boolean;
-  /** Set for curated Piper voice downloads. */
+  /** Set for downloads of voices. */
   voice_id?: string;
 }
 
-/** Curated Piper voice row for Settings/Voice picker. */
+/** A voice as Settings shows it. */
 export interface CuratedPiperVoice {
   id: string;
   label: string;
-  locale: string;
+  /** What tells it apart: "British accent", "Woman". */
+  about: string;
+  kind: 'natural' | 'simple';
+  /** English names of the languages it speaks. */
+  languages: string[];
   installed: boolean;
+  /** What is still to be downloaded. */
+  download_bytes: number;
+  /** The user has to agree to its terms of use before the download. */
+  needs_consent: boolean;
 }
 
 export interface PrerequisiteCheck {

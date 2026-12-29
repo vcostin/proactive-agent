@@ -127,6 +127,8 @@ export function createChatSession({ speakEnabled, onVoiceError, onSpeechError }:
     spoken = null;
     hushed = false;
     dispatch({ type: 'start', key: message.key });
+    // A failure shows when there is something to say.
+    if (speakEnabled()) api.prepareSpeech(message.text).catch(() => {});
     try {
       const turn = await api.sendMessage(message.text);
       if (sentIn === generation) endOfReply(turn);

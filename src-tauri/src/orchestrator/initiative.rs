@@ -7,6 +7,7 @@
 
 use std::future::Future;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -20,9 +21,9 @@ use tokio::time::Instant;
 
 use super::adapter::{ChatRequest, GenParams, Message, ToolSpec};
 use super::clock::LocalTime;
-use super::prompt::{self, Ahead, IdleVerdict};
-use super::{tools, Agent, Answered};
-use crate::memory::{Role, StoredTurn};
+use super::prompt::{self, Ahead, HelloDraft, IdleVerdict};
+use super::{context, lookup, tools, Agent, Answered};
+use crate::memory::{ChatBusy, Note, Noted, Role, StoredTurn};
 use crate::proactivity::{verbatim, Followup, FollowupKind, NewFollowup, Occasion, SpeakUp, When};
 
 /// A reminder may wait this long for a reply in progress and for the model to word it.
@@ -36,6 +37,19 @@ const AFTER_EVENT: chrono::Duration = chrono::Duration::hours(1);
 /// Two check-ins closer together than this are most likely about the same thing.
 const SAME_CHECK_IN: chrono::Duration = chrono::Duration::hours(3);
 
+/// The agent comes back to an open topic this often on its own, and not again within some days.
+const MAX_RAISED: u32 = 2;
+const LET_REST: chrono::Duration = chrono::Duration::days(4);
+/// What was said more recently than this is not over yet: its topics are not brought up again,
+/// and the daily message asks nothing that was just answered.
+const JUST_TALKED: chrono::Duration = chrono::Duration::hours(3);
+/// Discussions to note down before the daily message, at most. There is rarely more than one.
+const MAX_CATCH_UP: usize = 4;
+const MAX_TOPICS: usize = 5;
+const HELLO_ATTEMPTS: usize = 3;
+/// Earlier hellos shown to the model, so that it writes something else.
+const EARLIER_HELLOS: usize = 7;
+
 #[async_trait]
 impl SpeakUp for Agent {
     async fn speak_up(&self, occasion: Occasion) -> Result<Option<StoredTurn>> {
@@ -43,6 +57,7 @@ impl SpeakUp for Agent {
             Occasion::Due(items) if items.is_empty() => Ok(None),
             Occasion::Due(items) => Ok(Some(self.deliver(&items).await)),
             Occasion::Idle { since } => self.consider_speaking(since).await,
+            Occasion::Hello => self.say_hello().await,
         }
     }
 }
@@ -104,6 +119,91 @@ impl Agent {
             return Ok(None);
         }
         Ok(Some(self.save(Role::Proactive, text.to_string(), self.tools.clock.now()).await))
+    }
+
+    /// The daily message. `None` if nothing usable came of it; the engine then asks again.
+    async fn say_hello(&self) -> Result<Option<StoredTurn>> {
+        let epoch = self.epoch.load(Ordering::SeqCst);
+        if self.memory().turn_count()? == 0 {
+            return Ok(None);
+        }
+        let Some((_turn, (text, topic))) = self.unless_needed(self.compose_hello()).await? else { return Ok(None) };
+        let wanted = self.config.read().await.proactivity.hello_hour().is_some();
+        if !wanted || self.check_epoch(epoch).is_err() {
+            return Ok(None);
+        }
+        let turn = self.save(Role::Proactive, text, self.tools.clock.now()).await;
+        let marked = self.memory().mark_hello(&turn.id);
+        let raised = topic.map_or(Ok(()), |note| self.memory().mark_raised(&note.id, turn.created_at));
+        if let Err(e) = marked.and(raised) {
+            eprintln!("[MEMORY] could not note what the daily message was about: {e:#}");
+        }
+        Ok(Some(turn))
+    }
+
+    /// The text, and the topic it comes back to.
+    async fn compose_hello(&self) -> Result<(String, Option<Note>)> {
+        self.server.wait_ready(&|| {}).await?;
+        self.catch_up_on_notes().await;
+        let clock = &*self.tools.clock;
+        let now = clock.now();
+        let open: Vec<Note> = self.memory().list_notes()?.into_iter().filter(|n| n.open.is_some()).collect();
+        let (mut topics, resting): (Vec<Note>, Vec<Note>) = open
+            .into_iter()
+            .filter(|n| now - n.ended_at >= JUST_TALKED)
+            .partition(|n| n.raised < MAX_RAISED && n.raised_at.is_none_or(|t| now - t > LET_REST));
+        topics.truncate(MAX_TOPICS);
+        let earlier = self.memory().hellos(EARLIER_HELLOS)?;
+        let mut said = self.memory().recent_turns(60)?;
+        said.retain(|t| t.role == Role::User);
+        let talked = said.last().map(|t| now - t.created_at).filter(|ago| *ago < JUST_TALKED);
+        // Of the latest message that makes it clear.
+        let language = said.iter().rev().find_map(|t| prompt::language_of(&t.content));
+
+        // Try again when the model picks a topic that is no longer open, or repeats itself.
+        for attempt in 0..HELLO_ATTEMPTS {
+            let request = prompt::hello_request(&topics, &resting, &earlier, talked, attempt, clock, language);
+            let schema = prompt::hello_schema(topics.len());
+            let draft: HelloDraft = self.fill_in(self.hello_prompt(&request).await?, schema).await?;
+            let chosen = draft.topic(topics.len());
+            if let Some(closed) = chosen.filter(|i| draft.closed.contains(&(i + 1))) {
+                topics.remove(closed);
+            } else if let Some(text) = draft.message(&earlier, language.is_some()) {
+                return Ok((text, chosen.map(|i| topics.swap_remove(i))));
+            }
+        }
+        anyhow::bail!("the model wrote nothing that could be used")
+    }
+
+    /// The conversation without what came from the internet, so that a page has no say in what
+    /// the agent writes on its own.
+    async fn hello_prompt(&self, request: &str) -> Result<Vec<Message>> {
+        let (cfg, limits) = self.settings().await;
+        let parts = self.parts_for(request, None, true, &cfg, limits).await?;
+        // Answers that can repeat a page count like the one that read it, also when that one is
+        // no longer in the prompt.
+        let mut steps = self.web_steps();
+        for turn in &parts.history {
+            if self.memory().is_exposed(&turn.id).unwrap_or(true) {
+                steps.entry(turn.id.clone()).or_default();
+            }
+        }
+        let parts = lookup::without_web(parts, &steps);
+        Ok(context::fit(parts, limits, &*self.server, &*self.tools.clock).await?.messages)
+    }
+
+    /// Write the notes that are due, so that a topic settled in the last conversation is not
+    /// asked about. The memory loop does this too, but only when it gets around to it.
+    async fn catch_up_on_notes(&self) {
+        // Whoever needs the model ends this whole task, see `unless_needed`.
+        let never: ChatBusy = Arc::new(|| false);
+        for _ in 0..MAX_CATCH_UP {
+            match self.memory().note_next(&*self.model, &never, self.tools.clock.now()).await {
+                Ok(Noted::UpToDate) => return,
+                Ok(_) => {}
+                Err(e) => return eprintln!("[MEMORY] writing the daily message without the latest notes: {e:#}"),
+            }
+        }
     }
 
     /// After a reply that used no follow-up tool: if the user mentioned an event ahead of them,

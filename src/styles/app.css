@@ -34,6 +34,11 @@ section.card > button { align-self: flex-start; }
 .row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem 1rem; }
 .row.active { border-color: var(--accent); }
 .row-text { flex: 1 1 14rem; min-width: 0; overflow-wrap: anywhere; }
+.voice-group { display: flex; flex-direction: column; gap: 0.5rem; }
+.voice-group + .voice-group { margin-top: 1.25rem; }
+.voice-group h3 { font-size: 1rem; }
+.dialog ul:not(.rows) { padding-left: 1.25rem; }
+.license { max-height: 14rem; overflow: auto; font-size: 0.8rem; white-space: pre-wrap; }
 .row-actions, .button-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
 
 .when { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; font-weight: 600; }

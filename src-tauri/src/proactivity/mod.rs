@@ -76,6 +76,8 @@ pub enum Occasion {
     Due(Vec<Followup>),
     /// The user has been away for a while. The agent may decide to stay silent.
     Idle { since: DateTime<Utc> },
+    /// The hour at which the user wants to be written to has come. Nearly always worth a message.
+    Hello,
 }
 
 /// Writes a proactive message and records it as a `Role::Proactive` turn, so that a

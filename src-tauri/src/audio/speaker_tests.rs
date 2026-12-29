@@ -19,6 +19,8 @@ const LENGTH: usize = 200;
 struct FakeEngine {
     asked: Mutex<Vec<String>>,
     finished: AtomicUsize,
+    prepared: AtomicUsize,
+    languages: Mutex<Vec<Language>>,
 }
 
 struct SharedEngine(Arc<FakeEngine>);
@@ -29,8 +31,14 @@ impl SpeechEngine for SharedEngine {
         voice_id == "v"
     }
 
-    async fn synthesize(&self, text: &str, _: &str) -> Result<Pcm> {
+    async fn prepare(&self) -> Result<()> {
+        self.0.prepared.fetch_add(1, SeqCst);
+        Ok(())
+    }
+
+    async fn synthesize(&self, text: &str, language: Language, _: &str) -> Result<Pcm> {
         self.0.asked.lock().unwrap().push(text.to_string());
+        self.0.languages.lock().unwrap().push(language);
         let (how, number) = text.split_once(' ').unwrap_or(("", text));
         match how {
             "slow" => tokio::time::sleep(Duration::from_millis(80)).await,
@@ -363,19 +371,19 @@ async fn a_crash_of_an_engine_does_not_end_speech_for_good() {
 #[tokio::test]
 async fn a_preview_returns_when_it_was_heard_ended_or_failed() {
     let r = rig();
-    r.speaker.preview("v").await.unwrap();
-    assert_eq!(r.numbers(), [99]);
+    r.speaker.preview("v", "7").await.unwrap();
+    assert_eq!(r.numbers(), [7]);
 
     r.closes().await;
     let speaker = r.speaker.clone();
-    let preview = tokio::spawn(async move { speaker.preview("v").await });
+    let preview = tokio::spawn(async move { speaker.preview("v", "7").await });
     until("preview", || r.numbers().len() == 2).await;
     r.reply(&["1"], true);
     preview.await.unwrap().unwrap();
 
     r.closes().await;
     r.output.fails.store(true, SeqCst);
-    assert!(r.speaker.preview("v").await.unwrap_err().to_string().contains("no device"));
+    assert!(r.speaker.preview("v", "7").await.unwrap_err().to_string().contains("no device"));
 }
 
 #[tokio::test]
@@ -423,4 +431,35 @@ async fn a_missing_voice_is_an_error_at_once() {
     let speaker = Speaker::new(voices, SharedOutput(Arc::default()), FakeLog::default());
     assert!(speaker.begin_reply("x").unwrap_err().to_string().contains("not installed"));
     assert!(speaker.say_next("x", pieces(&["1"])).is_err());
+}
+
+#[tokio::test]
+async fn a_short_first_piece_is_spoken_in_the_language_of_the_user() {
+    for (message, language) in [("Mai plecăm mâine la munte?", Language::Romanian), ("Shall we go tomorrow?", Language::English)] {
+        let r = rig();
+        r.speaker.prepare("v", message);
+        r.reply(&["Super!", "Da."], true);
+        r.closes().await;
+        assert_eq!(*r.engine.languages.lock().unwrap(), [language; 2], "{message}");
+        assert_eq!(r.engine.prepared.load(SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_reply_may_go_on_in_another_language_and_short_pieces_follow() {
+    let r = rig();
+    r.speaker.prepare("v", "How do I say that in Russian?");
+    r.reply(&["You say it like this.", "Я хочу пойти домой.", "OK."], true);
+    r.closes().await;
+    let languages = r.engine.languages.lock().unwrap().clone();
+    assert_eq!(languages, [Language::English, Language::Russian, Language::Russian]);
+}
+
+#[tokio::test]
+async fn getting_ready_without_a_voice_is_no_failure() {
+    let r = rig();
+    r.speaker.prepare("another", "Hello, how are you?");
+    r.reply(&["1"], true);
+    r.closes().await;
+    assert_eq!((r.numbers(), r.failures()), (vec![1], vec![]));
 }

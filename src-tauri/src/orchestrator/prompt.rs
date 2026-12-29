@@ -5,7 +5,7 @@
 
 use std::sync::LazyLock;
 
-use chrono::{DateTime, Duration, FixedOffset, NaiveDate, NaiveDateTime, Utc};
+use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, NaiveDateTime, Timelike, Utc};
 use regex::{Captures, Regex};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -375,14 +375,15 @@ pub fn language_of(text: &str) -> Option<&'static str> {
     // Short messages look like many languages, so only widely spoken ones are considered.
     let likely = vec![Eng, Ron, Rus, Ukr, Deu, Fra, Spa, Ita, Por, Nld, Pol];
     let found = whatlang::Detector::with_allowlist(likely).detect(text)?;
-    if found.confidence() >= 0.5 {
-        return Some(found.lang().eng_name());
-    }
-    // Three or four words are too few for the detector.
+    // The detector takes short Russian messages for Ukrainian, also when it is sure.
     if matches!(found.lang(), Rus | Ukr) {
         let ukrainian = text.to_lowercase().contains(['і', 'ї', 'є', 'ґ']);
         return Some(if ukrainian { "Ukrainian" } else { "Russian" });
     }
+    if found.confidence() >= 0.5 {
+        return Some(found.lang().eng_name());
+    }
+    // Three or four words are too few for the detector.
     let mut words = text.split(|c: char| !c.is_alphabetic()).map(str::to_lowercase);
     words.any(|word| ENGLISH_WORDS.contains(&word.as_str())).then_some("English")
 }
@@ -589,6 +590,178 @@ pub fn idle_request(since: DateTime<Utc>, now: DateTime<Utc>, language: Option<&
         span(now - since),
         voice(language)
     )
+}
+
+/// The daily message. Facts about the topics come before the choice, and the choice before the
+/// text. `remark` is not used: it is the place for the lead-in that models insist on ("I've been
+/// thinking about you"), which is mostly made up. Without it, it ends up in the text.
+#[derive(Debug, Deserialize)]
+pub struct HelloDraft {
+    pub number: usize,
+    /// Numbers of topics that are not open any more.
+    #[serde(default)]
+    pub closed: Vec<usize>,
+    pub text: String,
+}
+
+impl HelloDraft {
+    /// Index of the chosen topic among those offered.
+    pub fn topic(&self, offered: usize) -> Option<usize> {
+        self.number.checked_sub(1).filter(|i| *i < offered)
+    }
+
+    /// The text up to its first question: models like to add a second one. `None` if there is
+    /// nothing usable, or it is what one of the `earlier` messages said, give or take a word like "today".
+    pub fn message(&self, earlier: &[StoredTurn], known_language: bool) -> Option<String> {
+        let text = self.text.trim();
+        let end = text.char_indices().find(|(_, c)| "?？".contains(*c)).map_or(text.len(), |(i, c)| i + c.len_utf8());
+        let text = &text[..end];
+        // Russian is written with and without the dots of "ё".
+        let words = |s: &str| -> Vec<String> {
+            let s = s.to_lowercase().replace('ё', "е");
+            s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect()
+        };
+        let within = |a: &[String], b: &[String]| a.iter().all(|w| b.contains(w));
+        let new = words(text);
+        let repeated = earlier.iter().map(|t| words(&t.content)).any(|old| within(&old, &new) || within(&new, &old));
+        // Now and then a model slips in a word in another script. All languages that
+        // `language_of` knows are written in Latin or Cyrillic letters.
+        let garbled = known_language && text.chars().any(|c| c.is_alphabetic() && !matches!(c, '\0'..='\u{52F}' | '\u{1E00}'..='\u{1EFF}'));
+        (!is_none(text) && !repeated && !garbled).then(|| text.to_string())
+    }
+}
+
+pub fn hello_schema(topics: usize) -> Value {
+    let mut properties = json!({
+        "latest": { "type": "string", "maxLength": 200 },
+        "number": { "type": "integer", "minimum": 0, "maximum": topics },
+        "remark": { "type": "string", "maxLength": 200 },
+        "serious": { "type": "boolean" },
+        "text": { "type": "string" }
+    });
+    if topics > 0 {
+        let numbers: Vec<usize> = (1..=topics).collect();
+        properties["closed"] = json!({ "type": "array", "items": { "enum": numbers }, "maxItems": topics });
+        // Not used either. Without it the message can be about "the new code", and the user has
+        // to guess which.
+        properties["subject"] = json!({ "type": "string", "maxLength": 60 });
+    }
+    object_schema(properties)
+}
+
+/// What to write about when no topic is left open. Changes from day to day, because a model
+/// asked for "something else" still writes nearly the same.
+const EVENING_IDEAS: [&str; 6] = [
+    "simply ask how their day was, in a few words and nothing more",
+    "come back to one small thing from your last conversation and ask how it turned out",
+    "ask what they are doing right now",
+    "say in one sentence what you think about something they told you, without a question",
+    "ask what kept them busy today",
+    "ask what they feel like doing with the rest of the evening",
+];
+
+/// For an hour at which there is no day to look back on yet.
+const MORNING_IDEAS: [&str; 4] = [
+    "ask what today will bring",
+    EVENING_IDEAS[1],
+    "ask what they are looking forward to today, or would rather skip",
+    EVENING_IDEAS[3],
+];
+/// When they talked not long ago, so the day has been talked about.
+const JUST_TALKED_IDEAS: [&str; 2] = ["ask what they are doing right now", EVENING_IDEAS[3]];
+/// The hour from which it is evening for this purpose.
+const EVENING: u32 = 16;
+
+/// `topics` are offered under their numbers, `resting` must be left alone for now, and
+/// `earlier` are the messages of the last days. `talked` is how long ago the user last wrote, if
+/// that is not long. Each `attempt` gets another idea.
+pub fn hello_request(
+    topics: &[Note],
+    resting: &[Note],
+    earlier: &[StoredTurn],
+    talked: Option<Duration>,
+    attempt: usize,
+    clock: &dyn Clock,
+    language: Option<&str>,
+) -> String {
+    let now = clock.now_local();
+    let mut out = format!(
+        "[It is {}. The user has not written. Once a day you write to them first, just to talk.",
+        now.format("%H:%M")
+    );
+    if !topics.is_empty() {
+        out.push_str("\n\nLeft open in earlier conversations:");
+        for (i, n) in topics.iter().enumerate() {
+            let ago = match (now.date_naive() - clock.local(n.ended_at).date_naive()).num_days() {
+                0 => "earlier today".to_string(),
+                1 => "yesterday".into(),
+                days => format!("{days} days ago"),
+            };
+            out.push_str(&format!("\n{}. {ago}, {}", i + 1, note_line(n, clock).trim_start_matches("- ")));
+        }
+    }
+    if !resting.is_empty() {
+        let names: Vec<&str> = resting.iter().map(|n| n.topic.trim()).collect();
+        out.push_str(&format!("\n\nYou have asked about these already, so leave them alone now: {}.", names.join("; ")));
+    }
+    if !earlier.is_empty() {
+        out.push_str("\n\nWhat you wrote on the last days. Begin and ask differently this time:");
+        for t in earlier {
+            out.push_str(&format!("\n- {}: {}", day(clock.local(t.created_at)), t.content.trim().replace('\n', " ")));
+        }
+    }
+    if let Some(ago) = talked {
+        out.push_str(&format!(
+            "\n\nYou were still talking {} ago. Do not ask about anything they told you or answered then.",
+            span(ago)
+        ));
+    }
+    out.push_str("\n\nAnswer as JSON:\n");
+    if !topics.is_empty() {
+        out.push_str(
+            "- closed: numbers of the topics above whose outcome the user has already told you in the \
+             conversation, or that they do not want to talk about.\n",
+        );
+    }
+    out.push_str("- latest: what the user told you today about their own life. \"nothing\" if they told you nothing today.\n");
+    let ideas: &[&str] = if talked.is_some() {
+        &JUST_TALKED_IDEAS
+    } else if now.hour() < EVENING {
+        &MORNING_IDEAS
+    } else {
+        &EVENING_IDEAS
+    };
+    let idea = ideas[(now.date_naive().num_days_from_ce() as usize + attempt) % ideas.len()];
+    let language = language.unwrap_or("the language the user has been using");
+    let remark = "- remark: a sentence to lead in with. The user will not see it.";
+    let idea = match talked {
+        Some(_) => idea.to_string(),
+        None => format!("{idea}. But if latest says something, ask how that went on"),
+    };
+    out.push_str(&match topics.is_empty() {
+        true => format!("- number: 0.\n{remark}\n- serious: whether something sad or hard is going on in their life.\n- text: your message. This time, {idea}."),
+        false => format!(
+            "- number: the open topic that matters most to the user. 0 only if all are closed or too small to bring up again.\n\
+             {remark}\n\
+             - serious: whether it is something sad or hard.\n\
+             - subject: what the user calls that topic, two or three words in {language}. Empty with number 0.\n\
+             - text: your message in {language}. Come back to that topic, with the words of subject in it, \
+             because the user sees neither the list nor the remark. With number 0, {idea}."
+        ),
+    });
+    out.push_str(&format!(
+        "\n\nWrite it in {language}: one or two short, plain sentences, the way a friend types a \
+         message. Go straight to the question or the thought: no greeting, and no remark before it \
+         about the day, the season or who has been thinking of what. Name the thing you mean, so \
+         that they know at once what it is about. Ask one short question or none, never two, and do \
+         not offer answers to choose from. Do not explain or praise. Only mention what they told \
+         you, and make nothing up: you do not know what their day or evening is like, or how they \
+         feel about it. You are an AI: you have no day, body or plans of your own, and did nothing \
+         since you last talked. If it is serious, be gentle: first say in a few words that it is \
+         hard, beginning with \"It\" and not with \"I\", then leave it to them whether to talk \
+         about it. No cheer and no advice.]"
+    ));
+    out
 }
 
 /// What the user's last message means for check-ins.

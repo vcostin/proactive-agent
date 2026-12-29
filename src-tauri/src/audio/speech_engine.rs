@@ -5,6 +5,8 @@ use std::sync::Arc;
 use anyhow::{bail, Result};
 use async_trait::async_trait;
 
+use super::language::Language;
+
 /// Sound as an engine made it. With several channels, their samples alternate.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pcm {
@@ -18,12 +20,20 @@ pub trait SpeechEngine: Send + Sync {
     /// This voice belongs to the engine, and its files are there.
     fn has_voice(&self, voice_id: &str) -> bool;
 
+    /// There will soon be something to say. An engine that has to load first can do it now.
+    async fn prepare(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Say `text`, one or a few sentences of plain text, with a voice the engine has.
+    ///
+    /// `language` is what the text is written in, as far as can be told. An engine whose voices
+    /// have one language only can ignore it.
     ///
     /// The future is dropped when the speech is no longer wanted, and that has to end the
     /// work. It must not block the thread it runs on: an engine that computes in this process
     /// can use [`super::kept_loaded::KeptLoaded`].
-    async fn synthesize(&self, text: &str, voice_id: &str) -> Result<Pcm>;
+    async fn synthesize(&self, text: &str, language: Language, voice_id: &str) -> Result<Pcm>;
 }
 
 /// An engine together with one of its voices.
@@ -66,7 +76,7 @@ mod tests {
         fn has_voice(&self, voice_id: &str) -> bool {
             self.0.contains(&voice_id)
         }
-        async fn synthesize(&self, _: &str, _: &str) -> Result<Pcm> {
+        async fn synthesize(&self, _: &str, _: Language, _: &str) -> Result<Pcm> {
             Ok(Pcm { samples: vec![], sample_rate: self.0.len() as u32, channels: 1 })
         }
     }
@@ -77,7 +87,7 @@ mod tests {
         for (asked, id, engine) in [("a", "a", 1), ("c", "c", 2), ("removed", "a", 1)] {
             let voice = voices.find(asked).unwrap();
             assert_eq!(voice.id, id);
-            assert_eq!(voice.engine.synthesize("", id).await.unwrap().sample_rate, engine);
+            assert_eq!(voice.engine.synthesize("", Language::English, id).await.unwrap().sample_rate, engine);
         }
         let none = Voices::new(vec![Arc::new(Knows(&["b"]))], "a");
         assert!(none.find("x").err().unwrap().to_string().contains("'x' is not installed"));
