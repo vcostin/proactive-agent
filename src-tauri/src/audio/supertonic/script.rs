@@ -2,10 +2,12 @@
 //! place in a table that comes with the model.
 
 use std::path::Path;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use icu_normalizer::DecomposingNormalizerBorrowed;
+use regex::{Captures, Regex};
 
 use crate::audio::language::Language;
 
@@ -19,6 +21,22 @@ pub struct Piece {
     pub text: String,
     /// Silence between the piece before and this one.
     pub pause_before: Duration,
+}
+
+/// Put the number of a short list item on a line of its own, as in "3. Milk." Said together the
+/// model swallows one or the other; apart, both are clear.
+pub fn items_apart(text: &str) -> String {
+    // In the middle of a text only before a capital letter, as "on the 3. of May" is no item.
+    static ITEM: LazyLock<Regex> = LazyLock::new(|| {
+        let item = r"\d{1,3}[.)]";
+        Regex::new(&format!(r"(?:^({item})\s+(\p{{L}})|\s({item})\s+(\p{{Lu}}))([^.!?\n]{{0,23}}(?:[.!?]|$))"))
+            .expect("the pattern is valid")
+    });
+    let apart = |found: &Captures| {
+        let part = |a: usize, b: usize| found.get(a).or(found.get(b)).map_or("", |m| m.as_str()).to_string();
+        format!("\n{}\n{}{}", part(1, 3), part(2, 4), &found[5])
+    };
+    ITEM.replace_all(text, apart).trim_start().to_string()
 }
 
 /// Cut `text` into pieces of whole sentences, or of clauses or words where a sentence is too
@@ -145,6 +163,20 @@ fn is_picture(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_number_of_a_short_list_item_is_said_apart() {
+        for (text, want) in [
+            ("3. Milk.", "3.\nMilk."),
+            ("1. eggs", "1.\neggs"),
+            ("2. Eggs. 3. A torch. 4) Pâine", "2.\nEggs.\n3.\nA torch.\n4)\nPâine"),
+            ("2. Call the bank before they close at noon.", "2. Call the bank before they close at noon."),
+            ("We meet on the 3. of May.", "We meet on the 3. of May."),
+            ("It cost 3.5 lei.", "It cost 3.5 lei."),
+        ] {
+            assert_eq!(items_apart(text), want);
+        }
+    }
 
     fn alphabet() -> Alphabet {
         let mut places = vec![-1; 0x500];

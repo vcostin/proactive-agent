@@ -102,7 +102,7 @@ impl Supertonic {
         cancelled: &Cancelled,
     ) -> Result<Vec<f32>> {
         let mut sound = Vec::new();
-        for piece in script::pieces(&spoken::write_out(text, language)) {
+        for piece in script::pieces(&spoken::write_out(&script::items_apart(text), language)) {
             let Some(ids) = self.alphabet.encode(&piece.text, language) else { continue };
             let part = self.run(&ids, voice, cancelled)?;
             let part = trim_silence(&part);

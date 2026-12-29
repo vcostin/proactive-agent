@@ -181,8 +181,8 @@ impl LlamaCppAdapter {
     }
 }
 
-/// What opens a thought in Gemma 4 and in Qwen. With thinking off, their prompt ends in an empty
-/// thought. Gemma then often opens another one, and another, for thousands of tokens that nobody
+/// What opens a thought in Gemma 4 and in Qwen. With thinking off, the prompt for an answer to the
+/// user ends in an empty thought. Gemma then often opens another one, and another, for thousands of tokens that nobody
 /// sees. Without these tokens it also calls the tool for a reminder far more often (16 of 16
 /// tries instead of 7).
 const THOUGHT_OPENERS: [&str; 2] = ["<|channel>", "<think>"];
@@ -195,7 +195,9 @@ impl ModelAdapter for LlamaCppAdapter {
         on_delta: &mut (dyn FnMut(Delta) + Send),
     ) -> Result<Completion> {
         let mut body = Self::body(&req);
-        if !req.thinking {
+        // After a tool result the prompt ends without a thought, and the model opens the empty one
+        // itself. There it must be able to: otherwise it writes nonsense.
+        if !req.thinking && req.messages.last().is_none_or(|m| m.role != "tool") {
             let banned = self.thought_openers().await;
             if !banned.is_empty() {
                 body["logit_bias"] = banned.into_iter().map(|id| json!([id, false])).collect();
@@ -330,7 +332,7 @@ mod tests {
 
     /// With thinking off, the model must not be able to begin a thought.
     #[tokio::test]
-    async fn thoughts_are_forbidden_only_when_thinking_is_off_and_only_as_single_tokens() {
+    async fn a_second_thought_is_forbidden_only_when_thinking_is_off_and_not_after_a_tool() {
         use crate::orchestrator::testing::{serve, Response};
         let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
         let seen = bodies.clone();
@@ -346,13 +348,13 @@ mod tests {
             std::future::ready(response)
         });
         let model = LlamaCppAdapter::new(server.await.unwrap().port);
-        for thinking in [false, true] {
-            let request = ChatRequest { thinking, ..Default::default() };
+        for (thinking, last) in [(false, "user"), (true, "user"), (false, "tool")] {
+            let request = ChatRequest { thinking, messages: vec![Message::new(last, "x")], ..Default::default() };
             assert_eq!(model.chat(request, &mut |_| {}).await.unwrap().content, "Hi");
         }
         let bodies = bodies.lock().unwrap();
         assert_eq!(bodies[0]["logit_bias"], json!([[100, false]]));
-        assert!(bodies[1].get("logit_bias").is_none());
+        assert!(bodies[1].get("logit_bias").is_none() && bodies[2].get("logit_bias").is_none());
     }
 
     #[test]
