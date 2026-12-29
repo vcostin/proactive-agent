@@ -7,7 +7,7 @@
 pub mod adapter;
 pub mod clock;
 pub mod context;
-mod prompt;
+pub(crate) mod prompt;
 pub mod server;
 mod initiative;
 mod lookup;

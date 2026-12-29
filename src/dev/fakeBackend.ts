@@ -105,9 +105,28 @@ let internet: InternetConfig = {
 };
 let voiceId = 'en_US-lessac-medium';
 const voices = [
-  { id: 'en_US-lessac-medium', label: 'Lessac', locale: 'en-US', installed: true },
-  { id: 'en_GB-alba-medium', label: 'Alba', locale: 'en-GB', installed: false },
+  ...['Anna', 'Maria', 'Victor'].map((label, i) => ({
+    id: `supertonic-3-${i}`, label, about: i < 2 ? 'Woman' : 'Man', kind: 'natural',
+    languages: ['English', 'Romanian', 'Russian'], installed: false, download_bytes: 398_646_995, needs_consent: true,
+  })),
+  { id: 'en_US-lessac-medium', label: 'Lessac', about: 'American accent', kind: 'simple', languages: ['English'], installed: true, download_bytes: 0, needs_consent: false },
+  { id: 'en_GB-cori-medium', label: 'Cori', about: 'British accent', kind: 'simple', languages: ['English'], installed: false, download_bytes: 63_536_345, needs_consent: false },
 ];
+
+async function downloadVoice(id: string) {
+  const voice = voices.find(v => v.id === id)!;
+  const total = voice.download_bytes;
+  for (let part = 0; part <= 10 && total; part++) {
+    await emit('download_progress', { filename: voice.label, downloaded: total * part / 10, total, done: part === 10, voice_id: id });
+    await sleep(200);
+  }
+  for (const v of voices) {
+    if (v.id === id) Object.assign(v, { installed: true, download_bytes: 0 });
+    else if (v.kind === 'natural' && voice.kind === 'natural' && !v.installed) v.download_bytes = 292_000;
+    if (v.kind === voice.kind) v.needs_consent = false;
+  }
+  return null;
+}
 let modelFile = '/home/you/models/Qwen3-8B-Q5_K_M.gguf';
 
 let stopRequested = false;
@@ -259,8 +278,10 @@ function handle(cmd: string, args: Record<string, unknown>): unknown {
     case 'list_curated_voices': return voices.map(v => ({ ...v }));
     case 'get_tts_voice': return voiceId;
     case 'set_tts_voice': voiceId = args.voiceId as string; return null;
-    case 'download_curated_voice': voices.find(v => v.id === args.voiceId)!.installed = true; return null;
-    case 'preview_voice': return null;
+    case 'download_curated_voice':
+    case 'preview_voice': return downloadVoice(args.voiceId as string);
+    case 'get_voice_license': return 'The license of the natural voices.\n'.repeat(60);
+    case 'prepare_speech': return null;
 
     case 'get_setup_status': return {
       ready: true, chat_model: modelFile, embed_model_ready: true, stt_model_ready: true,

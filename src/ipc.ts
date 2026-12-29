@@ -135,6 +135,8 @@ export const api = {
 
   // Voice
   /** Ends the reading of the reply before. Returns the number to send the pieces with. */
+  /** The answer to `message` will be read aloud. */
+  prepareSpeech: (message: string) => call<void>('prepare_speech', { message }),
   beginReplySpeech: () => call<number>('begin_reply_speech'),
   addReplySpeech: (reply: number, pieces: SpeechPiece[], last: boolean) =>
     call<void>('add_reply_speech', { reply, pieces, last }),
@@ -148,8 +150,13 @@ export const api = {
   listVoices: () => call<CuratedPiperVoice[]>('list_curated_voices'),
   getVoice: () => call<string>('get_tts_voice'),
   setVoice: (voiceId: string) => call<void>('set_tts_voice', { voiceId }),
-  downloadVoice: (voiceId: string) => call<void>('download_curated_voice', { voiceId }),
-  previewVoice: (voiceId: string) => call<void>('preview_voice', { voiceId }),
+  downloadVoice: (voiceId: string, acceptLicense: boolean) =>
+    call<void>('download_curated_voice', { voiceId, acceptLicense }),
+  previewVoice: (voiceId: string, acceptLicense: boolean) =>
+    call<void>('preview_voice', { voiceId, acceptLicense, locale: navigator.language }),
+  getVoiceLicense: () => call<string>('get_voice_license'),
+  /** Stops the download of a natural voice. What has arrived is kept. */
+  cancelVoiceDownload: () => call<void>('cancel_download', { id: 'supertonic-3' }),
 
   // Setup and debug
   getSetupStatus: () => call<SetupStatus>('get_setup_status'),

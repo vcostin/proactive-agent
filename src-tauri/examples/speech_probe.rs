@@ -2,14 +2,15 @@
 //!
 //! `cargo run --example speech_probe -- <models dir> <voice id> < pieces.json`, where the
 //! input is `[{"at": 1200, "text": "Hello there.", "pause": "sentence"}, ...]` and `at` is
-//! when the piece is known, in milliseconds after the first word of the reply.
+//! when the piece is known, in milliseconds after the first word of the reply. The model is
+//! loaded `PREPARE` milliseconds (2000) before that word, or with the first piece if it is 0.
 
 use std::io::Read;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use proactive_agent_lib::audio::{
-    quiet_backend_probe_noise, DefaultOutput, PiperEngine, Speaker, SpeechLog, SpeechPiece, Voices,
+    quiet_backend_probe_noise, DefaultOutput, PiperEngine, Speaker, SpeechLog, SpeechPiece, SupertonicEngine, Voices,
 };
 
 #[derive(serde::Deserialize)]
@@ -41,9 +42,16 @@ async fn main() -> anyhow::Result<()> {
     std::io::stdin().read_to_string(&mut input)?;
     let pieces: Vec<Timed> = serde_json::from_str(&input)?;
 
-    let start = Instant::now();
-    let engine = Arc::new(PiperEngine::new(std::path::Path::new(&models).join("tts")));
-    let speaker = Speaker::new(Voices::new(vec![engine], &voice), DefaultOutput, Print(start));
+    let tts = std::path::Path::new(&models).join("tts");
+    let ort = std::path::Path::new(&models).join("../binaries/ort");
+    let engines = Voices::new(vec![Arc::new(SupertonicEngine::new(&tts, ort)), Arc::new(PiperEngine::new(tts))], &voice);
+    let early = std::env::var("PREPARE").ok().and_then(|ms| ms.parse().ok()).unwrap_or(2000);
+    let start = Instant::now() + Duration::from_millis(early);
+    let speaker = Speaker::new(engines, DefaultOutput, Print(start));
+    if early > 0 {
+        speaker.prepare(&voice, "");
+        tokio::time::sleep_until(start.into()).await;
+    }
     let gate = speaker.gate();
     let watching = tokio::spawn(async move {
         let mut audible = false;

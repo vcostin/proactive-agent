@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
 
+use super::language::Language;
 use super::output::Audible;
 use super::speech_engine::Voice;
 
@@ -58,6 +59,8 @@ struct Utterance {
     id: u64,
     lane: Lane,
     voice: Voice,
+    /// Of its pieces so far, or the one expected. See [`Language::of`].
+    language: Option<Language>,
     /// More pieces may come.
     open: bool,
     error: Option<String>,
@@ -70,6 +73,7 @@ struct Piece {
     id: u64,
     utterance: u64,
     text: String,
+    language: Language,
     pause: Pause,
     /// Mono, at the rate of the device.
     sound: Option<Vec<f32>>,
@@ -104,6 +108,7 @@ struct Stream {
 pub struct Order {
     pub piece: u64,
     pub text: String,
+    pub language: Language,
     pub voice: Voice,
 }
 
@@ -138,6 +143,9 @@ pub struct SpeechQueue {
     playing: Option<Playing>,
     stream: Option<Stream>,
     first_sound: Option<Duration>,
+    /// Expected of the next utterance, which may begin with a word like "Super!": the language
+    /// of what the user wrote or of what was spoken last.
+    pub language: Option<Language>,
 }
 
 impl SpeechQueue {
@@ -152,8 +160,9 @@ impl SpeechQueue {
             self.stop(false);
         }
         let id = self.new_id();
+        let language = self.language;
         self.utterances.push(Utterance {
-            id, lane, voice, open: true, error: None, done, began: Instant::now(), sounded: false,
+            id, lane, voice, language, open: true, error: None, done, began: Instant::now(), sounded: false,
         });
         id
     }
@@ -179,9 +188,18 @@ impl SpeechQueue {
         let Some(u) = self.utterances.iter_mut().find(|u| u.id == utterance && u.open) else { return false };
         u.open = !last;
         let lane = u.lane;
-        for SpeechPiece { text, pause } in pieces {
+        let mut language = u.language;
+        let mut in_language = Vec::with_capacity(pieces.len());
+        for piece in pieces {
+            let of_piece = Language::of(&piece.text, language);
+            language = Some(of_piece);
+            in_language.push((piece, of_piece));
+        }
+        u.language = language;
+        self.language = language.or(self.language);
+        for (SpeechPiece { text, pause }, language) in in_language {
             let id = self.new_id();
-            let piece = Piece { id, utterance, text, pause, sound: None };
+            let piece = Piece { id, utterance, text, language, pause, sound: None };
             match lane {
                 Lane::Reply => self.replies.push_back(piece),
                 Lane::Aside => self.asides.push_back(piece),
@@ -234,7 +252,7 @@ impl SpeechQueue {
     pub fn next_order(&self) -> Option<Order> {
         self.in_order().take(AHEAD).filter(|p| p.sound.is_none()).find_map(|p| {
             let voice = self.utterances.iter().find(|u| u.id == p.utterance)?.voice.clone();
-            Some(Order { piece: p.id, text: p.text.clone(), voice })
+            Some(Order { piece: p.id, text: p.text.clone(), language: p.language, voice })
         })
     }
 

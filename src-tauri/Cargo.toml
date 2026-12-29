@@ -47,6 +47,8 @@ libc = "0.2"
 parakeet-rs = { version = "0.3", default-features = false, features = ["cpu", "load-dynamic"] }
 ort = { version = "2.0.0-rc.12", default-features = false, features = ["std", "ndarray", "api-24", "load-dynamic"] }
 ndarray = "0.17"
+# Supertonic reads text in decomposed form (already in the tree through `url`).
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 
 # On Linux tauri-plugin-notification hides both clicks and failures, so talk to the
 # notification service directly there.

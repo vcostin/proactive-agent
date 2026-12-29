@@ -7,6 +7,7 @@ use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use tokio::io::AsyncWriteExt;
 
+use super::language::Language;
 use super::piper_voice::piper_voice_pair_present;
 use super::speech_engine::{Pcm, SpeechEngine};
 
@@ -38,7 +39,7 @@ impl SpeechEngine for PiperEngine {
         piper_voice_pair_present(&self.tts_dir, voice_id)
     }
 
-    async fn synthesize(&self, text: &str, voice_id: &str) -> Result<Pcm> {
+    async fn synthesize(&self, text: &str, _: Language, voice_id: &str) -> Result<Pcm> {
         let binary = match &self.binary {
             Some(path) => path.clone(),
             None => find_piper()?,
@@ -196,14 +197,14 @@ mod tests {
     async fn the_temporary_file_is_removed_on_success_and_on_failure() {
         let (engine, dir) = scripted("cat > said; cp sound.wav \"$out\"");
         std::fs::write(dir.join("sound.wav"), wav(16_000, 1, false, &[5; 8])).unwrap();
-        let pcm = engine.synthesize("One line.\nAnd  another.", "v").await.unwrap();
+        let pcm = engine.synthesize("One line.\nAnd  another.", Language::English, "v").await.unwrap();
         assert_eq!((pcm.sample_rate, pcm.samples.len()), (16_000, 8));
         assert_eq!(std::fs::read_to_string(dir.join("said")).unwrap(), "One line. And another.\n");
         assert!(!left_behind(&dir));
         std::fs::remove_dir_all(&dir).unwrap();
 
         let (engine, dir) = scripted("echo x > \"$out\"; echo 'bad model' >&2; exit 3");
-        let error = engine.synthesize("Hello.", "v").await.unwrap_err().to_string();
+        let error = engine.synthesize("Hello.", Language::English, "v").await.unwrap_err().to_string();
         assert!(error.contains("bad model"), "{error}");
         assert!(!left_behind(&dir));
         std::fs::remove_dir_all(&dir).unwrap();
@@ -213,7 +214,7 @@ mod tests {
     #[tokio::test]
     async fn cancelling_ends_the_process_and_removes_the_file() {
         let (engine, dir) = scripted("echo x > \"$out\"; touch ready; exec sleep 60");
-        let work = tokio::spawn(async move { engine.synthesize("Hello.", "v").await });
+        let work = tokio::spawn(async move { engine.synthesize("Hello.", Language::English, "v").await });
         while !dir.join("ready").exists() {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
