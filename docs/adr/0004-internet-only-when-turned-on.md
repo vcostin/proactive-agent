@@ -45,8 +45,9 @@ Romanian question about an English contract failed 7 of 7; a second look, with t
 the page, made it 6 of 6. For the same reason a search opens its first two results by
 itself: the few words that come with a result often lack the answer, and then the model
 answered from memory (4 of 12 to "Who won the World Cup last year?", with a World Cup in
-2026; none of 6 since). A search with a past year that the user did not name is sent back
-once, because the model looked for the latest news of the year its training ended in.
+2026; since then 1 of 7, which named both). A search with a past year that the user did not
+name is sent back once, because the model looked for the latest news of the year its
+training ended in.
 
 **Consequences:** the text of a page is in the prompt only while one message is answered,
 and is fetched or taken from a short-lived cache when the user asks more. It is not stored;
