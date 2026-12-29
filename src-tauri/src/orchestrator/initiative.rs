@@ -271,8 +271,11 @@ impl Agent {
         // Only the agent's own ideas may be dropped here. Losing a reminder over a
         // misunderstanding would be worse than one too many.
         let check_ins: Vec<&Followup> = pending.iter().filter(|f| f.kind == FollowupKind::CheckIn).collect();
-        let LookAhead { input, mut messages, language } = exchange;
+        let LookAhead { input, mut messages, apart, language } = exchange;
         messages.push(Message::new("user", prompt::ahead_request(&check_ins, &*self.tools.clock)));
+        if apart {
+            self.displaced.store(true, Ordering::SeqCst);
+        }
         let form = self.unless_needed(self.fill_in::<Ahead>(messages, prompt::ahead_schema(&check_ins, &*self.tools.clock, language)));
         let Some((_turn, ahead)) = form.await? else { return Ok(()) };
 

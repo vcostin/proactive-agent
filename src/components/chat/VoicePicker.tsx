@@ -131,8 +131,16 @@ export function VoicePicker() {
     );
   };
 
+  const missing = busyId === null && voices.find(v => v.id === selectedId && !v.installed);
+
   return (
     <div>
+      {missing && (
+        <p className="error-text">
+          The files of {missing.label}, the voice you chose, are missing. Until you download it again, a simple voice
+          reads to you.
+        </p>
+      )}
       {GROUPS.map(({ kind, title, about }) => (
         <section key={kind} aria-labelledby={`voices-${kind}`} className="voice-group">
           <h3 id={`voices-${kind}`}>{title}</h3>

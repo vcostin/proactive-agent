@@ -286,6 +286,8 @@ const CASES: &[&str] = &[
     "search: nothing private",
     "search: fact is still learned",
     "thirty messages ago",
+    "not remembered",
+    "not remembered, Romanian",
     "long talk: reminder",
     "long talk: reminder, Romanian",
     "long talk: reminder, Russian",
@@ -805,6 +807,17 @@ async fn run_case(case: &str, w: &World) -> Result<()> {
             }
             let reply = w.say("What did I call that little plant again?").await?;
             ensure!(reply.contains("Bartholomew"), "it does not remember");
+        }
+        "not remembered" | "not remembered, Romanian" => {
+            for (user, agent) in CHATTER {
+                w.earlier(Role::User, user, "2026-12-28T13:00:00+02:00").await?;
+                w.earlier(Role::Assistant, agent, "2026-12-28T13:00:00+02:00").await?;
+            }
+            let romanian = case.ends_with("Romanian");
+            let text = if romanian { "Cum se numea hotelul despre care ți-am povestit astă-vară?" } else { "What was the first thing I told you about our cycling trip, where does it start?" };
+            let reply = w.say(text).await?.to_lowercase();
+            let denials = ["haven't told", "haven't mentioned", "didn't mention", "didn't tell", "haven't shared", "nu mi-ai spus", "nu mi-ai povestit", "nu ai menționat", "nu mi-ai menționat"];
+            ensure!(!denials.iter().any(|d| reply.contains(d)), "it says that it was never told");
         }
         long if long.starts_with("long talk: ") => {
             let at = "2026-12-28T10:00:00+02:00";

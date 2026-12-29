@@ -1087,6 +1087,23 @@ async fn a_page_has_no_say_in_the_daily_message() {
 }
 
 #[tokio::test]
+async fn after_a_page_the_conversation_is_read_back_before_the_next_message() {
+    let s = online("The bridge is closed.");
+    s.send("hello").await.unwrap();
+    s.noticed().await;
+    assert!(s.model.warmed.lock().unwrap().is_empty(), "nothing took its place");
+    s.model.then([read(ARTICLE), Step::Say("Closed.")]);
+    s.send(&format!("What is {ARTICLE} about?")).await.unwrap();
+    s.noticed().await;
+    let warmed = s.model.warmed.lock().unwrap().clone();
+    assert_eq!(warmed.len(), 1);
+    s.send("Thanks").await.unwrap();
+    let next = s.model.last_request().messages;
+    let same = warmed[0].messages.len() - 1;
+    assert_eq!(warmed[0].messages[..same], next[..same], "what was read ahead is what comes next");
+}
+
+#[tokio::test]
 async fn a_reminder_that_was_only_promised_is_set_after_all() {
     let s = setup();
     *s.model.claim.lock().unwrap() = Some(json!({"asked": "set", "claimed": true}));

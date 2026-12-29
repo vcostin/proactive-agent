@@ -114,7 +114,8 @@ pub fn explain_failure(dir: &Path, pins: &[Pin], error: anyhow::Error) -> anyhow
         }
     }
     if damaged {
-        return error.context("The files of this voice are damaged. Download it again in Settings");
+        eprintln!("[SPEECH] damaged voice files: {error:#}");
+        return anyhow::anyhow!("The files of this voice are damaged. Download it again in Settings.");
     }
     error
 }

@@ -6,6 +6,8 @@
 //! on a Radeon with 16 GB, Gemma 4 12B: about 1,100 tokens per second), and then none for
 //! dozens of messages. Giving up less would make that read longer and more frequent.
 
+use std::sync::atomic::Ordering;
+
 use anyhow::Result;
 
 use super::adapter::{ChatRequest, ToolSpec};
@@ -86,6 +88,7 @@ impl Agent {
 
     /// If the next message would not fit any more, give up the older half now and let the model
     /// read the rest, while the user reads the answer. Otherwise they would wait for it later.
+    /// The same when something else took the place of the conversation in the model server.
     pub(super) async fn make_room_ahead(&self, epoch: u64) -> Result<()> {
         if lock(&self.window_start).is_none() {
             return Ok(()); // The conversation has only just begun.
@@ -95,7 +98,7 @@ impl Agent {
             let (system, tools) = (prompt::system(cfg.persona(), &cfg.agent_name, &cfg.internet), tools::specs(&cfg.internet));
             let room = room(&system, &tools, NEXT_MESSAGE, limits, &*self.server).await;
             let stretch = self.stretch(room, limits).await?;
-            if !stretch.moved || stretch.turns.is_empty() {
+            if stretch.turns.is_empty() || !(stretch.moved || self.displaced.load(Ordering::SeqCst)) {
                 return Ok(());
             }
             *lock(&self.window_start) = stretch.turns.first().map(|t| t.id.clone());
@@ -110,7 +113,9 @@ impl Agent {
                 max_tokens: Some(1),
                 ..Default::default()
             };
-            self.model.chat(request, &mut |_| {}).await.map(|_| ())
+            self.model.chat(request, &mut |_| {}).await?;
+            self.displaced.store(false, Ordering::SeqCst);
+            Ok(())
         };
         self.unless_needed(work).await.map(|_| ())
     }

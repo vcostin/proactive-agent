@@ -121,6 +121,9 @@ pub struct Agent {
     last_context: Mutex<Option<AssembledContext>>,
     /// Text from the internet was in the latest prompt, so what came of it can repeat it.
     exposed: AtomicBool,
+    /// The model server last read something else than the conversation, so it would have to read
+    /// all of that again for the next message.
+    displaced: AtomicBool,
 }
 
 impl Agent {
@@ -149,6 +152,7 @@ impl Agent {
             window_start: Default::default(),
             last_context: Default::default(),
             exposed: Default::default(),
+            displaced: Default::default(),
         }
     }
 
@@ -322,6 +326,7 @@ impl Agent {
         let (mut exchange, prompt) = Exchange::new(parts, limits, &*self.server, &*self.tools.clock).await?;
         *lock(&self.window_start) = prompt.oldest_turn;
         *lock(&self.last_context) = Some(prompt.inspect);
+        self.displaced.store(false, Ordering::SeqCst);
 
         let mut done: Vec<ToolRun> = Vec::new();
         let online = cfg.internet.read_links || cfg.internet.search;
@@ -420,10 +425,11 @@ impl Agent {
             return Ok(None);
         }
         let answered = [Message::new("assistant", reply.text())];
+        let apart = lookup.exposed();
         // What the user has planned is for the user to say, not for a page.
         let messages = if !cfg.proactivity.check_ins {
             None
-        } else if lookup.exposed() {
+        } else if apart {
             let mut parts = lookup::without_web(exchange.parts().clone(), &steps);
             // This prompt has little in common with the one in the cache, so it is kept short.
             // What the user plans is in the last messages.
@@ -440,7 +446,7 @@ impl Agent {
         };
         Ok(Some(Answered {
             unproven: Unproven { messages: [exchange.messages(), answered.to_vec()].concat(), lookup },
-            ahead: messages.map(|messages| LookAhead { input: input.into(), messages, language: prompt::language_of(input) }),
+            ahead: messages.map(|messages| LookAhead { input: input.into(), messages, apart, language: prompt::language_of(input) }),
         }))
     }
 
@@ -595,6 +601,8 @@ struct Unproven {
 struct LookAhead {
     input: String,
     messages: Vec<Message>,
+    /// They are not a continuation of the conversation.
+    apart: bool,
     language: Option<&'static str>,
 }
 
