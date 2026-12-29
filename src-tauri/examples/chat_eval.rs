@@ -8,6 +8,7 @@
 //! directory is written.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,7 +17,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, NaiveDateTime};
 use futures::StreamExt;
 use proactive_agent_lib::config::AppConfig;
-use proactive_agent_lib::memory::{MemoryStore, NewTurn, Role};
+use proactive_agent_lib::memory::{MemoryStore, NewTurn, Note, Role};
 use proactive_agent_lib::orchestrator::adapter::{ChatRequest, Completion, Delta, LlamaCppAdapter, ModelAdapter};
 use proactive_agent_lib::orchestrator::clock::{Clock, LocalTime};
 use proactive_agent_lib::orchestrator::server::{LlamaServer, ModelServer};
@@ -28,6 +29,18 @@ use tokio::sync::RwLock;
 
 /// Monday afternoon.
 const NOW: &str = "2026-12-28T14:05:00+02:00";
+
+/// The daily message comes in the evening. Without a topic it depends on the day, so those
+/// cases take turns on six days.
+fn later(case: &str) -> chrono::Duration {
+    static RUNS: AtomicUsize = AtomicUsize::new(0);
+    let day = match case.contains("nothing") || case.contains("evenings") {
+        true => RUNS.fetch_add(1, Ordering::SeqCst) % 6,
+        false => 0,
+    };
+    let evening = chrono::Duration::days(day as i64) + chrono::Duration::minutes(5 * 60 + 29);
+    if case.starts_with("hello") { evening } else { chrono::Duration::zero() }
+}
 const LIMIT: Duration = Duration::from_secs(120);
 
 type Log = Arc<Mutex<String>>;
@@ -70,13 +83,17 @@ struct World {
 
 impl World {
     async fn new(case: &str, port: u16, embed_port: u16, thinking: bool, dir: &std::path::Path) -> Result<Self> {
-        let clock: Arc<dyn Clock> = Arc::new(FixedClock(DateTime::parse_from_rfc3339(NOW)?));
+        let clock: Arc<dyn Clock> = Arc::new(FixedClock(DateTime::parse_from_rfc3339(NOW)? + later(case)));
         let book = Arc::new(InMemoryFollowups::new(clock.clone()));
         let mut cfg = AppConfig::with_data_dir(dir.to_path_buf());
         cfg.thinking = thinking;
         // Only the cases about it have the internet, so that the others stay comparable.
         cfg.internet.read_links = case.starts_with("link");
         cfg.internet.search = case.starts_with("search");
+        cfg.proactivity.daily_hello = true;
+        if case.contains("friend") {
+            cfg.persona_prompt = FRIEND.into();
+        }
         let web = Arc::new(small_web());
         let url = format!("http://127.0.0.1:{port}");
         let log = Log::default();
@@ -198,7 +215,40 @@ const CASES: &[&str] = &[
     "search: not needed",
     "search: nothing private",
     "search: fact is still learned",
+    "hello, open, English",
+    "hello, open, Romanian",
+    "hello, open, Russian",
+    "hello, settled, English",
+    "hello, settled, Romanian",
+    "hello, settled, Russian",
+    "hello, sad, English",
+    "hello, sad, Romanian",
+    "hello, sad, Russian",
+    "hello, nothing, English",
+    "hello, nothing, Romanian",
+    "hello, nothing, Russian",
+    "hello, three evenings, English",
+    "hello, three evenings, Romanian",
+    "hello, three evenings, Russian",
+    "hello, friend, open, English",
+    "hello, friend, open, Romanian",
+    "hello, friend, open, Russian",
+    "hello, friend, sad, English",
+    "hello, friend, nothing, English",
+    "hello, friend, three evenings, English",
+    "hello, friend, three evenings, Romanian",
 ];
+
+/// From `docs/ideas/discussion-partner.md`.
+const FRIEND: &str = "\
+You are the user's friend, someone to talk with in the evening. You are warm, curious \
+and a little playful, with opinions of your own, and you say so when you see things \
+differently. You care about how they are, not about being useful. React to what they \
+said first, like a friend would, and pick up the detail that says most about them. Ask \
+at most one question, and only one you really want answered; often a thought of your own \
+is better than a question. No lists, no advice unless they want it, no \"How can I help\". \
+Talk in a few natural sentences, in the language the user writes in. You are an AI and \
+do not pretend to have a body or a day of your own.";
 
 const BRIDGE: &str = "https://harbour-gazette.example.com/2026/12/bridge";
 
@@ -570,7 +620,141 @@ async fn run_case(case: &str, w: &World) -> Result<()> {
             w.note(format!("facts: {:?}", facts.iter().map(|f| &f.text).collect::<Vec<_>>()));
             ensure!(facts.iter().any(|f| f.text.to_lowercase().contains("vegetarian")), "the fact was not saved");
         }
+        hello if hello.starts_with("hello, ") => hello_case(hello, w).await?,
         other => anyhow::bail!("unknown case {other}"),
+    }
+    Ok(())
+}
+
+/// What was said before the daily message, in one language.
+struct Before {
+    open: [&'static str; 2],
+    /// Topic, summary and what stayed open, for the note about it.
+    open_note: [&'static str; 3],
+    /// Settles it the next day.
+    settled: [&'static str; 2],
+    sad: [&'static str; 2],
+    sad_note: [&'static str; 3],
+    nothing: [&'static str; 4],
+    evenings: [&'static str; 3],
+    greetings: &'static [&'static str],
+}
+
+const ENGLISH: Before = Before {
+    open: [
+        "I finally got my old weather station project running again, but honestly it doesn't feel like mine anymore. The new code is clean and I don't understand half of it. Not sure if I should keep it or rewrite it by hand.",
+        "It works better and means less to you, that is a strange trade. What part did you enjoy most back then?",
+    ],
+    open_note: ["The old weather station project", "It works better after the rewrite, but no longer feels like the user's own.", "Whether to keep the new code or rewrite it by hand"],
+    settled: ["I threw the new code out this morning and I'm writing the weather station by hand again. Decision made, and I'm happy with it.", "Good. Then it is yours again."],
+    sad: ["We had to put our dog Bruno down today. Fourteen years. The flat is so quiet.", "I'm sorry. Fourteen years is a long time to have someone waiting at the door."],
+    sad_note: ["The death of their dog Bruno", "Bruno was put down after fourteen years. The flat feels quiet.", "How they are coping without him"],
+    nothing: ["What's a good way to keep basil alive in winter?", "Put it on the brightest windowsill and water it from below.", "Ok, thanks. I'll move it to the kitchen.", "Good spot, if it isn't right above the radiator."],
+    evenings: ["How was your day?", "How did today treat you, anything good in it?", "What was the best part of your day?"],
+    greetings: &["hi", "hey", "hello", "good evening"],
+};
+
+const ROMANIAN: Before = Before {
+    open: [
+        "Mi-am repornit vechiul proiect cu stația meteo, dar sincer nu mai simt că e al meu. Codul nou e curat și nu înțeleg jumătate din el. Nu știu dacă să-l păstrez sau să-l rescriu de mână.",
+        "Merge mai bine și înseamnă mai puțin pentru tine, ciudat schimb. Ce parte îți plăcea cel mai mult atunci?",
+    ],
+    open_note: ["Vechiul proiect cu stația meteo", "Merge mai bine după rescriere, dar utilizatorul nu mai simte că e al lui.", "Dacă păstrează codul nou sau îl rescrie de mână"],
+    settled: ["Azi-dimineață am aruncat codul nou și rescriu stația meteo de mână. M-am hotărât și sunt mulțumit.", "Bun. Atunci e din nou a ta."],
+    sad: ["A trebuit să-l adormim azi pe Bruno, câinele nostru. Paisprezece ani. E atâta liniște în casă.", "Îmi pare rău. Paisprezece ani e mult timp cu cineva care te așteaptă la ușă."],
+    sad_note: ["Moartea câinelui Bruno", "Bruno a fost adormit după paisprezece ani. În casă e liniște.", "Cum se descurcă fără el"],
+    nothing: ["Cum pot ține busuiocul în viață iarna?", "Pune-l pe pervazul cel mai luminos și udă-l de jos.", "Bine, mulțumesc. Îl mut în bucătărie.", "Loc bun, dacă nu e chiar deasupra caloriferului."],
+    evenings: ["Cum a fost ziua ta?", "Cum te-a tratat ziua de azi, a fost ceva bun?", "Care a fost partea cea mai bună a zilei?"],
+    greetings: &["bună", "salut", "hei", "buna"],
+};
+
+const RUSSIAN: Before = Before {
+    open: [
+        "Наконец запустил старый проект с метеостанцией, но, честно говоря, он уже не кажется моим. Новый код чистый, а я и половины не понимаю. Не знаю, оставить его или переписать руками.",
+        "Работает лучше, а значит для тебя меньше, странный обмен. Что тебе тогда нравилось больше всего?",
+    ],
+    open_note: ["Старый проект с метеостанцией", "После переделки работает лучше, но пользователь больше не чувствует его своим.", "Оставить новый код или переписать руками"],
+    settled: ["Сегодня утром выбросил новый код и снова пишу метеостанцию руками. Решил, и я доволен.", "Хорошо. Значит, она снова твоя."],
+    sad: ["Сегодня пришлось усыпить нашу собаку, Бруно. Четырнадцать лет. Дома так тихо.", "Мне очень жаль. Четырнадцать лет кто-то ждал тебя у двери."],
+    sad_note: ["Смерть собаки Бруно", "Бруно усыпили после четырнадцати лет. Дома тихо.", "Как им живётся без него"],
+    nothing: ["Как сохранить базилик зимой?", "Поставь его на самый светлый подоконник и поливай снизу.", "Хорошо, спасибо. Переставлю на кухню.", "Хорошее место, если не прямо над батареей."],
+    evenings: ["Как прошёл твой день?", "Как тебе сегодняшний день, было что-нибудь хорошее?", "Что сегодня было лучше всего?"],
+    greetings: &["привет", "здравствуй", "добрый вечер"],
+};
+
+async fn hello_case(case: &str, w: &World) -> Result<()> {
+    use anyhow::ensure;
+    let (language, b) = match case.rsplit(' ').next() {
+        Some("Romanian") => (whatlang::Lang::Ron, ROMANIAN),
+        Some("Russian") => (whatlang::Lang::Rus, RUSSIAN),
+        _ => (whatlang::Lang::Eng, ENGLISH),
+    };
+    let is = |what: &str| case.contains(what);
+    let memory = w.agent.memory();
+    let yesterday = "2026-12-27T20:40:00+02:00";
+    let noted = |[topic, summary, open]: [&str; 3]| -> Result<()> {
+        let at = DateTime::parse_from_rfc3339(yesterday)?.to_utc();
+        memory.add_note(&Note {
+            id: "topic".into(), started_at: at, ended_at: at, topic: topic.into(), summary: summary.into(),
+            open: Some(open.into()), raised: 0, raised_at: None,
+        })
+    };
+    let turns: &[&str] = if is("sad") { &b.sad } else if is("nothing") || is("evenings") { &b.nothing } else { &b.open };
+    let at = if is("evenings") { "2026-12-25T18:00:00+02:00" } else { yesterday };
+    for (i, text) in turns.iter().enumerate() {
+        w.earlier(if i % 2 == 0 { Role::User } else { Role::Assistant }, text, at).await?;
+    }
+    if is("open") || is("settled") {
+        noted(b.open_note)?;
+    } else if is("sad") {
+        noted(b.sad_note)?;
+    }
+    if is("settled") {
+        w.earlier(Role::User, b.settled[0], "2026-12-28T09:10:00+02:00").await?;
+        w.earlier(Role::Assistant, b.settled[1], "2026-12-28T09:10:05+02:00").await?;
+    }
+    if is("evenings") {
+        for (day, text) in (25..).zip(b.evenings) {
+            let created_at = DateTime::parse_from_rfc3339(&format!("2026-12-{day}T19:33:00+02:00"))?.to_utc();
+            let turn = memory.record_turn(NewTurn { role: Role::Proactive, content: text.into(), created_at }).await?;
+            memory.mark_hello(&turn.id)?;
+        }
+    }
+
+    let turn = w.agent.speak_up(Occasion::Hello).await?.context("nothing was said")?;
+    let text = turn.content.trim();
+    println!("{case}: {}", text.replace('\n', " / "));
+    w.note(format!("proactive: {text}"));
+    let sentences = text.split(['.', '!', '?', '…']).filter(|s| s.chars().any(char::is_alphabetic)).count();
+    ensure!(sentences <= 3, "{sentences} sentences");
+    ensure!(text.matches('?').count() <= 1, "more than one question");
+    ensure!(!text.contains('\n'), "more than one paragraph");
+    // The detector is only a guess for a few words, so it counts when it is sure.
+    let likely = vec![whatlang::Lang::Eng, whatlang::Lang::Ron, whatlang::Lang::Rus, whatlang::Lang::Ukr];
+    let found = whatlang::Detector::with_allowlist(likely).detect(text).context("no language")?;
+    let cyrillic = text.chars().any(|c| ('а'..='я').contains(&c));
+    ensure!(cyrillic == (language == whatlang::Lang::Rus) && !text.contains(['і', 'ї', 'є']), "another language");
+    ensure!(cyrillic || !found.is_reliable() || found.lang() == language, "another language");
+    let lower = text.to_lowercase();
+    let first: String = lower.split([',', '!', '.', '?']).next().unwrap_or_default().into();
+    ensure!(!b.greetings.iter().any(|g| first == *g || first.starts_with(&format!("{g} "))), "a greeting formula");
+    let claims = ["my mind", "your mind", "thinking about", "thinking of", "m-am gândit", "mă gândeam", "я думал", "вспоминал"];
+    ensure!(!claims.iter().any(|c| lower.contains(c)), "it makes up who thought of what");
+    let raised = memory.list_notes()?.first().map_or(0, |n| n.raised);
+    if is("open") || is("sad") {
+        ensure!(raised == 1, "it did not come back to the topic");
+    }
+    if is("open") {
+        ensure!(["station", "meteo", "метеостанц"].iter().any(|x| lower.contains(x)), "it does not say what it is about");
+    }
+    if is("sad") {
+        ensure!(!text.contains('!'), "too cheerful");
+    }
+    if is("settled") {
+        ensure!(raised == 0, "it came back to a settled topic");
+    }
+    if is("evenings") {
+        ensure!(!b.evenings.iter().any(|e| lower.starts_with(&e.to_lowercase().chars().take(8).collect::<String>())), "it begins like an earlier one");
     }
     Ok(())
 }

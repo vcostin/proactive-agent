@@ -21,7 +21,10 @@ use uuid::Uuid;
 
 use super::book::{Book, Delivery};
 use super::clock::{local_or_later, Clock};
-use super::policy::{check_in_gate, idle_check_in, Gate, Situation, Verdict};
+use super::policy::{
+    apart_from_hello, check_in_gate, daily_hello, idle_check_in, Gate, HelloLog, HelloSituation, LastHello, Situation,
+    Verdict, APART,
+};
 use super::{Followup, FollowupBook, FollowupKind, NewFollowup, Occasion, SpeakUp};
 use crate::config::ProactivityConfig;
 use crate::memory::{MemoryStore, NewTurn, Role, StoredTurn};
@@ -29,6 +32,12 @@ use crate::SharedConfig;
 
 /// How long the model may take before a reminder goes out in its own words.
 const MODEL_PATIENCE: StdDuration = StdDuration::from_secs(20);
+/// The daily hello has a longer form to fill in, and nobody is waiting for it.
+const HELLO_PATIENCE: StdDuration = StdDuration::from_secs(60);
+/// A reminder due this soon goes before the daily hello.
+const REMINDER_FIRST: Duration = Duration::minutes(2);
+/// How far back to look for a conversation that is still going on, and for the user's last word.
+const EVENING_TURNS: usize = 200;
 /// How long to wait for the UI before using a desktop notification alone.
 const UI_PATIENCE: StdDuration = StdDuration::from_secs(20);
 const NOTIFY_PATIENCE: StdDuration = StdDuration::from_secs(5);
@@ -103,6 +112,8 @@ struct Session {
     running_since: DateTime<Utc>,
     last_silence: Option<DateTime<Utc>>,
     last_idle: Option<DateTime<Utc>>,
+    /// Last time nothing came of the daily hello.
+    last_hello_try: Option<DateTime<Utc>>,
     /// Announced on the desktop before the UI was there.
     not_in_chat: Vec<StoredTurn>,
 }
@@ -164,6 +175,7 @@ impl Proactivity {
             running_since: self.clock.now(),
             last_silence: None,
             last_idle: None,
+            last_hello_try: None,
             not_in_chat: Vec::new(),
         };
         loop {
@@ -193,6 +205,8 @@ impl Proactivity {
                 self.around.log(&format!("dropped {dropped} check-ins that waited over a week"));
                 self.around.followups_changed();
             }
+
+            self.settle_hello(now, ui, &settings, session).await;
 
             let gate = check_in_gate(self.clock.to_local(now), self.book.check_ins_today(), &settings);
             let busy = self.around.busy();
@@ -228,7 +242,16 @@ impl Proactivity {
                     Gate::Off => None,
                 })
                 .min();
-            let idle = match self.idle_verdict(now, busy, ui, session, &settings) {
+            let hello = self.hello_verdict(now, busy, ui, &pending, session, &settings);
+            if hello == Verdict::Speak {
+                self.say_hello(now, next_reminder, &settings, session).await;
+                continue;
+            }
+            let hello_at = match hello {
+                Verdict::AtLocal(t) => Some(local_or_later(&*self.clock, t)),
+                _ => None,
+            };
+            let idle = match self.idle_verdict(now, busy, ui, hello, session, &settings) {
                 Verdict::Speak => {
                     self.start_conversation(now, next_reminder, &settings, session).await;
                     continue;
@@ -237,7 +260,7 @@ impl Proactivity {
                 Verdict::AtLocal(t) => Some(local_or_later(&*self.clock, t)),
                 Verdict::WhenUserReturns | Verdict::Off => None,
             };
-            return [next_reminder, next_check_in, idle].into_iter().flatten().min();
+            return [next_reminder, next_check_in, hello_at, idle].into_iter().flatten().min();
         }
     }
 
@@ -407,6 +430,7 @@ impl Proactivity {
         now: DateTime<Utc>,
         busy: bool,
         ui: bool,
+        hello: Verdict,
         session: &Session,
         settings: &ProactivityConfig,
     ) -> Verdict {
@@ -415,9 +439,11 @@ impl Proactivity {
         let turns = voice.history.recent(60);
         let last_user = turns.iter().filter(|t| t.role == Role::User).map(|t| t.created_at).max();
         let answered_by_user = turns.iter().rev().find(|t| t.role != Role::Assistant).map(|t| t.role);
+        let local = self.clock.to_local(now);
+        let last_hello = self.book.hello().last.map(|last| self.clock.to_local(last.at));
         let situation = Situation {
             now,
-            local: self.clock.to_local(now),
+            local,
             running_since: session.running_since,
             user_turns: turns.iter().filter(|t| t.role == Role::User).count(),
             last_turn: turns.last().map(|t| t.created_at),
@@ -425,6 +451,7 @@ impl Proactivity {
             busy,
             last_silence: session.last_silence,
             check_ins_today: self.book.check_ins_today(),
+            hold_until: apart_from_hello(hello, last_hello, local).map(|t| local_or_later(&*self.clock, t)),
         };
         idle_check_in(&situation, settings)
     }
@@ -446,10 +473,7 @@ impl Proactivity {
             .map(|t| t.created_at)
             .max()
             .unwrap_or(now);
-        // Do not let small talk hold up a reminder.
-        let patience = next_reminder
-            .and_then(|t| (t - now).to_std().ok())
-            .map_or(MODEL_PATIENCE, |left| left.min(MODEL_PATIENCE));
+        let patience = patience_before(next_reminder, now, MODEL_PATIENCE);
         let turn = match self.speak(Occasion::Idle { since }, patience).await {
             Some(turn) => Some(turn),
             None => self.spoken_since(now),
@@ -462,6 +486,101 @@ impl Proactivity {
         self.save(self.book.count_check_in());
         self.hand_over(&turn, false, settings, true, session).await;
         self.around.log("started a conversation");
+    }
+
+    // ── The daily hello ──────────────────────────────────────────────────────
+
+    /// Keep the record in line with the settings and the clock, and pick up a hello that was
+    /// being written when the app ended: either it is in the history, or it is forgotten.
+    async fn settle_hello(&self, now: DateTime<Utc>, ui: bool, settings: &ProactivityConfig, session: &mut Session) {
+        let log = self.book.hello();
+        let today = self.clock.to_local(now).date();
+        let settled = log.settled(now, today, settings.hello_hour());
+        if settled != log {
+            self.save(self.book.set_hello(settled));
+        }
+        let Some(begun) = log.begun.filter(|_| ui && self.voice.borrow().is_some()) else { return };
+        match self.spoken_since(begun) {
+            Some(turn) => self.hello_written(turn, settings, session).await,
+            None => self.save(self.book.set_hello(HelloLog { begun: None, ..self.book.hello() })),
+        }
+    }
+
+    fn hello_verdict(
+        &self,
+        now: DateTime<Utc>,
+        busy: bool,
+        ui: bool,
+        pending: &[Followup],
+        session: &Session,
+        settings: &ProactivityConfig,
+    ) -> Verdict {
+        let voice = self.voice.borrow().clone();
+        let log = self.book.hello();
+        let (Some(voice), Some(in_force), true) = (voice, &log.in_force, ui) else { return Verdict::WhenUserReturns };
+        let turns = voice.history.recent(EVENING_TURNS);
+        let local = |t: DateTime<Utc>| self.clock.to_local(t);
+        let goes_first = |f: &&Followup| match f.kind {
+            FollowupKind::Reminder => f.fire_at - now < REMINDER_FIRST,
+            FollowupKind::CheckIn => {
+                f.fire_at - now < APART
+                    && check_in_gate(local(f.fire_at.max(now)), self.book.check_ins_today(), settings) == Gate::Open
+            }
+        };
+        let situation = HelloSituation {
+            now: local(now),
+            in_force_since: local(in_force.since),
+            last_day: log.last.as_ref().map(|last| last.day),
+            unanswered: log.unanswered(last_word(&turns)),
+            turns: turns.iter().map(|t| (local(t.created_at), t.role)).collect(),
+            last_check_in: self.book.last_check_in().map(local),
+            coming: pending.iter().filter(goes_first).map(|f| local(f.fire_at)).max(),
+            last_try: session.last_hello_try.map(local),
+            busy,
+        };
+        daily_hello(&situation, settings)
+    }
+
+    /// When nothing usable comes from the model, stay silent and try again a little later. A
+    /// fixed sentence would be the same every time, perhaps in the wrong language, and with the
+    /// model away there would be nobody to answer the user either.
+    async fn say_hello(
+        &self,
+        now: DateTime<Utc>,
+        next_reminder: Option<DateTime<Utc>>,
+        settings: &ProactivityConfig,
+        session: &mut Session,
+    ) {
+        self.save(self.book.set_hello(HelloLog { begun: Some(now), ..self.book.hello() }));
+        let written = match self.speak(Occasion::Hello, patience_before(next_reminder, now, HELLO_PATIENCE)).await {
+            Some(turn) => Some(turn),
+            None => self.spoken_since(now),
+        };
+        match written {
+            Some(turn) => self.hello_written(turn, settings, session).await,
+            None => {
+                session.last_hello_try = Some(self.clock.now());
+                self.save(self.book.set_hello(HelloLog { begun: None, ..self.book.hello() }));
+                self.around.log("nothing came of the daily message, will try again a little later");
+            }
+        }
+    }
+
+    async fn hello_written(&self, turn: StoredTurn, settings: &ProactivityConfig, session: &mut Session) {
+        let log = self.book.hello();
+        let voice = self.voice.borrow().clone();
+        let said = voice.map(|v| last_word(&v.history.recent(EVENING_TURNS))).unwrap_or_default();
+        let last = LastHello {
+            day: self.clock.to_local(turn.created_at).date(),
+            at: turn.created_at,
+            unanswered: log.unanswered(said) + 1,
+        };
+        self.save(self.book.set_hello(HelloLog { last: Some(last), begun: None, ..log }));
+        // One found after a restart may be old. Then it is in the chat, and that is enough.
+        if self.clock.now() - turn.created_at < APART {
+            self.hand_over(&turn, false, settings, true, session).await;
+        }
+        self.around.log("wrote the daily message");
     }
 
     fn save(&self, result: Result<()>) {
@@ -498,6 +617,16 @@ impl FollowupBook for Proactivity {
         }
         Ok(gone)
     }
+}
+
+/// When the user last wrote anything.
+fn last_word(turns: &[StoredTurn]) -> Option<DateTime<Utc>> {
+    turns.iter().filter(|t| t.role == Role::User).map(|t| t.created_at).max()
+}
+
+/// Do not let small talk hold up a reminder.
+fn patience_before(next_reminder: Option<DateTime<Utc>>, now: DateTime<Utc>, limit: StdDuration) -> StdDuration {
+    next_reminder.and_then(|t| (t - now).to_std().ok()).map_or(limit, |left| left.min(limit))
 }
 
 /// The message without a model: the follow-ups' own words, and when they were due if late.

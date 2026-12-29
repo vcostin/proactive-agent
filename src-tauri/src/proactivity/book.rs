@@ -14,6 +14,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::clock::{now_line, resolve, Clock};
+use super::policy::HelloLog;
 use super::{Followup, FollowupKind, NewFollowup};
 use crate::memory::StoredTurn;
 
@@ -45,6 +46,8 @@ struct Data {
     pending: Vec<Followup>,
     delivery: Option<Delivery>,
     check_ins: DayCount,
+    last_check_in: Option<DateTime<Utc>>,
+    hello: HelloLog,
     background_notice_shown: bool,
 }
 
@@ -215,20 +218,36 @@ impl Book {
 
     /// The message reached the user: forget its follow-ups.
     pub fn finish(&self, counts_as_check_in: bool) -> Result<()> {
-        let today = self.today();
+        let (now, today) = (self.clock.now(), self.today());
         self.change_anyway(|d| {
             let done = d.in_delivery();
             d.pending.retain(|f| !done.contains(&f.id));
             d.delivery = None;
             if counts_as_check_in {
                 d.check_ins.add(today);
+                d.last_check_in = Some(now);
             }
         })
     }
 
     pub fn count_check_in(&self) -> Result<()> {
-        let today = self.today();
-        self.change_anyway(|d| d.check_ins.add(today))
+        let (now, today) = (self.clock.now(), self.today());
+        self.change_anyway(|d| {
+            d.check_ins.add(today);
+            d.last_check_in = Some(now);
+        })
+    }
+
+    pub fn last_check_in(&self) -> Option<DateTime<Utc>> {
+        self.state().data.last_check_in
+    }
+
+    pub fn hello(&self) -> HelloLog {
+        self.state().data.hello.clone()
+    }
+
+    pub fn set_hello(&self, log: HelloLog) -> Result<()> {
+        self.change_anyway(|d| d.hello = log)
     }
 
     pub fn check_ins_today(&self) -> u32 {
@@ -370,6 +389,9 @@ fn read_data(bytes: &[u8], now: DateTime<Utc>) -> (Data, Option<String>) {
     let mut field = |name: &str| file.remove(name).unwrap_or_default();
     data.delivery = serde_json::from_value(field("delivery")).unwrap_or_default();
     data.check_ins = serde_json::from_value(field("check_ins")).unwrap_or_default();
+    // Not there in files from before the daily hello.
+    data.last_check_in = serde_json::from_value(field("last_check_in")).unwrap_or_default();
+    data.hello = serde_json::from_value(field("hello")).unwrap_or_default();
     data.background_notice_shown = field("background_notice_shown").as_bool().unwrap_or(false);
     (data, trouble)
 }
@@ -521,6 +543,34 @@ pub mod tests {
         assert_eq!((got[0].id.as_str(), got[0].reason.as_str()), ("a1", "follow_up"));
         assert_eq!(got[0].kind, Reminder);
         assert!(dir.set_aside().is_empty());
+    }
+
+    #[tokio::test]
+    async fn files_of_the_version_before_the_daily_hello_go_both_ways() {
+        use super::super::policy::{InForce, LastHello};
+        let dir = TempDir::new();
+        let before = r#"{"pending":[],"delivery":null,"check_ins":{"day":"2026-12-28","count":2},"background_notice_shown":true}"#;
+        std::fs::write(dir.queue(), before).unwrap();
+        let book = open(&dir);
+        assert_eq!((book.check_ins_today(), book.hello(), book.last_check_in()), (2, HelloLog::default(), None));
+
+        let now = clock().now();
+        let log = HelloLog {
+            in_force: Some(InForce { hour: "19:30:00".parse().unwrap(), since: now }),
+            last: Some(LastHello { day: now.date_naive(), at: now, unanswered: 3 }),
+            begun: Some(now),
+        };
+        book.set_hello(log.clone()).unwrap();
+        book.count_check_in().unwrap();
+        assert_eq!((open(&dir).hello(), open(&dir).last_check_in()), (log, book.last_check_in()));
+        // That version reads these four by name and leaves the others alone.
+        let written: Value = serde_json::from_slice(&std::fs::read(dir.queue()).unwrap()).unwrap();
+        assert_eq!(written["check_ins"], serde_json::json!({"day": "2026-12-28", "count": 3}));
+        assert!(written["pending"].is_array() && written["delivery"].is_null() && written["background_notice_shown"] == true);
+
+        // Unreadable, it costs nothing else.
+        std::fs::write(dir.queue(), r#"{"pending":[],"hello":{"last":5},"check_ins":{"day":"2026-12-28","count":1}}"#).unwrap();
+        assert_eq!((open(&dir).hello(), open(&dir).check_ins_today()), (HelloLog::default(), 1));
     }
 
     #[tokio::test]

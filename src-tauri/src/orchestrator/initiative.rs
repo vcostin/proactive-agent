@@ -20,9 +20,9 @@ use tokio::time::Instant;
 
 use super::adapter::{ChatRequest, GenParams, Message, ToolSpec};
 use super::clock::LocalTime;
-use super::prompt::{self, Ahead, IdleVerdict};
-use super::{tools, Agent, Answered};
-use crate::memory::{Role, StoredTurn};
+use super::prompt::{self, Ahead, HelloDraft, IdleVerdict};
+use super::{context, lookup, tools, Agent, Answered};
+use crate::memory::{Note, Role, StoredTurn};
 use crate::proactivity::{verbatim, Followup, FollowupKind, NewFollowup, Occasion, SpeakUp, When};
 
 /// A reminder may wait this long for a reply in progress and for the model to word it.
@@ -36,6 +36,16 @@ const AFTER_EVENT: chrono::Duration = chrono::Duration::hours(1);
 /// Two check-ins closer together than this are most likely about the same thing.
 const SAME_CHECK_IN: chrono::Duration = chrono::Duration::hours(3);
 
+/// The agent comes back to an open topic this often on its own, and not again within some days.
+const MAX_RAISED: u32 = 2;
+const LET_REST: chrono::Duration = chrono::Duration::days(4);
+/// A topic from just now is still being talked about, and an old one has settled itself.
+const TOPIC_AGE: std::ops::Range<chrono::Duration> = chrono::Duration::hours(3)..chrono::Duration::days(30);
+const MAX_TOPICS: usize = 5;
+const HELLO_ATTEMPTS: usize = 3;
+/// Earlier hellos shown to the model, so that it writes something else.
+const EARLIER_HELLOS: usize = 7;
+
 #[async_trait]
 impl SpeakUp for Agent {
     async fn speak_up(&self, occasion: Occasion) -> Result<Option<StoredTurn>> {
@@ -43,6 +53,7 @@ impl SpeakUp for Agent {
             Occasion::Due(items) if items.is_empty() => Ok(None),
             Occasion::Due(items) => Ok(Some(self.deliver(&items).await)),
             Occasion::Idle { since } => self.consider_speaking(since).await,
+            Occasion::Hello => self.say_hello().await,
         }
     }
 }
@@ -104,6 +115,70 @@ impl Agent {
             return Ok(None);
         }
         Ok(Some(self.save(Role::Proactive, text.to_string(), self.tools.clock.now()).await))
+    }
+
+    /// The daily message. `None` if nothing usable came of it; the engine then asks again.
+    async fn say_hello(&self) -> Result<Option<StoredTurn>> {
+        let epoch = self.epoch.load(Ordering::SeqCst);
+        if self.memory().turn_count()? == 0 {
+            return Ok(None);
+        }
+        let Some((_turn, (text, topic))) = self.unless_needed(self.compose_hello()).await? else { return Ok(None) };
+        let wanted = self.config.read().await.proactivity.hello_hour().is_some();
+        if !wanted || self.check_epoch(epoch).is_err() {
+            return Ok(None);
+        }
+        let turn = self.save(Role::Proactive, text, self.tools.clock.now()).await;
+        let marked = self.memory().mark_hello(&turn.id);
+        let raised = topic.map_or(Ok(()), |note| self.memory().mark_raised(&note.id, turn.created_at));
+        if let Err(e) = marked.and(raised) {
+            eprintln!("[MEMORY] could not note what the daily message was about: {e:#}");
+        }
+        Ok(Some(turn))
+    }
+
+    /// The text, and the topic it comes back to.
+    async fn compose_hello(&self) -> Result<(String, Option<Note>)> {
+        self.server.wait_ready(&|| {}).await?;
+        let clock = &*self.tools.clock;
+        let now = clock.now();
+        let open: Vec<Note> = self.memory().list_notes()?.into_iter().filter(|n| n.open.is_some()).collect();
+        let (mut topics, resting): (Vec<Note>, Vec<Note>) = open
+            .into_iter()
+            .filter(|n| TOPIC_AGE.contains(&(now - n.ended_at)))
+            .partition(|n| n.raised < MAX_RAISED && n.raised_at.is_none_or(|t| now - t > LET_REST));
+        topics.truncate(MAX_TOPICS);
+        let earlier = self.memory().hellos(EARLIER_HELLOS)?;
+        let language = self.language_last_used();
+
+        // Try again when the model picks a topic that is no longer open, or repeats itself.
+        for attempt in 0..HELLO_ATTEMPTS {
+            let request = prompt::hello_request(&topics, &resting, &earlier, attempt, clock, language);
+            let schema = prompt::hello_schema(topics.len());
+            let draft: HelloDraft = self.fill_in(self.hello_prompt(&request).await?, schema).await?;
+            let chosen = draft.topic(topics.len());
+            if let Some(closed) = chosen.filter(|i| draft.closed.contains(&(i + 1))) {
+                topics.remove(closed);
+            } else if let Some(text) = draft.message(&earlier, language.is_some()) {
+                return Ok((text, chosen.map(|i| topics.swap_remove(i))));
+            }
+        }
+        anyhow::bail!("the model wrote nothing that could be used")
+    }
+
+    /// The conversation without what came from the internet, so that a page has no say in what
+    /// the agent writes on its own.
+    async fn hello_prompt(&self, request: &str) -> Result<Vec<Message>> {
+        let (cfg, limits) = self.settings().await;
+        let parts = self.parts_for(request, None, true, &cfg).await?;
+        let parts = lookup::without_web(parts, &self.web_steps());
+        Ok(context::fit(parts, limits, &*self.server, &*self.tools.clock).await?.messages)
+    }
+
+    /// The language of the user's latest message that makes it clear.
+    fn language_last_used(&self) -> Option<&'static str> {
+        let recent = self.memory().recent_turns(60).unwrap_or_default();
+        recent.iter().rev().filter(|t| t.role == Role::User).find_map(|t| prompt::language_of(&t.content))
     }
 
     /// After a reply that used no follow-up tool: if the user mentioned an event ahead of them,

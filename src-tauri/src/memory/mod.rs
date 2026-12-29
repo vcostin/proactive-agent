@@ -6,6 +6,7 @@
 mod distill;
 pub mod embedding;
 mod import;
+mod hellos;
 mod notes;
 mod recall;
 mod schema;
