@@ -119,7 +119,7 @@ export function InternetSection() {
               Search the web
               <span className="muted small block">
                 The assistant writes the search words, and they are sent to the service you choose.
-                You see every search in the chat.
+                The first pages found are opened. You see all of it in the chat.
               </span>
             </span>
           </label>

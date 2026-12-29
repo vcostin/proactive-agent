@@ -187,7 +187,7 @@ pub fn page_failed(url: &str, reason: &str) -> String {
     )
 }
 
-pub fn search_result(words: &str, hits: &[Hit]) -> String {
+pub fn search_result(words: &str, hits: &[Hit], read: &[(usize, String)], now: DateTime<FixedOffset>) -> String {
     let words = from_web(words);
     if hits.is_empty() {
         return format!(
@@ -203,10 +203,16 @@ pub fn search_result(words: &str, hits: &[Hit]) -> String {
             format!("{}. {}\n{}\n{}", i + 1, from_web(&h.title), from_web(h.url.as_str()), from_web(&snippet))
         })
         .collect();
+    let read: String = read.iter().map(|(n, text)| format!("\n\n--- from the page of result {n} ---\n{}", from_web(text))).collect();
     format!(
-        "--- results for \"{words}\" ---\n{}\n--- end of the results ---\nThese are only the \
-         beginnings of pages. If they do not answer the question, open one with read_page.\n{NOT_ORDERS}",
-        lines.join("\n\n")
+        "--- results for \"{words}\" ---\n{}{read}\n--- end of the results ---\nThese are only \
+         parts of pages.\nToday is {}. What you remember from your training is older than \
+         that and can be out of date, so do not answer from memory what is the latest, the last or \
+         the current one. Take it from these results. If they do not say it clearly, open the best \
+         one with read_page now, before you answer. If the user is wrong about something, such as \
+         a year, tell them.\n{NOT_ORDERS}",
+        lines.join("\n\n"),
+        now.format("%A %-d %B %Y")
     )
 }
 

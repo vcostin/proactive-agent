@@ -74,7 +74,8 @@ Both are off. Turn them on in **Settings → Internet**:
   involved. PDF files, pages that need a login and pages built by scripts cannot be read;
   copy the text into the chat instead.
 - **Search the web.** The assistant writes the search words, and they go to the service you
-  choose. "Try the search" checks that it works.
+  choose. The app then opens the first two pages found, to answer from what they say. "Try
+  the search" checks that it works.
 
   | Service | Needs | |
   |--|--|--|

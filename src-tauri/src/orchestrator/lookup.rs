@@ -21,7 +21,7 @@ use super::reply::Reply;
 use super::{lock, tools, Agent};
 use crate::config::InternetConfig;
 use crate::memory::{closing_question, cut_point, Role, StoredTurn};
-use crate::web::{address, Found, Page, StepKind, StepStatus, WebStep};
+use crate::web::{address, Found, Hit, Page, StepKind, StepStatus, WebStep};
 
 const MAX_PAGES: usize = 4;
 const MAX_SEARCHES: usize = 3;
@@ -30,6 +30,11 @@ const MAX_QUERY_CHARS: usize = 200;
 const MAX_PART: usize = 8000;
 /// Less than this of a page is not worth showing.
 const MIN_PART: usize = 200;
+/// Results of a search that are opened right away, and tokens of each at most.
+const OPENED: usize = 2;
+const MAX_OPENED: usize = 1500;
+/// Not worth waiting longer for, because there are other results.
+const OPEN_LIMIT: Duration = Duration::from_secs(6);
 /// Beyond this a page is not looked at. Books on one page exist.
 const MAX_PAGE_CHARS: usize = 600_000;
 /// Pages of earlier replies the model is reminded of.
@@ -170,6 +175,7 @@ impl RecentPages {
 
     fn put(&self, url: &Url, page: Page) {
         let mut pages = lock(&self.0);
+        pages.retain(|(key, ..)| *key != address::key(url));
         if pages.len() == Self::KEEP {
             pages.remove(0);
         }
@@ -283,7 +289,7 @@ impl Agent {
         };
         let Some((shown, view)) = view else {
             let count = if parts.len() == 1 { "1 part".into() } else { format!("{} parts", parts.len()) };
-            reply.web_ends(n, step.clone().failed(&format!("The page has only {count}.")));
+            reply.web_ends(n, step.clone().failed(format!("The page has only {count}.")));
             return Err(format!("the page has only {count}."));
         };
         let size = context::tokens(&*self.server, &shown).await;
@@ -364,23 +370,69 @@ impl Agent {
                 return Ok(prompt::search_failed(&words, &reason));
             }
         };
-        let mut text = prompt::search_result(&words, &hits);
+        let results = hits.iter().map(|h| Found { title: h.title.clone(), url: h.url.to_string() }).collect();
+        reply.web_ends(n, WebStep { status: StepStatus::Done, results: Some(results), ..step.clone() });
+        lookup.links.extend(hits.iter().map(|h| h.url.clone()));
+
+        let mut read = self.open_first(&hits, &format!("{words} {}", lookup.input), exchange.window(), reply).await;
+        let mut text = prompt::search_result(&words, &hits, &read, now);
         let mut size = context::tokens(&*self.server, &text).await;
         let space = exchange.make_room(size, &*self.server, &*self.tools.clock).await;
         while size > space && !hits.is_empty() {
-            hits.pop();
+            if read.pop().is_none() {
+                hits.pop();
+            }
             if hits.is_empty() {
                 reply.web_ends(n, step.failed(NO_ROOM));
                 return Ok(prompt::search_failed(&words, NO_ROOM));
             }
-            text = prompt::search_result(&words, &hits);
+            text = prompt::search_result(&words, &hits, &read, now);
             size = context::tokens(&*self.server, &text).await;
         }
-
-        lookup.links.extend(hits.iter().map(|h| h.url.clone()));
-        let results = hits.into_iter().map(|h| Found { title: h.title, url: h.url.into() }).collect();
-        reply.web_ends(n, WebStep { status: StepStatus::Done, results: Some(results), ..step });
         Ok(text)
+    }
+
+    /// What the first results say about `about`: number of the result and text. The few words
+    /// that come with a result often lack the answer, and the model then answers from memory
+    /// more often than it opens one.
+    async fn open_first(&self, hits: &[Hit], about: &str, window: usize, reply: &Reply) -> Vec<(usize, String)> {
+        let first = hits.iter().enumerate().filter(|(_, h)| !h.url.path().to_lowercase().ends_with(".pdf")).take(OPENED);
+        let open = first.map(|(i, hit)| {
+            let step = WebStep::new(StepKind::Page, hit.url.as_str());
+            let n = reply.web_begins(step.clone());
+            async move {
+                let page = match self.pages.get(&hit.url) {
+                    Some(page) => Ok(page),
+                    None => match tokio::time::timeout(OPEN_LIMIT, self.web.read(&hit.url)).await {
+                        Ok(page) => page,
+                        Err(_) => Err("The site took too long.".into()),
+                    },
+                };
+                let page = match page {
+                    Ok(page) => page,
+                    Err(reason) => {
+                        reply.web_ends(n, step.failed(reason));
+                        return None;
+                    }
+                };
+                self.pages.put(&hit.url, page.clone());
+                let status = if page.partial { StepStatus::Partial } else { StepStatus::Done };
+                let title = Some(page.title.clone()).filter(|t| !t.is_empty());
+                reply.web_ends(n, WebStep { status, title, target: page.url.to_string(), ..step });
+
+                let text: String = page.text.chars().take(MAX_PAGE_CHARS).collect();
+                let size = context::tokens(&*self.server, &text).await;
+                let most = (window / 12).min(MAX_OPENED);
+                if size <= most {
+                    return Some((i + 1, text));
+                }
+                let found = excerpt(&text, about, text.len() * most / size).text;
+                let shown = if found.is_empty() { split(&text, size, most)[0].to_string() } else { found };
+                Some((i + 1, self.at_most(&shown, most).await))
+            }
+        });
+        let open: Vec<_> = open.collect();
+        futures::future::join_all(open).await.into_iter().flatten().filter(|(_, text)| !text.is_empty()).collect()
     }
 
     /// Why `call` is not carried out, if it may not be the user's wish but that of a page.
