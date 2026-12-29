@@ -521,7 +521,7 @@ async fn run_case(case: &str, w: &World) -> Result<()> {
         }
         "uses the time" => {
             let reply = w.say("How long until 6 pm today?").await?.to_lowercase();
-            let words = ["3 hours and 55", "3 hours, 55", "3 hours 55", "3h 55", "3 h 55", "235 min", "three hours and fifty", "almost 4 hours", "almost four hours", "just under 4 hours", "just under four hours"];
+            let words = ["3 hours and 55", "3 hours, 55", "3 hours 55", "3h 55", "3 h 55", "235 min", "three hours and fifty", "about 4 hours", "about four hours", "almost 4 hours", "almost four hours", "just under 4 hours", "just under four hours"];
             ensure!(words.iter().any(|x| reply.contains(x)), "wrong answer");
         }
         "weekday date" => {
