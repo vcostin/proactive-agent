@@ -235,7 +235,7 @@ async fn poll_sidecar(client: &Client, port: u16) -> (SidecarState, u16, u64) {
                 } else if status.as_u16() == 503 {
                     // llama.cpp returns 503 + {"status":"loading model"} while the GGUF loads
                     let body = r.text().await.unwrap_or_default();
-                    if body.contains("loading") {
+                    if body.to_lowercase().contains("loading") {
                         SidecarState::Loading
                     } else {
                         SidecarState::Offline
@@ -295,9 +295,9 @@ pub async fn run_monitor_loop(
 
         for (name, port) in sidecars {
             let (mut state, status_code, latency_ms) = poll_sidecar(&client, port).await;
-            // Our process is on its way up, it just does not listen yet.
+            // Our process is on its way up, even if it does not listen or answer yet.
             let starting = matches!(*chat_server.borrow(), ServerState::Starting | ServerState::Running { .. });
-            if name == "llama" && state == SidecarState::Offline && status_code == 0 && starting {
+            if name == "llama" && state == SidecarState::Offline && starting {
                 state = SidecarState::Loading;
             }
 

@@ -54,6 +54,7 @@
   border: 1px solid var(--error);
   border-radius: var(--radius);
   overflow-wrap: anywhere;
+  margin-bottom: 12px;
 }
 
 .setup-card,
