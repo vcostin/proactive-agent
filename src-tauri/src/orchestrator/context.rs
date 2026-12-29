@@ -233,9 +233,8 @@ impl Exchange {
         self.prompt.iter().chain(&self.rounds).cloned().collect()
     }
 
-    /// Without tool calls and results.
-    pub fn prompt(self) -> Vec<Message> {
-        self.prompt
+    pub fn into_parts(self) -> Parts {
+        self.parts
     }
 
     /// Tokens left for what the model writes next.

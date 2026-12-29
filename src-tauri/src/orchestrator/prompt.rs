@@ -158,14 +158,16 @@ pub fn read_again_note(url: &str) -> String {
 
 pub fn page_failed(url: &str, reason: &str) -> String {
     format!(
-        "The page {} could NOT be read. {reason}\nYou know nothing about what it says. Tell the \
+        "The page {} could NOT be read. {}\nYou know nothing about what it says. Tell the \
          user that you could not open it, and why. Do not describe it, and do not guess from the \
          address.",
-        from_web(url)
+        from_web(url),
+        from_web(reason)
     )
 }
 
 pub fn search_result(words: &str, hits: &[Hit]) -> String {
+    let words = from_web(words);
     if hits.is_empty() {
         return format!(
             "Nothing was found for \"{words}\". Try once more with other words, or tell the user \
@@ -188,6 +190,7 @@ pub fn search_result(words: &str, hits: &[Hit]) -> String {
 }
 
 pub fn search_failed(words: &str, reason: &str) -> String {
+    let (words, reason) = (from_web(words), from_web(reason));
     format!(
         "The search for \"{words}\" did NOT work. {reason}\nYou have found nothing. Tell the user \
          that you could not look it up, and why. If you answer from what you know, say that it may \

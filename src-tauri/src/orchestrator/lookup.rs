@@ -45,7 +45,8 @@ pub struct Lookup {
     opened: Vec<(String, usize)>,
     pages: usize,
     searches: usize,
-    /// Text from the internet is or was in the conversation.
+    /// Something was looked up in this conversation. Failed attempts count: what a server says
+    /// about a failure is a stranger's text as well.
     exposed: bool,
     wishes: Option<Wishes>,
 }
@@ -81,6 +82,10 @@ impl Lookup {
         }
     }
 
+    pub fn exposed(&self) -> bool {
+        self.exposed
+    }
+
     /// Whether this reply looked something up.
     pub fn used(&self) -> bool {
         self.pages + self.searches > 0
@@ -112,6 +117,21 @@ pub fn just_read(turns: &[StoredTurn], steps: &HashMap<String, Vec<WebStep>>) ->
     let steps = steps.get(&turns.iter().rfind(|t| t.role != Role::User)?.id)?;
     let page = steps.iter().rfind(|s| s.kind == StepKind::Page && s.status != StepStatus::Failed)?;
     Some(prompt::from_web(&page.target))
+}
+
+/// The conversation without what came from the internet, for thinking about what the user has
+/// planned. Later answers can repeat a page, so from the first look-up on every answer is left
+/// out, except for a question at its end, which the user's next message may answer.
+pub fn without_web(mut parts: Parts, steps: &HashMap<String, Vec<WebStep>>) -> Parts {
+    if let Some(first) = parts.history.iter().position(|t| steps.contains_key(&t.id)) {
+        for turn in parts.history[first..].iter_mut().filter(|t| t.role != Role::User) {
+            let question = closing_question(&turn.content).map(|q| format!(" {q}")).unwrap_or_default();
+            turn.content = format!("{}{question}", prompt::ANSWERED);
+        }
+    }
+    parts.recall.turns.retain(|t| t.role == Role::User);
+    parts.pages.clear();
+    parts
 }
 
 /// Addresses read for these turns, latest last.
@@ -211,6 +231,7 @@ impl Agent {
             return Err("that is enough reading for one message. Answer with what you have.".into());
         }
         lookup.pages += 1;
+        lookup.exposed = true;
         lookup.opened.push(seen);
 
         let step = WebStep::new(StepKind::Page, url.as_str());
@@ -235,8 +256,9 @@ impl Agent {
         // Always the same cuts, however full the conversation is, so that part 2 follows part 1.
         let parts = split(&text, size, most);
         let Some(shown) = parts.get(part - 1) else {
-            reply.web_ends(n, WebStep { status: StepStatus::Done, title: Some(page.title), ..step });
-            return Err(format!("the page has only {} parts.", parts.len()));
+            let count = if parts.len() == 1 { "1 part".into() } else { format!("{} parts", parts.len()) };
+            reply.web_ends(n, step.clone().failed(&format!("The page has only {count}.")));
+            return Err(format!("the page has only {count}."));
         };
         let size = context::tokens(&*self.server, shown).await;
         // The words around the page take some room as well.
@@ -248,7 +270,6 @@ impl Agent {
         let shown = self.at_most(shown, space).await;
         let cut = shown.len() < whole;
 
-        lookup.exposed = true;
         let status = if page.partial { StepStatus::Partial } else { StepStatus::Done };
         let title = Some(page.title.clone()).filter(|t| !t.is_empty());
         reply.web_ends(n, WebStep { status, title, target: page.url.to_string(), ..step });
@@ -285,6 +306,7 @@ impl Agent {
             return Err("that is enough searching for one message. Answer with what you have.".into());
         }
         lookup.searches += 1;
+        lookup.exposed = true;
 
         let step = WebStep::new(StepKind::Search, &words);
         let n = reply.web_begins(step.clone());
@@ -308,7 +330,6 @@ impl Agent {
             size = context::tokens(&*self.server, &text).await;
         }
 
-        lookup.exposed |= !hits.is_empty();
         lookup.links.extend(hits.iter().map(|h| h.url.clone()));
         let results = hits.into_iter().map(|h| Found { title: h.title, url: h.url.into() }).collect();
         reply.web_ends(n, WebStep { status: StepStatus::Done, results: Some(results), ..step });

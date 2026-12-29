@@ -405,8 +405,15 @@ impl Agent {
             return Ok(None);
         }
         // What the user has planned is for the user to say, not for a page.
-        let messages = if lookup.used() {
-            let mut messages = exchange.prompt();
+        let messages = if lookup.exposed() {
+            let parts = lookup::without_web(exchange.into_parts(), &steps);
+            let mut messages = match context::fit(parts, limits, &*self.server, &*self.tools.clock).await {
+                Ok(prompt) => prompt.messages,
+                Err(e) => {
+                    eprintln!("[ORCHESTRATOR] not looking for something to follow up on: {e:#}");
+                    return Ok(None);
+                }
+            };
             messages.push(Message::new("assistant", prompt::ANSWERED));
             messages
         } else {

@@ -91,6 +91,8 @@ pub struct FakeWeb {
     /// Address, title and text.
     pub pages: Vec<(&'static str, &'static str, String)>,
     pub hits: Vec<Hit>,
+    /// Why no page and no search works, if so.
+    pub broken: Option<String>,
     /// What was asked for, in order.
     pub visits: Mutex<Vec<String>>,
 }
@@ -99,6 +101,9 @@ pub struct FakeWeb {
 impl Web for FakeWeb {
     async fn read(&self, url: &Url) -> Result<Page, String> {
         self.visits.lock().unwrap().push(url.to_string());
+        if let Some(reason) = &self.broken {
+            return Err(reason.clone());
+        }
         let page = self.pages.iter().find(|(address, ..)| *address == url.as_str());
         let (_, title, text) = page.ok_or("There is no page at this address (error 404).")?;
         Ok(Page { url: url.clone(), title: title.to_string(), text: text.clone(), partial: false })
@@ -106,7 +111,10 @@ impl Web for FakeWeb {
 
     async fn search(&self, words: &str, _: Option<&str>, _: &InternetConfig) -> Result<Vec<Hit>, String> {
         self.visits.lock().unwrap().push(words.to_string());
-        Ok(self.hits.clone())
+        match &self.broken {
+            Some(reason) => Err(reason.clone()),
+            None => Ok(self.hits.clone()),
+        }
     }
 }
 
