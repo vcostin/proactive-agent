@@ -280,6 +280,13 @@ impl Tools {
     }
 }
 
+/// Templates parse the arguments of earlier calls, so invalid JSON would fail the next one.
+pub fn repair_args(call: &mut FunctionCall) {
+    if !matches!(serde_json::from_str(&call.arguments), Ok(Value::Object(_))) {
+        call.arguments = "{}".into();
+    }
+}
+
 pub fn parse_args(raw: &str) -> Result<Map<String, Value>, String> {
     let raw = raw.trim();
     if raw.is_empty() {

@@ -217,9 +217,14 @@ impl Agent {
         self.noticing.fetch_add(1, Ordering::SeqCst);
         let agent = self.clone();
         tokio::spawn(async move {
-            if let Some(exchange) = exchange {
-                if let Err(e) = agent.notice(exchange, epoch).await {
-                    eprintln!("[ORCHESTRATOR] could not look for something to follow up on: {e:#}");
+            if let Some(Answered { unproven, ahead }) = exchange {
+                if let Err(e) = agent.keep_word(unproven, epoch).await {
+                    eprintln!("[ORCHESTRATOR] could not check that the answer is true: {e:#}");
+                }
+                if let Some(ahead) = ahead {
+                    if let Err(e) = agent.notice(ahead, epoch).await {
+                        eprintln!("[ORCHESTRATOR] could not look for something to follow up on: {e:#}");
+                    }
                 }
             }
             if let Err(e) = agent.make_room_ahead(epoch).await {
@@ -230,7 +235,7 @@ impl Agent {
         Ok(turn)
     }
 
-    /// Returns the saved reply and, if a check-in may be in order, the messages it came from.
+    /// Returns the saved reply and, unless it dealt with follow-ups, what to look over after it.
     async fn answer(
         &self,
         input: String,
@@ -297,7 +302,7 @@ impl Agent {
     }
 
     /// Generate the reply to `input` into `reply`: model calls until one asks for no tools.
-    /// Returns the exchange if it should be looked over by `notice`.
+    /// Returns what `keep_word` and `notice` should look over.
     async fn reply(&self, input: &str, reply: &Reply) -> Result<Option<Answered>> {
         self.server.wait_ready(&|| reply.state(ChatState::WaitingForModel)).await?;
         reply.state(ChatState::Thinking);
@@ -387,12 +392,7 @@ impl Agent {
                 };
                 results.push(Message { tool_call_id: Some(call.id.clone()), ..Message::new("tool", text) });
             }
-            for call in &mut calls {
-                // Templates parse the arguments, so invalid JSON would fail the next call.
-                if !matches!(serde_json::from_str(&call.function.arguments), Ok(serde_json::Value::Object(_))) {
-                    call.function.arguments = "{}".into();
-                }
-            }
+            calls.iter_mut().for_each(|call| tools::repair_args(&mut call.function));
             exchange.push(Message { tool_calls: calls, ..Message::new("assistant", completion.content) }, &*self.server).await;
             if let Some(result) = results.last_mut().filter(|_| round + 1 == last) {
                 result.content = format!("{}\n{}", result.content, prompt::LAST_ROUND);
@@ -416,30 +416,32 @@ impl Agent {
             }));
             reply.end_round();
         }
-        if planned || !cfg.proactivity.check_ins {
+        if planned {
             return Ok(None);
         }
+        let answered = [Message::new("assistant", reply.text())];
         // What the user has planned is for the user to say, not for a page.
-        let messages = if lookup.exposed() {
-            let mut parts = lookup::without_web(exchange.into_parts(), &steps);
+        let messages = if !cfg.proactivity.check_ins {
+            None
+        } else if lookup.exposed() {
+            let mut parts = lookup::without_web(exchange.parts().clone(), &steps);
             // This prompt has little in common with the one in the cache, so it is kept short.
             // What the user plans is in the last messages.
             parts.history.drain(..parts.history.len().saturating_sub(limits.keep_turns));
-            let mut messages = match context::fit(parts, limits, &*self.server, &*self.tools.clock).await {
-                Ok(prompt) => prompt.messages,
+            match context::fit(parts, limits, &*self.server, &*self.tools.clock).await {
+                Ok(prompt) => Some([prompt.messages, vec![Message::new("assistant", prompt::ANSWERED)]].concat()),
                 Err(e) => {
                     eprintln!("[ORCHESTRATOR] not looking for something to follow up on: {e:#}");
-                    return Ok(None);
+                    None
                 }
-            };
-            messages.push(Message::new("assistant", prompt::ANSWERED));
-            messages
+            }
         } else {
-            let mut messages = exchange.messages();
-            messages.push(Message::new("assistant", reply.text()));
-            messages
+            Some([exchange.messages(), answered.to_vec()].concat())
         };
-        Ok(Some(Answered { input: input.into(), messages, language: prompt::language_of(input) }))
+        Ok(Some(Answered {
+            unproven: Unproven { messages: [exchange.messages(), answered.to_vec()].concat(), lookup },
+            ahead: messages.map(|messages| LookAhead { input: input.into(), messages, language: prompt::language_of(input) }),
+        }))
     }
 
     /// After a failed call: if the server is gone, fail with the reason it gave.
@@ -577,8 +579,20 @@ impl Agent {
     }
 }
 
-/// A message with its answer, as the model saw it.
+/// What to look over after an answer that did nothing about follow-ups.
 struct Answered {
+    unproven: Unproven,
+    ahead: Option<LookAhead>,
+}
+
+/// An answer that may say something was done which was not.
+struct Unproven {
+    messages: Vec<Message>,
+    lookup: Lookup,
+}
+
+/// A message with its answer, as the model may see it to think about what the user has planned.
+struct LookAhead {
     input: String,
     messages: Vec<Message>,
     language: Option<&'static str>,

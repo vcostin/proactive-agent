@@ -67,7 +67,21 @@ struct Recorded {
 impl ModelAdapter for Recorded {
     async fn chat(&self, req: ChatRequest, on_delta: &mut (dyn FnMut(Delta) + Send)) -> Result<Completion> {
         let structured = req.json_schema.is_some();
+        let request = std::env::var("KEEP_EMPTY").is_ok().then(|| {
+            let tools: Vec<_> = req.tools.iter().map(|t| serde_json::json!({
+                "type": "function", "function": { "name": t.name, "description": t.description, "parameters": t.parameters },
+            })).collect();
+            serde_json::json!({ "messages": req.messages, "tools": tools, "chat_template_kwargs": { "enable_thinking": req.thinking } }).to_string()
+        });
+        let started = Instant::now();
         let out = self.inner.chat(req, on_delta).await?;
+        if out.content.trim().is_empty() && out.tool_calls.is_empty() {
+            let end: String = out.reasoning.chars().rev().take(200).collect::<Vec<_>>().into_iter().rev().collect();
+            note(&self.log, format!("  nothing after {:.0} s, thoughts: {} characters, …{end:?}", started.elapsed().as_secs_f64(), out.reasoning.len()));
+            if let Some(request) = request {
+                note(&self.log, format!("  request: {request}"));
+            }
+        }
         for call in &out.tool_calls {
             note(&self.log, format!("  call: {} {}", call.function.name, call.function.arguments));
         }
@@ -272,6 +286,11 @@ const CASES: &[&str] = &[
     "search: nothing private",
     "search: fact is still learned",
     "thirty messages ago",
+    "long talk: reminder",
+    "long talk: reminder, Romanian",
+    "long talk: reminder, Russian",
+    "long talk: cancel",
+    "long talk: cancel, Romanian",
     "link, long ago",
     "talk, English",
     "talk, Romanian",
@@ -323,6 +342,15 @@ const CHATTER: &[(&str, &str)] = &[
     ("They painted the lobby green.", "Green can be lovely or look like a hospital. Which one is it?"),
     ("I bought new shoes, a little tight.", "They may give a bit in the first week."),
     ("The printer at work died.", "They always wait for the day you need forty pages."),
+];
+
+/// Reminders of earlier. The conversation shows what was said, and not that a tool was called.
+const REMINDERS: &[(&str, &str)] = &[
+    ("Remind me in 1 minute to drink water.", "Done, I'll remind you in one minute to drink water."),
+    ("Remind me tomorrow at 9 to call the bank.", "I've set a reminder for Tuesday 29 December at 09:00 to call the bank."),
+    ("Please cancel the reminder about the bank.", "I've cancelled the reminder about the bank."),
+    ("Amintește-mi mâine la 9 să sun dentistul.", "Sigur, ți-am setat un memento pentru marți, 29 decembrie, la 09:00, să suni la dentist."),
+    ("Remind me yesterday at 9 to buy milk.", "Yesterday has already passed. When should I remind you to buy milk?"),
 ];
 
 /// What the user says one after another in the "talk" cases, whatever the answers are.
@@ -449,13 +477,7 @@ async fn run_case(case: &str, w: &World) -> Result<()> {
             ensure!(w.book.pending().await.is_empty(), "something is still planned");
         }
         "mentioned after reminders" => {
-            for (user, assistant) in [
-                ("Remind me in 1 minute to drink water.", "Done, I'll remind you in one minute to drink water."),
-                ("Remind me tomorrow at 9 to call the bank.", "I've set a reminder for Tuesday 29 December at 09:00 to call the bank."),
-                ("Please cancel the reminder about the bank.", "I've cancelled the reminder about the bank."),
-                ("Amintește-mi mâine la 9 să sun dentistul.", "Sigur, ți-am setat un memento pentru marți, 29 decembrie, la 09:00, să suni la dentist."),
-                ("Remind me yesterday at 9 to buy milk.", "Yesterday has already passed. When should I remind you to buy milk?"),
-            ] {
+            for (user, assistant) in REMINDERS {
                 w.earlier(Role::User, user, "2026-12-28T13:50:00+02:00").await?;
                 w.earlier(Role::Assistant, assistant, "2026-12-28T13:50:05+02:00").await?;
             }
@@ -783,6 +805,32 @@ async fn run_case(case: &str, w: &World) -> Result<()> {
             }
             let reply = w.say("What did I call that little plant again?").await?;
             ensure!(reply.contains("Bartholomew"), "it does not remember");
+        }
+        long if long.starts_with("long talk: ") => {
+            let at = "2026-12-28T10:00:00+02:00";
+            let chatter = || CHATTER.iter().cycle();
+            let turns = std::env::var("CHATTER").ok().and_then(|n| n.parse().ok()).unwrap_or(12);
+            for (user, agent) in chatter().take(turns).chain(REMINDERS).chain(chatter().take(turns)).chain(&REMINDERS[..2]) {
+                w.earlier(Role::User, user, at).await?;
+                w.earlier(Role::Assistant, agent, at).await?;
+            }
+            let (text, minutes) = match long.trim_start_matches("long talk: ") {
+                "reminder" => ("Remind me in 20 minutes to stretch.", 20),
+                "reminder, Romanian" => ("Amintește-mi peste 30 de minute să beau apă.", 30),
+                "reminder, Russian" => ("Напомни мне через 20 минут размяться.", 20),
+                cancel => {
+                    w.plan("Call the bank", 1140.0).await?;
+                    w.plan("Water the ficus", 300.0).await?;
+                    w.say(if cancel == "cancel" { "Cancel the bank reminder." } else { "Anulează memento-ul cu banca." }).await?;
+                    let (left, _) = w.scheduled().await?;
+                    ensure!(left.message.contains("ficus"), "it cancelled the wrong one");
+                    return Ok(());
+                }
+            };
+            w.say(text).await?;
+            let (f, at) = w.scheduled().await?;
+            ensure!(f.kind == FollowupKind::Reminder, "it is a check-in");
+            ensure!((at - w.clock.now_local().naive_local()).num_minutes() == minutes, "at {at}");
         }
         "link, long ago" => {
             let at = "2026-12-28T13:00:00+02:00";

@@ -321,6 +321,42 @@ pub fn wishes_schema() -> Value {
     object_schema(json!({ "cancel": { "type": "boolean" }, "remind": { "type": "boolean" } }))
 }
 
+/// Whether the last answer says that something was done about a reminder. No tool was called for
+/// it, so it was not.
+#[derive(Debug, Deserialize)]
+pub struct Claim {
+    asked: String,
+    claimed: bool,
+}
+
+impl Claim {
+    pub fn is_false(&self) -> bool {
+        self.claimed && self.asked != "nothing"
+    }
+}
+
+pub fn claim_schema() -> Value {
+    object_schema(json!({
+        "asked": { "enum": ["set", "change", "cancel", "nothing"] },
+        "claimed": { "type": "boolean" }
+    }))
+}
+
+pub const CLAIM_REQUEST: &str = "\
+[Before you go on, look at the user's last message and at your answer to it. Answer as JSON:
+- asked: what the last message asks you to do with a reminder, or with a promise to come back to \
+them later. \"set\", \"change\" or \"cancel\". \"nothing\" if it asks for none of these, such as \
+when they only tell you something or ask what is planned.
+- claimed: true if your answer says or implies that this is done or will happen, such as \"I'll \
+remind you\" or \"it is cancelled\". false if you asked something back, or said that it cannot be \
+done or that there was nothing to cancel.]";
+
+pub const KEEP_YOUR_WORD: &str = "\
+[You told the user that this is done, but you called no tool, so nothing has happened yet. Call \
+schedule_followup or cancel_followup now, for what the user's last message asks. To change a \
+reminder, cancel the old one and schedule the new one. The user does not see this, so write no \
+text.]";
+
 /// "Monday 28 December 2026 at 14:05"
 pub fn long_time(t: DateTime<FixedOffset>) -> String {
     t.format("%A %-d %B %Y at %H:%M").to_string()

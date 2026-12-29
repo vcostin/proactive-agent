@@ -260,8 +260,8 @@ impl Exchange {
         self.prompt.iter().chain(&self.rounds).cloned().collect()
     }
 
-    pub fn into_parts(self) -> Parts {
-        self.parts
+    pub fn parts(&self) -> &Parts {
+        &self.parts
     }
 
     /// Tokens left for what the model writes next.

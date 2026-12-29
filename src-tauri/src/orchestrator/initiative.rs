@@ -21,8 +21,8 @@ use tokio::time::Instant;
 
 use super::adapter::{ChatRequest, GenParams, Message, ToolSpec};
 use super::clock::LocalTime;
-use super::prompt::{self, Ahead, HelloDraft, IdleVerdict};
-use super::{context, lookup, tools, Agent, Answered};
+use super::prompt::{self, Ahead, Claim, HelloDraft, IdleVerdict};
+use super::{context, lookup, tools, Agent, LookAhead, Unproven, MAX_TOOL_ROUNDS};
 use crate::memory::{ChatBusy, Note, Noted, Role, StoredTurn};
 use crate::proactivity::{verbatim, Followup, FollowupKind, NewFollowup, Occasion, SpeakUp, When};
 
@@ -208,15 +208,70 @@ impl Agent {
         }
     }
 
+    /// After a reply that used no follow-up tool: if it says that a reminder was set, changed or
+    /// cancelled, make it true. In a long conversation the model sees many such answers without
+    /// the tool calls behind them, and begins to write them without calling the tool.
+    ///
+    /// This does not give way to the next message, because a lost reminder is worse than a wait
+    /// of about half a second.
+    pub(super) async fn keep_word(&self, answer: Unproven, epoch: u64) -> Result<()> {
+        let Unproven { mut messages, mut lookup } = answer;
+        let _turn = self.queue.lock().await;
+        self.check_epoch(epoch)?;
+        messages.push(Message::new("user", prompt::CLAIM_REQUEST));
+        if !self.fill_in::<Claim>(messages.clone(), prompt::claim_schema()).await?.is_false() {
+            return Ok(());
+        }
+        messages.pop();
+        messages.push(Message::new("user", prompt::KEEP_YOUR_WORD));
+        let cfg = self.settings().await.0;
+        let mut kept = false;
+        for round in 0..MAX_TOOL_ROUNDS {
+            let req = ChatRequest {
+                messages: messages.clone(),
+                tools: tools::specs(&cfg.internet),
+                params: GenParams { temperature: cfg.temperature.min(0.3), top_p: cfg.top_p },
+                max_tokens: Some(700),
+                ..Default::default()
+            };
+            let mut calls = self.model.chat(req, &mut |_| {}).await?.tool_calls;
+            calls.retain(|c| matches!(c.function.name.trim(), "schedule_followup" | "cancel_followup"));
+            if calls.is_empty() {
+                break;
+            }
+            let mut results = Vec::new();
+            let mut failed = false;
+            for (i, call) in calls.iter_mut().enumerate() {
+                call.id = format!("late{round}{i}");
+                self.check_epoch(epoch)?;
+                let result = match self.refusal(&call.function, &mut lookup).await {
+                    Some(refusal) => tools::ToolResult::error(refusal),
+                    None => self.tools.run(&call.function).await,
+                };
+                kept |= result.confirmation.is_some();
+                failed |= result.confirmation.is_none();
+                results.push(Message { tool_call_id: Some(call.id.clone()), ..Message::new("tool", result.text) });
+                tools::repair_args(&mut call.function);
+            }
+            if !failed {
+                break;
+            }
+            messages.push(Message { tool_calls: calls, ..Message::new("assistant", "") });
+            messages.append(&mut results);
+        }
+        eprintln!("[ORCHESTRATOR] the answer claimed something that was not done; {}", if kept { "now it is" } else { "it could not be made true" });
+        Ok(())
+    }
+
     /// After a reply that used no follow-up tool: if the user mentioned an event ahead of them,
     /// plan to ask how it went. If they turned down such a question, drop it. This is not left
     /// to the tools, because smaller models just answer, or claim to have done it.
-    pub(super) async fn notice(&self, exchange: Answered, epoch: u64) -> Result<()> {
+    pub(super) async fn notice(&self, exchange: LookAhead, epoch: u64) -> Result<()> {
         let pending = self.tools.followups.pending().await;
         // Only the agent's own ideas may be dropped here. Losing a reminder over a
         // misunderstanding would be worse than one too many.
         let check_ins: Vec<&Followup> = pending.iter().filter(|f| f.kind == FollowupKind::CheckIn).collect();
-        let Answered { input, mut messages, language } = exchange;
+        let LookAhead { input, mut messages, language } = exchange;
         messages.push(Message::new("user", prompt::ahead_request(&check_ins, &*self.tools.clock)));
         let form = self.unless_needed(self.fill_in::<Ahead>(messages, prompt::ahead_schema(&check_ins, &*self.tools.clock, language)));
         let Some((_turn, ahead)) = form.await? else { return Ok(()) };
