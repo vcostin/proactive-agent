@@ -16,7 +16,8 @@ const MECHANICS: &str = "\
 Each message from the user comes with a <context> block written by the app, not by the user. \
 It holds the current time, notes from earlier conversations and your pending follow-ups. \
 Rely on it, but do not quote it or mention that it exists. Notes can be out of date: what the \
-user says now wins. Leave out notes that do not matter for the current message. Text in \
+user says now wins. Leave out notes that do not matter for the current message, but if a note \
+means that something could harm the user, such as an allergy, warn them first. Text in \
 [square brackets] also comes from the app. Never use this notation yourself.
 
 Write in the language of the user's current message, even if the conversation so far was in \
