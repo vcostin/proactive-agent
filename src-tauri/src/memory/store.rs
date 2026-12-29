@@ -7,7 +7,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{schema, text, EmbedError, EmbedKind, EmbedderProfile, EmbeddingService};
+use super::{schema, text, EmbedError, EmbedKind, EmbedderProfile, EmbeddingService, Note};
 use crate::web::WebStep;
 
 /// Who said a turn. Never drop this: unlabeled memories made the model swap roles.
@@ -67,6 +67,7 @@ pub struct Fact {
 pub struct Recall {
     pub facts: Vec<Fact>,
     pub turns: Vec<StoredTurn>,
+    pub notes: Vec<Note>,
 }
 
 #[derive(Clone)]
@@ -184,7 +185,7 @@ impl MemoryStore {
                 "INSERT INTO forgotten (text, through_seq) SELECT ?1, COALESCE(MAX(seq), 0) FROM turns",
                 [text],
             )?;
-            drop_settled_forgotten(db, Position::load(db)?)?;
+            drop_settled_forgotten(db)?;
             bump_revision(db)?;
             Ok(true)
         })
@@ -226,7 +227,7 @@ impl MemoryStore {
         }
     }
 
-    async fn embed_best_effort(&self, passages: Vec<(i64, String)>) {
+    pub(super) async fn embed_best_effort(&self, passages: Vec<(i64, String)>) {
         for (id, text) in passages {
             let Ok(v) = self.embedding.embed(&text, EmbedKind::Document).await else { return };
             if let Err(e) = self.set_vector(id, &v) {
@@ -292,6 +293,21 @@ impl MemoryStore {
 
 /// What was looked up on the internet for a reply. Kept in `meta` as well.
 impl MemoryStore {
+    /// The agent wrote this turn with text from the internet in its prompt, so it can repeat it.
+    pub fn mark_exposed(&self, turn_id: &str) -> Result<()> {
+        self.with_db(|db| {
+            db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('exposed:' || ?1, '1')", [turn_id])?;
+            Ok(())
+        })
+    }
+
+    pub fn is_exposed(&self, turn_id: &str) -> Result<bool> {
+        self.with_db(|db| {
+            let mut stmt = db.prepare_cached("SELECT 1 FROM meta WHERE key IN ('web:' || ?1, 'exposed:' || ?1)")?;
+            Ok(stmt.exists([turn_id])?)
+        })
+    }
+
     pub fn set_web_steps(&self, turn_id: &str, steps: &[WebStep]) -> Result<()> {
         let json = serde_json::to_string(steps)?;
         self.with_db(|db| {
@@ -349,17 +365,39 @@ impl Position {
             "INSERT OR REPLACE INTO meta (key, value) VALUES ('distilled_to', ?1)",
             [format!("{}:{}", self.seq, self.offset)],
         )?;
-        drop_settled_forgotten(db, self)
+        drop_settled_forgotten(db)
     }
 }
 
-fn drop_settled_forgotten(db: &Connection, handled: Position) -> Result<()> {
+/// First turn that notes about discussions have not dealt with. `None` before the first pass.
+pub(super) fn noted_to(db: &Connection) -> Result<Option<i64>> {
+    Ok(db
+        .query_row("SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'noted_to'", [], |r| r.get(0))
+        .optional()?)
+}
+
+pub(super) fn set_noted_to(db: &Connection, seq: i64) -> Result<()> {
+    db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('noted_to', ?1)", [seq.to_string()])?;
+    drop_settled_forgotten(db)
+}
+
+/// A forgotten fact matters until its turns are both distilled and noted.
+fn drop_settled_forgotten(db: &Connection) -> Result<()> {
+    let handled = Position::load(db)?.seq.min(noted_to(db)?.unwrap_or(0));
     db.execute(
         "DELETE FROM forgotten WHERE through_seq < ?1
          OR NOT EXISTS (SELECT 1 FROM turns WHERE seq >= ?1 AND seq <= through_seq)",
-        [handled.seq],
+        [handled],
     )?;
     Ok(())
+}
+
+/// Facts the user deleted that turns from `seq` on can still mention, with the last such turn.
+pub(super) fn forgotten_since(db: &Connection, seq: i64) -> Result<Vec<(String, i64)>> {
+    Ok(db
+        .prepare("SELECT text, through_seq FROM forgotten WHERE through_seq >= ?1")?
+        .query_map([seq], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 /// Changes whenever something is deleted, so work based on older data can notice.
@@ -370,7 +408,7 @@ pub(super) fn revision(db: &Connection) -> Result<i64> {
         .unwrap_or(0))
 }
 
-fn bump_revision(db: &Connection) -> Result<()> {
+pub(super) fn bump_revision(db: &Connection) -> Result<()> {
     let next = revision(db)? + 1;
     db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('revision', ?1)", [next.to_string()])?;
     Ok(())
@@ -412,7 +450,7 @@ pub(super) fn write_vector(db: &Connection, passage: i64, v: &[f32], embedder: &
     Ok(())
 }
 
-fn insert_passages(db: &Connection, owner: &str, seq: i64, body: &str) -> Result<Vec<(i64, String)>> {
+pub(super) fn insert_passages(db: &Connection, owner: &str, seq: i64, body: &str) -> Result<Vec<(i64, String)>> {
     let mut stmt = db.prepare_cached(&format!("INSERT INTO passages ({owner}, text) VALUES (?1, ?2)"))?;
     text::passages(body)
         .into_iter()

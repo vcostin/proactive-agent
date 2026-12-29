@@ -8,7 +8,7 @@ import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { open as shellOpen } from '@tauri-apps/plugin-shell';
 import type {
   AssembledContext, ChatDelta, ChatPhase, ChatTurn, CuratedPiperVoice, DebugEvent,
-  DownloadProgress, Fact, Followup, GenSettings, InternetConfig, ModelInfo, ProactivityConfig,
+  DownloadProgress, Fact, Followup, GenSettings, InternetConfig, ModelInfo, Note, ProactivityConfig,
   SetupStatus, SidecarHealthEvent, SystemStatus, WebStep,
 } from './types.ts';
 import type { SpeechPiece } from './lib/speech.ts';
@@ -113,6 +113,8 @@ export const api = {
   // Memory
   listFacts: () => call<Fact[]>('list_facts'),
   forgetFact: (id: string) => call<void>('forget_fact', { id }),
+  listNotes: () => call<Note[]>('list_notes'),
+  forgetNote: (id: string) => call<void>('forget_note', { id }),
   searchMemory: (query: string) => call<string[]>('get_memories', { query }),
 
   // Proactivity

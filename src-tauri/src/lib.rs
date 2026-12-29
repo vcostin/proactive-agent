@@ -161,6 +161,8 @@ pub fn run() {
             commands::memory::get_memories,
             commands::memory::list_facts,
             commands::memory::forget_fact,
+            commands::memory::list_notes,
+            commands::memory::forget_note,
             commands::debug::get_system_status,
             commands::chat::get_last_context,
             commands::proactivity::list_followups,
