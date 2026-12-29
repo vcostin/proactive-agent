@@ -160,7 +160,32 @@ impl LlamaCppAdapter {
         }
         body
     }
+
+    /// The tokens with which this server's model begins to think. Asked each time, because
+    /// another model can be behind the same address, and it takes about a millisecond.
+    async fn thought_openers(&self) -> Vec<u64> {
+        let token = |text: &'static str| async move {
+            let ask = self
+                .client
+                .post(format!("{}/tokenize", self.base_url))
+                .timeout(Duration::from_secs(2))
+                .json(&json!({ "content": text, "parse_special": true }));
+            let answer: Value = ask.send().await.ok()?.json().await.ok()?;
+            // Several tokens mean that it is ordinary text to this model.
+            match answer["tokens"].as_array()?.as_slice() {
+                [only] => only.as_u64(),
+                _ => None,
+            }
+        };
+        futures::future::join_all(THOUGHT_OPENERS.map(token)).await.into_iter().flatten().collect()
+    }
 }
+
+/// What opens a thought in Gemma 4 and in Qwen. With thinking off, their prompt ends in an empty
+/// thought. Gemma then often opens another one, and another, for thousands of tokens that nobody
+/// sees. Without these tokens it also calls the tool for a reminder far more often (16 of 16
+/// tries instead of 7).
+const THOUGHT_OPENERS: [&str; 2] = ["<|channel>", "<think>"];
 
 #[async_trait]
 impl ModelAdapter for LlamaCppAdapter {
@@ -169,10 +194,17 @@ impl ModelAdapter for LlamaCppAdapter {
         req: ChatRequest,
         on_delta: &mut (dyn FnMut(Delta) + Send),
     ) -> Result<Completion> {
+        let mut body = Self::body(&req);
+        if !req.thinking {
+            let banned = self.thought_openers().await;
+            if !banned.is_empty() {
+                body["logit_bias"] = banned.into_iter().map(|id| json!([id, false])).collect();
+            }
+        }
         let resp = self
             .client
             .post(format!("{}/v1/chat/completions", self.base_url))
-            .json(&Self::body(&req))
+            .json(&body)
             .send()
             .await
             .context("chat model is not reachable")?;
@@ -294,6 +326,33 @@ mod tests {
             apply_event(e, &mut out, &mut |d| seen.push(d)).unwrap();
         }
         (out, seen)
+    }
+
+    /// With thinking off, the model must not be able to begin a thought.
+    #[tokio::test]
+    async fn thoughts_are_forbidden_only_when_thinking_is_off_and_only_as_single_tokens() {
+        use crate::orchestrator::testing::{serve, Response};
+        let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let seen = bodies.clone();
+        let server = serve(move |path, body| {
+            let body: Value = serde_json::from_str(&body).unwrap();
+            let response = if path == "/tokenize" {
+                Response::json(200, json!({ "tokens": if body["content"] == "<|channel>" { vec![100] } else { vec![5, 6, 7] } }))
+            } else {
+                seen.lock().unwrap().push(body);
+                let text = "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                Response { status: 200, content_type: "text/event-stream", chunks: vec![(Duration::ZERO, text.into())] }
+            };
+            std::future::ready(response)
+        });
+        let model = LlamaCppAdapter::new(server.await.unwrap().port);
+        for thinking in [false, true] {
+            let request = ChatRequest { thinking, ..Default::default() };
+            assert_eq!(model.chat(request, &mut |_| {}).await.unwrap().content, "Hi");
+        }
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies[0]["logit_bias"], json!([[100, false]]));
+        assert!(bodies[1].get("logit_bias").is_none());
     }
 
     #[test]
