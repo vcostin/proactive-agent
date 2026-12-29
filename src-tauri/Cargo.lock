@@ -3781,6 +3781,7 @@ dependencies = [
  "encoding_rs",
  "flate2",
  "futures",
+ "icu_normalizer",
  "libc",
  "ndarray",
  "ort",

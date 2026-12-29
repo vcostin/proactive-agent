@@ -1,6 +1,7 @@
 #![allow(dead_code, unused_imports)]
 pub mod capture;
 pub mod kept_loaded;
+pub mod language;
 pub mod output;
 pub mod piper_catalog;
 pub mod piper_download;
@@ -11,15 +12,15 @@ pub mod speaker;
 pub mod speech_engine;
 pub mod speech_queue;
 pub mod stt;
+pub mod supertonic;
+pub mod voice_catalog;
 pub mod voice_session;
 
 pub use capture::{
     frame_rms, pick_input_config, quiet_backend_probe_noise, resolve_input_device,
     resolve_output_device, AudioCapture,
 };
-pub use piper_catalog::{
-    ensure_selectable_piper_voice, list_curated_piper_voices, CuratedPiperVoice,
-};
+pub use piper_catalog::{list_curated_piper_voices, CuratedPiperVoice, VoiceKind};
 pub use piper_download::{
     curated_voice_download_urls, download_curated_piper_voice, HttpVoiceFileFetcher,
     VoiceDownloadProgress, VoiceFileFetcher, PIPER_VOICES_HF_V1,
@@ -29,6 +30,8 @@ pub use piper_engine::PiperEngine;
 pub use piper_voice::piper_voice_pair_present;
 pub use speaker::{EventSpeechLog, Speaker, SpeechLog};
 pub use speech_engine::{Pcm, SpeechEngine, Voices};
+pub use supertonic::SupertonicEngine;
+pub use language::Language;
 pub use speech_queue::{Pause, SpeechPiece};
 pub use stt::SttClient;
 pub use voice_session::{

@@ -9,13 +9,12 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Result};
 use tokio::sync::{oneshot, watch, Notify};
 
+use super::language::Language;
 use super::output::{Output, PlaybackGate, Source};
 use super::playable::playable;
 use super::speech_engine::{Voice, Voices};
 use super::speech_queue::{Lane, Limits, Order, Outcome, Pause, SpeechPiece, SpeechQueue, Trouble};
 
-/// What "Preview" in the voice picker says.
-pub const PREVIEW_SAMPLE: &str = "Hello, I am your proactive assistant. Voice synthesis is working.";
 /// Far more than a sentence. A guard, not something a reply runs into.
 const MAX_PIECE_BYTES: usize = 4096;
 /// An engine that takes longer for one piece will not come back.
@@ -83,6 +82,21 @@ impl Speaker {
         self.0.gate.clone()
     }
 
+    /// A reply to `message` will probably have to be read aloud soon. Returns at once.
+    pub fn prepare(&self, voice_id: &str, message: &str) {
+        if let Some(language) = Language::detect(message) {
+            self.0.queue().language = Some(language);
+        }
+        // Without a voice, speaking will say so.
+        let Ok(voice) = self.0.voices.find(voice_id) else { return };
+        let speaker = self.0.clone();
+        tokio::spawn(async move {
+            if let Err(e) = voice.engine.prepare().await {
+                speaker.log.log(&format!("TTS: could not get ready: {e:#}"));
+            }
+        });
+    }
+
     /// A reply that will arrive in pieces. Ends the reply before it.
     pub fn begin_reply(&self, voice_id: &str) -> Result<u64> {
         self.0.begin(Lane::Reply, voice_id, None)
@@ -110,11 +124,11 @@ impl Speaker {
         self.add(id, pieces, true)
     }
 
-    /// Speak the sample in place of a reply. Returns when it has been played or was ended.
-    pub async fn preview(&self, voice_id: &str) -> Result<()> {
+    /// Speak a sample in place of a reply. Returns when it has been played or was ended.
+    pub async fn preview(&self, voice_id: &str, sample: &str) -> Result<()> {
         let (done, outcome) = oneshot::channel();
         let id = self.0.begin(Lane::Reply, voice_id, Some(done))?;
-        self.add(id, vec![SpeechPiece { text: PREVIEW_SAMPLE.into(), pause: Pause::Sentence }], true)?;
+        self.add(id, vec![SpeechPiece { text: sample.into(), pause: Pause::Sentence }], true)?;
         outcome.await?.map_err(|e| anyhow!(e))
     }
 
@@ -194,7 +208,7 @@ impl Inner {
                 if making.is_none() {
                     making = queue
                         .next_order()
-                        .map(|Order { piece, text, voice }| (piece, make(text, voice, rate.clone())));
+                        .map(|Order { piece, text, language, voice }| (piece, make(text, language, voice, rate.clone())));
                 }
             }
             let work = async {
@@ -232,9 +246,9 @@ impl Drop for ForgetStream<'_> {
     }
 }
 
-fn make(text: String, voice: Voice, mut rate: watch::Receiver<u32>) -> Making {
+fn make(text: String, language: Language, voice: Voice, mut rate: watch::Receiver<u32>) -> Making {
     Box::pin(async move {
-        let pcm = tokio::time::timeout(ENGINE_LIMIT, voice.engine.synthesize(&text, &voice.id))
+        let pcm = tokio::time::timeout(ENGINE_LIMIT, voice.engine.synthesize(&text, language, &voice.id))
             .await
             .map_err(|_| anyhow!("The voice '{}' took too long.", voice.id))??;
         // The device opens meanwhile.

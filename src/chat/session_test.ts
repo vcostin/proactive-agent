@@ -462,3 +462,15 @@ Deno.test('an error while speaking is told once for each reply', async () => {
   assertEquals(fake.called('begin_reply_speech').length, 1);
   session.stop();
 });
+
+Deno.test('the voice gets ready while the reply is still being thought about', async () => {
+  for (const speak of [true, false]) {
+    const fake = backend();
+    const session = await started(speak);
+    session.send('Mai plecăm mâine?');
+    await settle();
+    const told = fake.calls.filter(c => c.command === 'prepare_speech').map(c => c.args?.message);
+    assertEquals(told, speak ? ['Mai plecăm mâine?'] : []);
+    session.stop();
+  }
+});
