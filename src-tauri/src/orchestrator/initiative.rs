@@ -151,7 +151,7 @@ impl Agent {
 
     /// Do background work on the model while nobody needs it. `None` if someone does. On
     /// success the queue stays held through the returned guard.
-    async fn unless_needed<T>(
+    pub(super) async fn unless_needed<T>(
         &self,
         work: impl Future<Output = Result<T>>,
     ) -> Result<Option<(MutexGuard<'_, ()>, T)>> {

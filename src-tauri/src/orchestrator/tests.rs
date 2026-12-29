@@ -53,6 +53,8 @@ struct ScriptedModel {
     /// unless a test says otherwise. And what was sent along with that question.
     wish: Mutex<Option<Value>>,
     judged: Mutex<Vec<ChatRequest>>,
+    /// Prompts it was given to read ahead of the next message, also not scripted.
+    warmed: Mutex<Vec<ChatRequest>>,
     running: AtomicUsize,
     overlapped: AtomicBool,
 }
@@ -87,6 +89,10 @@ impl ModelAdapter for ScriptedModel {
             let mut ahead = ahead;
             ahead.as_object_mut().unwrap().entry("citation").or_insert_with(|| said.trim().into());
             return Ok(Completion { content: ahead.to_string(), ..Default::default() });
+        }
+        if req.max_tokens == Some(1) {
+            self.warmed.lock().unwrap().push(req);
+            return Ok(Completion::default());
         }
         if req.json_schema.as_ref().is_some_and(|s| s["properties"].get("remind").is_some()) {
             self.judged.lock().unwrap().push(req);
@@ -572,6 +578,7 @@ async fn recalled_turns_are_dated_labelled_and_not_repeated() {
     let s = setup_with(8192, embed.port);
     s.record(Role::User, "My sister Ana moved to Lisbon", "2026-03-02T10:00:00+02:00").await;
     s.record(Role::Assistant, "How does your sister Ana like Lisbon?", "2026-03-02T10:00:09+02:00").await;
+    talk(&s, 150).await;
     for i in 0..10 {
         let role = if i % 2 == 0 { Role::User } else { Role::Assistant };
         s.record(role, &format!("still about Lisbon {i}"), "2026-12-28T13:00:00+02:00").await;
@@ -585,7 +592,7 @@ async fn recalled_turns_are_dated_labelled_and_not_repeated() {
 }
 
 #[tokio::test]
-async fn a_full_context_drops_memories_first_and_then_old_turns() {
+async fn a_full_context_drops_the_oldest_turns_and_leaves_room_for_the_reply() {
     let embed = serve_embeddings().await.unwrap();
     let s = setup_with(4096, embed.port);
     s.record(Role::User, &format!("gardening {}", "tomato ".repeat(300)), "2026-03-02T10:00:00+02:00").await;
@@ -599,12 +606,122 @@ async fn a_full_context_drops_memories_first_and_then_old_turns() {
     let tools: usize = req.tools.iter().map(|t| context::estimate_tokens(&t.parameters.to_string())).sum();
     assert!(size + tools + 1000 <= 4096, "{size} + {tools} leaves no room for the reply");
     let all: String = req.messages.iter().map(|m| m.content.as_str()).collect();
-    assert!(!all.contains("tomato tomato"), "memories go first");
-    assert!(!all.contains("turn 0 ") && all.contains("turn 9 "), "the oldest turns go next");
+    assert!(!all.contains("turn 0 ") && all.contains("turn 9 ") && all.contains("turn 8 "), "{all}");
+    assert!(all.contains("tomato tomato"), "what matches the message is worth more than the oldest of them");
     assert!(all.contains("more about tomato gardening\n\n[Answer in "));
 
     let err = s.send(&"far too long ".repeat(2000)).await.unwrap_err().to_string();
     assert!(err.contains("too long") && err.contains("context size"), "{err}");
+}
+
+/// Records `n` turns of about 40 tokens, a minute apart, starting at 10:00.
+async fn talk(s: &Setup, n: usize) {
+    for i in 0..n {
+        let role = if i % 2 == 0 { Role::User } else { Role::Assistant };
+        let at = format!("2026-12-28T{}:{:02}:00+02:00", 10 + i / 60, i % 60);
+        s.record(role, &format!("turn {i}: {}", "gardens ".repeat(15)), &at).await;
+    }
+}
+
+fn size(req: &ChatRequest) -> usize {
+    let tools: usize = req.tools.iter().map(|t| context::estimate_tokens(&t.parameters.to_string())).sum();
+    req.messages.iter().map(|m| context::estimate_tokens(&m.content)).sum::<usize>() + tools
+}
+
+#[tokio::test]
+async fn the_prompt_holds_as_much_of_the_conversation_as_fits() {
+    let mut seen = Vec::new();
+    for window in [4096, 8192, 16384, 32768] {
+        let s = setup_with(window, NO_EMBED);
+        talk(&s, 200).await;
+        s.send("go on").await.unwrap();
+        let req = s.model.last_request();
+        let turns = req.messages.iter().filter(|m| m.content.contains("turn ")).count();
+        assert!(req.messages.iter().any(|m| m.content.contains("turn 199:")));
+        assert!(size(&req) + 1024 <= window, "{} of {window}", size(&req));
+        seen.push(turns);
+    }
+    assert!(seen[0] >= 6 && seen[1] >= 25 && seen[2] >= 70 && seen[3] >= 150, "{seen:?}");
+}
+
+#[tokio::test]
+async fn a_full_prompt_gives_up_half_at_once_while_nobody_waits() {
+    let s = setup();
+    let answer: &'static str = "a longer answer about the garden and what grows there in spring and in summer, all of it quite nice";
+    let message = format!("tell me more {}", "about the gardens ".repeat(12));
+    let first_turn = |req: &ChatRequest| req.messages[1].content.clone();
+    let mut starts: Vec<String> = Vec::new();
+    for i in 0..90 {
+        s.model.then([Step::Say(answer)]);
+        s.send(&format!("{i}: {message}")).await.unwrap();
+        s.until(|s| !s.agent.is_busy()).await;
+        let req = s.model.last_request();
+        assert!(size(&req) + 1024 <= 8192, "{}", size(&req));
+        if i > 0 {
+            starts.push(first_turn(&req));
+        }
+    }
+    let moves = starts.windows(2).filter(|w| w[0] != w[1]).count();
+    assert!((2..=5).contains(&moves), "{moves} moves in 90 messages");
+    // Each time the model had read the shorter prompt before the message came.
+    let warmed = s.model.warmed.lock().unwrap().clone();
+    assert!(warmed.len() == moves || warmed.len() == moves + 1, "{} for {moves}", warmed.len());
+    let requests = s.model.requests();
+    for early in &warmed[..moves] {
+        let next = requests.iter().skip(1).find(|r| first_turn(r) == first_turn(early)).unwrap();
+        let known = &early.messages[..early.messages.len() - 1];
+        assert!(known.len() > 10 && next.messages[..known.len()] == *known);
+        assert!(!early.tools.is_empty());
+        assert_ne!(early.messages[1].role, "assistant");
+    }
+}
+
+#[tokio::test]
+async fn a_small_context_does_not_move_on_every_message() {
+    for window in [3072, 4096, 6000] {
+        let s = setup_with(window, NO_EMBED);
+        talk(&s, 60).await;
+        let mut starts = Vec::new();
+        for i in 0..12 {
+            s.send(&format!("and then {i}?")).await.unwrap();
+            s.until(|s| !s.agent.is_busy()).await;
+            starts.push(s.model.last_request().messages[1].content.clone());
+        }
+        let moves = starts.windows(2).filter(|w| w[0] != w[1]).count();
+        assert!(moves <= 3, "{moves} moves at {window}");
+    }
+}
+
+#[tokio::test]
+async fn a_long_conversation_does_not_push_out_facts_about_the_message() {
+    let embed = serve_embeddings().await.unwrap();
+    for window in [4096, 8192] {
+        let s = setup_with(window, embed.port);
+        s.agent.memory().remember("The user is allergic to peanuts.", "other").await.unwrap();
+        talk(&s, 100).await;
+        let long = "and much more of the same ".repeat(window / 60);
+        s.send(&format!("Can I eat peanuts if I am allergic? {long}")).await.unwrap();
+        let last = s.model.last_request().messages.pop().unwrap().content;
+        assert!(last.contains("The user is allergic to peanuts."), "{window}");
+    }
+}
+
+#[tokio::test]
+async fn a_reminder_after_a_restart_does_not_wait_for_the_whole_conversation() {
+    let s = setup_with(32768, NO_EMBED);
+    talk(&s, 200).await;
+    let mut deliver = Vec::new();
+    for _ in 0..2 {
+        let due = s.schedule("Call mum", 5.0).await;
+        s.model.then([Step::Json(json!({"message": "Call mum!"}))]);
+        s.agent.speak_up(Occasion::Due(vec![due])).await.unwrap().unwrap();
+        deliver.push(s.model.last_request().messages.len());
+        // The next reply sees all of it again, and a reminder after that continues from there.
+        s.send("thanks").await.unwrap();
+        s.until(|s| !s.agent.is_busy()).await;
+        assert!(s.model.last_request().messages.len() > 150);
+    }
+    assert!(deliver[0] <= 12 && deliver[1] > 150, "{deliver:?}");
 }
 
 // ── Speaking first ────────────────────────────────────────────────────────────
@@ -892,6 +1009,27 @@ async fn a_message_sent_while_the_model_loads_is_answered_through_the_real_clien
     assert_eq!(chats[0]["chat_template_kwargs"]["enable_thinking"], false);
     let room = chats[0]["max_tokens"].as_u64().unwrap();
     assert!((1000..6000).contains(&room), "{room}");
+}
+
+#[tokio::test]
+async fn a_text_is_counted_once_until_another_model_runs() {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let n = asked.clone();
+    let stub = serve(move |_, body| {
+        n.fetch_add(1, Ordering::SeqCst);
+        async move { Response::json(200, json!({"tokens": vec![1; body.len()]})) }
+    })
+    .await
+    .unwrap();
+    let (state, process) = watch::channel(ServerState::Running { pid: 1 });
+    let server = LlamaServer::managed(stub.port, process);
+    let first = server.count_tokens("hello").await.unwrap();
+    assert_eq!(server.count_tokens("hello").await, Some(first));
+    assert_ne!(server.count_tokens("hello there").await, Some(first));
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+    state.send_replace(ServerState::Running { pid: 2 });
+    server.count_tokens("hello").await.unwrap();
+    assert_eq!(asked.load(Ordering::SeqCst), 3);
 }
 
 #[tokio::test]
@@ -1286,6 +1424,19 @@ async fn check_ins_are_planned_without_what_a_page_said() {
             assert!(seen.iter().any(|m| m.content.contains(kept)), "{message}: {kept}");
         }
     }
+}
+
+/// That prompt shares little with the one in the cache, so all of it has to be read.
+#[tokio::test]
+async fn planning_after_a_page_does_not_read_the_whole_conversation_again() {
+    let s = online("The bridge is closed.");
+    talk(&s, 40).await;
+    s.model.then([read(ARTICLE), Step::Say("Closed.")]);
+    s.send(&format!("What is {ARTICLE} about?")).await.unwrap();
+    s.noticed().await;
+    let seen = s.model.planning.lock().unwrap().pop().unwrap();
+    assert!(s.model.requests()[0].messages.len() > 20 && seen.len() < 16, "{}", seen.len());
+    assert!(seen.iter().any(|m| m.content.contains("turn 39:")));
 }
 
 #[tokio::test]

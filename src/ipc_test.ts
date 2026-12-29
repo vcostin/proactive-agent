@@ -62,6 +62,17 @@ Deno.test('listeners are attached before readiness is reported', async () => {
   disconnect();
 });
 
+Deno.test('personality commands use the contract names and argument shapes', async () => {
+  const fake = fakeTransport();
+  const settings = { personality: 'friend' as const, agent_name: 'Ada', own_text: '' };
+  await api.getPersonalitySettings();
+  await api.setPersonalitySettings(settings);
+  assertEquals(fake.calls, [
+    { command: 'get_personality_settings', args: undefined },
+    { command: 'set_personality_settings', args: { settings } },
+  ]);
+});
+
 Deno.test('internet commands use the contract names and argument shapes', async () => {
   const fake = fakeTransport();
   const settings = {

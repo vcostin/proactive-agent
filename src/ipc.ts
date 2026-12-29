@@ -8,8 +8,8 @@ import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { open as shellOpen } from '@tauri-apps/plugin-shell';
 import type {
   AssembledContext, ChatDelta, ChatPhase, ChatTurn, CuratedPiperVoice, DebugEvent,
-  DownloadProgress, Fact, Followup, GenSettings, InternetConfig, ModelInfo, ProactivityConfig,
-  SetupStatus, SidecarHealthEvent, SystemStatus, WebStep,
+  DownloadProgress, Fact, Followup, GenSettings, InternetConfig, ModelInfo, PersonalityConfig,
+  PersonalitySettings, ProactivityConfig, SetupStatus, SidecarHealthEvent, SystemStatus, WebStep,
 } from './types.ts';
 
 export interface BackendEvents {
@@ -121,6 +121,11 @@ export const api = {
     call<void>('set_proactivity_settings', { settings }),
   proactivityReady: () => call<void>('proactivity_ready'),
   quitApp: () => call<void>('quit_app'),
+
+  // Personality
+  getPersonalitySettings: () => call<PersonalitySettings>('get_personality_settings'),
+  setPersonalitySettings: (settings: PersonalityConfig) =>
+    call<void>('set_personality_settings', { settings }),
 
   // Internet
   getInternetSettings: () => call<InternetConfig>('get_internet_settings'),

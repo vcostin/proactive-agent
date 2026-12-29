@@ -10,8 +10,9 @@
 import { emit } from '@tauri-apps/api/event';
 import { mockIPC, mockWindows } from '@tauri-apps/api/mocks';
 import type {
-  ChatTurn, Fact, Followup, GenSettings, InternetConfig, ProactivityConfig, WebStep,
+  ChatTurn, Fact, Followup, GenSettings, InternetConfig, PersonalitySettings, ProactivityConfig, WebStep,
 } from '../types.ts';
+import { personalityProblem } from '../lib/personality.ts';
 import { searchUnfinished } from '../lib/web.ts';
 
 const params = new URLSearchParams(location.search);
@@ -89,6 +90,11 @@ let proactivity: ProactivityConfig = {
 };
 let internet: InternetConfig = {
   read_links: false, search: false, search_service: 'wikipedia', searxng_url: '', tavily_key: '',
+};
+let personality: PersonalitySettings = {
+  personality: 'assistant', agent_name: '', own_text: '',
+  assistant_text: 'You are the user\'s personal assistant, warm and practical. Keep replies short.',
+  friend_text: 'You are the user\'s friend, someone to talk with in the evening. You have opinions of your own.',
 };
 let voiceId = 'en_US-lessac-medium';
 const voices = [
@@ -216,6 +222,15 @@ function handle(cmd: string, args: Record<string, unknown>): unknown {
       readySeen = true;
       return null;
     case 'quit_app': throw 'The fake backend cannot quit. Close the browser tab.';
+
+    case 'get_personality_settings': return { ...personality };
+    case 'set_personality_settings': {
+      const next = { ...personality, ...args.settings as Partial<PersonalitySettings> };
+      const problem = personalityProblem(next, personality);
+      if (problem) throw `Not possible: ${problem}`;
+      personality = next;
+      return null;
+    }
 
     case 'get_internet_settings': return { ...internet };
     case 'set_internet_settings': {

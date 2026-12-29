@@ -5,6 +5,7 @@ import { ConfirmDialog } from '../common/Dialog.tsx';
 import { VoicePicker } from '../chat/VoicePicker.tsx';
 import { InternetSection } from './InternetSection.tsx';
 import { MemorySection } from './MemorySection.tsx';
+import { PersonalitySection } from './PersonalitySection.tsx';
 import { ProactivitySection } from './ProactivitySection.tsx';
 import { RepliesSection } from './RepliesSection.tsx';
 
@@ -37,6 +38,7 @@ export function SettingsView({ chat, onCheckSetup, onQuit }: Props) {
   return (
     <div className="page">
       <h1>Settings</h1>
+      <PersonalitySection />
       <RepliesSection />
       <InternetSection />
       <ProactivitySection />

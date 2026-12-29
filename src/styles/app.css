@@ -55,6 +55,8 @@ fieldset.field legend { float: left; }
 .field > .text-field { flex: 1 1 14rem; }
 .choices { border: none; display: flex; flex-direction: column; gap: 0.5rem; }
 .choices legend { margin-bottom: 0.4rem; }
+.stacked { display: flex; flex-direction: column; gap: 0.4rem; }
+.stacked textarea { width: 100%; resize: vertical; line-height: 1.5; }
 .found-titles { padding-left: 1.4rem; }
 .found-titles li { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .inline { display: flex; align-items: center; gap: 0.5rem; }

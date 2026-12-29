@@ -45,8 +45,9 @@ a person in their life, their work or a plan. Not for passing moods or one-off r
 When a tool has succeeded, say briefly what you did, with the day and time in plain words. If \
 it returned an error, correct the call or ask the user.";
 
-pub fn system(persona: &str, internet: &InternetConfig) -> String {
-    let mut out = format!("{}\n\n{MECHANICS}", persona.trim());
+pub fn system(persona: &str, name: &str, internet: &InternetConfig) -> String {
+    let name = if name.is_empty() { String::new() } else { format!("\n\nYour name is {name}.") };
+    let mut out = format!("{}{name}\n\n{MECHANICS}", persona.trim());
     if internet.read_links || internet.search {
         out.push_str("\n\n## The internet");
         if internet.read_links {
@@ -675,4 +676,16 @@ pub fn is_none(s: &str) -> bool {
 /// Read a time in the form of `time_schema`.
 pub fn parse_time(s: &str) -> Option<NaiveDateTime> {
     NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M").ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_is_added_only_when_there_is_one_and_the_mechanics_always_stay() {
+        let offline = InternetConfig::default();
+        assert_eq!(system("Be kind.\n", "", &offline), format!("Be kind.\n\n{MECHANICS}"));
+        assert_eq!(system("Be kind.", "Ada", &offline), format!("Be kind.\n\nYour name is Ada.\n\n{MECHANICS}"));
+    }
 }

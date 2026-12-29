@@ -6,6 +6,7 @@ pub mod config;
 pub mod memory;
 mod monitor;
 pub mod orchestrator;
+pub mod personality;
 pub mod platform;
 pub mod proactivity;
 pub mod setup;
@@ -170,6 +171,8 @@ pub fn run() {
             commands::proactivity::set_proactivity_settings,
             commands::proactivity::proactivity_ready,
             commands::proactivity::quit_app,
+            commands::personality::get_personality_settings,
+            commands::personality::set_personality_settings,
             commands::internet::get_internet_settings,
             commands::internet::set_internet_settings,
             commands::internet::test_search,

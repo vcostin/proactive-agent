@@ -1,6 +1,9 @@
 //! What the conversation needs to know about the model server besides chatting:
 //! whether it can answer, how much context it really has, and how text tokenizes.
 
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
@@ -8,6 +11,8 @@ use async_trait::async_trait;
 use reqwest::{Client, StatusCode};
 use serde_json::{json, Value};
 use tokio::sync::watch;
+
+use super::lock;
 
 /// Life of the chat server process, as reported by `sidecars`.
 #[derive(Debug, Clone, PartialEq)]
@@ -37,10 +42,33 @@ const LOAD_LIMIT: Duration = Duration::from_secs(600);
 const UNMANAGED_GRACE: Duration = Duration::from_secs(2);
 const POLL: Duration = Duration::from_millis(200);
 
+/// Counted texts to remember, which is several full contexts of short messages.
+const MAX_COUNTED: usize = 50_000;
+
 pub struct LlamaServer {
     client: Client,
     base_url: String,
     process: Option<watch::Receiver<ServerState>>,
+    counted: Mutex<Counted>,
+}
+
+/// How many tokens a text has. Every prompt holds the same messages as the one before, and
+/// counting takes a request for each.
+#[derive(Default)]
+struct Counted {
+    /// The server that counted. Another one can have another model.
+    by: Option<ServerState>,
+    /// By hash and length of the text.
+    sizes: HashMap<(u64, usize), usize>,
+}
+
+impl Counted {
+    fn of(&mut self, server: Option<ServerState>) -> &mut HashMap<(u64, usize), usize> {
+        if self.by != server || self.sizes.len() >= MAX_COUNTED {
+            *self = Self { by: server, sizes: HashMap::new() };
+        }
+        &mut self.sizes
+    }
 }
 
 impl LlamaServer {
@@ -59,7 +87,7 @@ impl LlamaServer {
             .timeout(Duration::from_secs(2))
             .build()
             .expect("static HTTP client config is valid");
-        Self { client, base_url, process }
+        Self { client, base_url, process, counted: Mutex::default() }
     }
 
     fn process_state(&self) -> Option<ServerState> {
@@ -112,6 +140,12 @@ impl ModelServer for LlamaServer {
     }
 
     async fn count_tokens(&self, text: &str) -> Option<usize> {
+        let mut hash = DefaultHasher::new();
+        text.hash(&mut hash);
+        let (key, by) = ((hash.finish(), text.len()), self.process_state());
+        if let Some(size) = lock(&self.counted).of(by.clone()).get(&key) {
+            return Some(*size);
+        }
         let resp = self
             .client
             .post(format!("{}/tokenize", self.base_url))
@@ -120,6 +154,10 @@ impl ModelServer for LlamaServer {
             .await
             .ok()?;
         let body: Value = resp.error_for_status().ok()?.json().await.ok()?;
-        body["tokens"].as_array().map(Vec::len)
+        let size = body["tokens"].as_array()?.len();
+        if self.process_state() == by {
+            lock(&self.counted).of(by).insert(key, size);
+        }
+        Some(size)
     }
 }

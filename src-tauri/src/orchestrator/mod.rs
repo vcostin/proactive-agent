@@ -16,6 +16,7 @@ mod reply;
 #[doc(hidden)]
 pub mod testing;
 mod tools;
+mod window;
 
 #[cfg(test)]
 mod tests;
@@ -104,7 +105,7 @@ pub struct Agent {
     queue: tokio::sync::Mutex<()>,
     /// User messages being answered or queued.
     users: AtomicUsize,
-    /// Replies being looked over for something to follow up on.
+    /// Replies being looked over for something to follow up on, and for room after them.
     noticing: AtomicUsize,
     /// Tells background work on the model to give way, because something is waiting for it.
     give_way: Notify,
@@ -186,6 +187,8 @@ impl Agent {
     pub async fn between_replies<T>(&self, f: impl std::future::Future<Output = T>) -> T {
         self.give_way.notify_waiters();
         let _turn = self.queue.lock().await;
+        // A new server has read nothing yet, so there is nothing to continue.
+        *lock(&self.window_start) = None;
         f.await
     }
 
@@ -206,16 +209,19 @@ impl Agent {
     pub async fn send_message(self: &Arc<Self>, input: String, on_event: EventSink) -> Result<ChatTurn> {
         let epoch = self.epoch.load(Ordering::SeqCst);
         let (turn, exchange) = self.answer(input, on_event, epoch).await?;
-        if let Some(exchange) = exchange {
-            self.noticing.fetch_add(1, Ordering::SeqCst);
-            let agent = self.clone();
-            tokio::spawn(async move {
+        self.noticing.fetch_add(1, Ordering::SeqCst);
+        let agent = self.clone();
+        tokio::spawn(async move {
+            if let Some(exchange) = exchange {
                 if let Err(e) = agent.notice(exchange, epoch).await {
                     eprintln!("[ORCHESTRATOR] could not look for something to follow up on: {e:#}");
                 }
-                agent.noticing.fetch_sub(1, Ordering::SeqCst);
-            });
-        }
+            }
+            if let Err(e) = agent.make_room_ahead(epoch).await {
+                eprintln!("[ORCHESTRATOR] could not make room for the next message: {e:#}");
+            }
+            agent.noticing.fetch_sub(1, Ordering::SeqCst);
+        });
         Ok(turn)
     }
 
@@ -294,7 +300,7 @@ impl Agent {
             let wanted = self.config.read().await.internet.read_links;
             request = format!("{request}\n{}", prompt::link_note(cfg.internet.read_links, wanted));
         }
-        let mut parts = self.parts_for(&request, Some(input), true, &cfg).await?;
+        let mut parts = self.parts_for(&request, Some(input), true, &cfg, limits).await?;
         let steps = self.web_steps();
         if let Some(url) = lookup::just_read(&parts.history, &steps).filter(|_| !parts.pages.is_empty()) {
             parts.input = format!("{}\n{}", parts.input, prompt::read_again_note(&url));
@@ -407,7 +413,10 @@ impl Agent {
         }
         // What the user has planned is for the user to say, not for a page.
         let messages = if lookup.exposed() {
-            let parts = lookup::without_web(exchange.into_parts(), &steps);
+            let mut parts = lookup::without_web(exchange.into_parts(), &steps);
+            // This prompt has little in common with the one in the cache, so it is kept short.
+            // What the user plans is in the last messages.
+            parts.history.drain(..parts.history.len().saturating_sub(limits.keep_turns));
             let mut messages = match context::fit(parts, limits, &*self.server, &*self.tools.clock).await {
                 Ok(prompt) => prompt.messages,
                 Err(e) => {
@@ -434,7 +443,7 @@ impl Agent {
     }
 
     /// The prompt for `input`. `query` finds memories; `with_pending` lists the
-    /// follow-ups, which a due message must not mention. Every kind of call starts with the same system prompt, tools and turns, so
+    /// follow-ups, which a due message must not mention; that is also the one with a deadline. Every kind of call starts with the same system prompt, tools and turns, so
     /// that none of them costs another its prompt cache.
     async fn prompt_for(
         &self,
@@ -443,14 +452,25 @@ impl Agent {
         with_pending: bool,
     ) -> Result<Prompt> {
         let (cfg, limits) = self.settings().await;
-        let parts = self.parts_for(input, query, with_pending, &cfg).await?;
+        let parts = self.parts_for(input, query, with_pending, &cfg, limits).await?;
         let prompt = context::fit(parts, limits, &*self.server, &*self.tools.clock).await?;
-        *lock(&self.window_start) = prompt.oldest_turn.clone();
+        if with_pending {
+            *lock(&self.window_start) = prompt.oldest_turn.clone();
+        }
         Ok(prompt)
     }
 
-    async fn parts_for(&self, input: &str, query: Option<&str>, with_pending: bool, cfg: &AppConfig) -> Result<Parts> {
-        let history = self.conversation(cfg.recent_turns_window)?;
+    async fn parts_for(&self, input: &str, query: Option<&str>, with_pending: bool, cfg: &AppConfig, limits: Limits) -> Result<Parts> {
+        let internet = &cfg.internet;
+        let (system, tools) = (prompt::system(cfg.persona(), &cfg.agent_name, internet), tools::specs(internet));
+        let size = context::tokens(&*self.server, input).await;
+        let room = window::room(&system, &tools, size, limits, &*self.server).await;
+        let window::Stretch { turns: mut history, moved } = self.stretch(room, limits).await?;
+        if moved && !with_pending {
+            // A due message has a deadline, which reading a long conversation anew could miss.
+            // The next reply does that.
+            history.drain(..history.len().saturating_sub(limits.keep_turns));
+        }
         let recall = match query {
             Some(q) => self.recall(q, cfg.top_k_semantic, cfg.top_k_episodic, &history).await,
             None => Recall::default(),
@@ -463,11 +483,10 @@ impl Agent {
             None => Vec::new(),
         };
         let followups = if with_pending { self.tools.followups.pending().await } else { Vec::new() };
-        let internet = &cfg.internet;
         let pages = if internet.read_links || internet.search { lookup::pages_read(&history, &self.web_steps()) } else { vec![] };
         Ok(Parts {
-            system: prompt::system(&cfg.persona_prompt, internet),
-            tools: tools::specs(internet),
+            system,
+            tools,
             history,
             recall,
             other_facts,
@@ -499,18 +518,6 @@ impl Agent {
         // Thinking uses up reply space too.
         let reserve = if cfg.thinking { (window / 3).min(4096) } else { (window / 4).min(1024) };
         Limits { window, reserve, keep_turns: cfg.recent_turns_window }
-    }
-
-    /// The turns that belong in the prompt: from where the last prompt started, until that
-    /// gets twice as long as wanted, then only the wanted number again.
-    fn conversation(&self, wanted: usize) -> Result<Vec<StoredTurn>> {
-        let mut turns = self.memory().recent_turns(wanted * 2)?;
-        let start = lock(&self.window_start).clone();
-        let from = start
-            .and_then(|id| turns.iter().position(|t| t.id == id))
-            .unwrap_or(turns.len().saturating_sub(wanted));
-        turns.drain(..from);
-        Ok(turns)
     }
 
     async fn recall(&self, query: &str, facts: usize, turns: usize, in_prompt: &[StoredTurn]) -> Recall {

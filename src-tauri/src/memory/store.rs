@@ -142,6 +142,27 @@ impl MemoryStore {
         })
     }
 
+    /// The latest turns that together have at most `bytes` of text, in chronological order.
+    pub fn latest_turns(&self, bytes: usize) -> Result<Vec<StoredTurn>> {
+        self.with_db(|db| {
+            // Rows are read one by one along the index, so a long history costs nothing.
+            let mut stmt = db.prepare_cached(
+                "SELECT id, role, content, created_at FROM turns ORDER BY created_at DESC, seq DESC",
+            )?;
+            let (mut turns, mut size) = (Vec::new(), 0);
+            for turn in stmt.query_map([], row_to_turn)? {
+                let turn = turn?;
+                size += turn.content.len();
+                if size > bytes && !turns.is_empty() {
+                    break;
+                }
+                turns.push(turn);
+            }
+            turns.reverse();
+            Ok(turns)
+        })
+    }
+
     /// Store a long-term fact. Returns `None` when the same text is already known.
     pub async fn remember(&self, text: &str, category: &str) -> Result<Option<Fact>> {
         self.remember_at(text, category, Utc::now()).await

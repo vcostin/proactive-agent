@@ -145,6 +145,21 @@ export interface ProactivityConfig {
   hello_time: string;
 }
 
+export type Personality = 'assistant' | 'friend' | 'custom';
+
+export interface PersonalityConfig {
+  personality: Personality;
+  /** Empty: it has no name. */
+  agent_name: string;
+  /** The user's own text, also while another personality is chosen. */
+  own_text: string;
+}
+
+export interface PersonalitySettings extends PersonalityConfig {
+  assistant_text: string;
+  friend_text: string;
+}
+
 export interface InternetConfig {
   read_links: boolean;
   search: boolean;
