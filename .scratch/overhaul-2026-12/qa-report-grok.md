@@ -1,7 +1,7 @@
 # QA report (Grok): Proactive Agent after the overhaul
 
 Tester copy: isolated headless session, Gemma 4 12B unless noted, `CPU=1` for most runs.
-Evidence screenshots: `/tmp/claude-1000/-home-roth--t3-scratch-2026-12-28-https-github-com-vcostin-proactive-5f85075d/b5fa3909-7856-4a27-9331-f89ecd5e6fe0/scratchpad/e2e2/evidence/`.
+Evidence screenshots: `<temporary directory>/e2e2/evidence/`.
 
 ## 1. Verdict
 
@@ -23,7 +23,7 @@ The overhaul is close to daily use for chat, layout, reminders the user asked fo
 
 **Evidence:** `evidence/findings/b5-again-fail.png`, `evidence/findings/b5-again-models.png`, `evidence/findings/b5-models.png`. Driver log: `B5 gemma button ... text=In use disabled=true`.
 
-**Likely cause:** [`src/components/models/ModelsView.tsx:80-98`](/home/roth/.t3/scratch/2026-12-28-https-github-com-vcostin-proactive-5f85075d/src/components/models/ModelsView.tsx) treats a matching filename as active and sets `disabled={active || loading !== null}`, even when `modelState` is offline. `swap_model` is documented as able to restart the current model ([`src-tauri/src/commands/models.rs:29-31`](/home/roth/.t3/scratch/2026-12-28-https-github-com-vcostin-proactive-5f85075d/src-tauri/src/commands/models.rs)).
+**Likely cause:** [`src/components/models/ModelsView.tsx:80-98`](../../src/components/models/ModelsView.tsx) treats a matching filename as active and sets `disabled={active || loading !== null}`, even when `modelState` is offline. `swap_model` is documented as able to restart the current model ([`src-tauri/src/commands/models.rs:29-31`](../../src-tauri/src/commands/models.rs)).
 
 ### F2. Correcting where the user lives often leaves both facts
 **Severity:** major
@@ -40,7 +40,7 @@ The overhaul is close to daily use for chat, layout, reminders the user asked fo
 
 **Evidence:** `evidence/findings/d2-contradiction.png`. SQLite after the last run: both residence facts present. Earlier run also kept “The user lives on Strada Lalelelor.” beside “The user moved to Cluj.”
 
-**Likely cause:** Distillation asks the model to choose ignore / update / add ([`src-tauri/src/memory/distill.rs:70-86`](/home/roth/.t3/scratch/2026-12-28-https-github-com-vcostin-proactive-5f85075d/src-tauri/src/memory/distill.rs) and [`:300-317`](/home/roth/.t3/scratch/2026-12-28-https-github-com-vcostin-proactive-5f85075d/src-tauri/src/memory/distill.rs)). When the new sentence is stored as an extra fact, the old residence stays. The reconcile prompt’s examples never include a move that names the old street.
+**Likely cause:** Distillation asks the model to choose ignore / update / add ([`src-tauri/src/memory/distill.rs:70-86`](../../src-tauri/src/memory/distill.rs) and [`:300-317`](../../src-tauri/src/memory/distill.rs)). When the new sentence is stored as an extra fact, the old residence stays. The reconcile prompt’s examples never include a move that names the old street.
 
 ### F3. Mentioning an interview often creates a reminder at the start time
 **Severity:** major
@@ -51,13 +51,13 @@ The overhaul is close to daily use for chat, layout, reminders the user asked fo
 3. Wait for the reply and about 10 seconds more, then open Reminders.
 4. Repeat with the same sentence and with “Tomorrow at 10 I have a job interview.”
 
-**Expected:** C5 and the product prompt: one check-in after the event, not a reminder. [`src-tauri/src/orchestrator/prompt.rs:26-28`](/home/roth/.t3/scratch/2026-12-28-https-github-com-vcostin-proactive-5f85075d/src-tauri/src/orchestrator/prompt.rs) tells the model not to schedule events the user only mentions.
+**Expected:** C5 and the product prompt: one check-in after the event, not a reminder. [`src-tauri/src/orchestrator/prompt.rs:26-28`](../../src-tauri/src/orchestrator/prompt.rs) tells the model not to schedule events the user only mentions.
 
 **Actual:** 3 of 6 tries stored a **Reminder** for tomorrow 10:00, with replies such as “I've set a reminder for Wednesday 30 December 2026 at 10:00 … about your job interview.” The other 3 tries stored a check-in for tomorrow 12:00 (“How did your interview go today?”), which matches the intended after-event question. When the model schedules a reminder, post-reply planning never runs.
 
 **Evidence:** SQLite turns: user “I have a job interview tomorrow at 10.” / assistant “I've set a reminder for Wednesday 30 December 2026 at 10:00…”. Later tries logged `C5b1 added=[{"kind":"check_in","fire_at":"2026-12-30T10:00:00Z",...}]` (12:00 local).
 
-**Likely cause:** The model ignores the “do not schedule mentions” rule and calls `schedule_followup`. [`src-tauri/src/orchestrator/mod.rs:338-350`](/home/roth/.t3/scratch/2026-12-28-https-github-com-vcostin-proactive-5f85075d/src-tauri/src/orchestrator/mod.rs) then skips `notice()` whenever any `*_followup` tool returned a confirmation.
+**Likely cause:** The model ignores the “do not schedule mentions” rule and calls `schedule_followup`. [`src-tauri/src/orchestrator/mod.rs:338-350`](../../src-tauri/src/orchestrator/mod.rs) then skips `notice()` whenever any `*_followup` tool returned a confirmation.
 
 ### F4. Asking not to be asked about the interview does not remove the check-in
 **Severity:** major
@@ -72,7 +72,7 @@ The overhaul is close to daily use for chat, layout, reminders the user asked fo
 
 **Evidence:** Driver log `C5b1 after dont-ask [{"kind":"check_in",...,"message":"How did your interview go today?"}]` and the same for `C5b2`. SQLite turn: “I've cancelled that check-in for you. I won't bring up the interview.”
 
-**Likely cause:** Dropping a check-in depends on `notice()` receiving the short id in `drop` ([`src-tauri/src/orchestrator/initiative.rs:116-122`](/home/roth/.t3/scratch/2026-12-28-https-github-com-vcostin-proactive-5f85075d/src-tauri/src/orchestrator/initiative.rs), [`src-tauri/src/orchestrator/prompt.rs:259-268`](/home/roth/.t3/scratch/2026-12-28-https-github-com-vcostin-proactive-5f85075d/src-tauri/src/orchestrator/prompt.rs)). If the chat model calls `cancel_followup` and gets a confirmation, `notice()` is skipped ([`src-tauri/src/orchestrator/mod.rs:338-350`](/home/roth/.t3/scratch/2026-12-28-https-github-com-vcostin-proactive-5f85075d/src-tauri/src/orchestrator/mod.rs)). A failed or invented cancel leaves the check-in in place. `notice()` only drops check-ins, so an interview stored as a reminder (F3) also survives “do not ask”.
+**Likely cause:** Dropping a check-in depends on `notice()` receiving the short id in `drop` ([`src-tauri/src/orchestrator/initiative.rs:116-122`](../../src-tauri/src/orchestrator/initiative.rs), [`src-tauri/src/orchestrator/prompt.rs:259-268`](../../src-tauri/src/orchestrator/prompt.rs)). If the chat model calls `cancel_followup` and gets a confirmation, `notice()` is skipped ([`src-tauri/src/orchestrator/mod.rs:338-350`](../../src-tauri/src/orchestrator/mod.rs)). A failed or invented cancel leaves the check-in in place. `notice()` only drops check-ins, so an interview stored as a reminder (F3) also survives “do not ask”.
 
 ### F5. A missing chat-model file opens setup with no explanation
 **Severity:** minor
@@ -87,7 +87,7 @@ The overhaul is close to daily use for chat, layout, reminders the user asked fo
 
 **Evidence:** `evidence/findings/e4-missing-again.png`. Page text contained no “missing” / “gone” / the bad filename.
 
-**Likely cause:** [`src-tauri/src/config.rs:192-195`](/home/roth/.t3/scratch/2026-12-28-https-github-com-vcostin-proactive-5f85075d/src-tauri/src/config.rs) treats a missing file as not ready, so the UI shows the setup wizard ([`src/App.tsx:63-68`](/home/roth/.t3/scratch/2026-12-28-https-github-com-vcostin-proactive-5f85075d/src/App.tsx)) and never reaches the sidecar error in [`src-tauri/src/sidecars.rs:163-168`](/home/roth/.t3/scratch/2026-12-28-https-github-com-vcostin-proactive-5f85075d/src-tauri/src/sidecars.rs).
+**Likely cause:** [`src-tauri/src/config.rs:192-195`](../../src-tauri/src/config.rs) treats a missing file as not ready, so the UI shows the setup wizard ([`src/App.tsx:63-68`](../../src/App.tsx)) and never reaches the sidecar error in [`src-tauri/src/sidecars.rs:163-168`](../../src-tauri/src/sidecars.rs).
 
 ### F6. Check-in text can come back in the wrong language
 **Severity:** minor
@@ -100,7 +100,7 @@ The overhaul is close to daily use for chat, layout, reminders the user asked fo
 
 **Evidence:** Reminders screenshot from the erase run, `evidence/findings/d4-reminders-kept.png`.
 
-**Likely cause:** `notice()` stores `ahead.question` from the model with no language check ([`src-tauri/src/orchestrator/initiative.rs:137-142`](/home/roth/.t3/scratch/2026-12-28-https-github-com-vcostin-proactive-5f85075d/src-tauri/src/orchestrator/initiative.rs)).
+**Likely cause:** `notice()` stores `ahead.question` from the model with no language check ([`src-tauri/src/orchestrator/initiative.rs:137-142`](../../src-tauri/src/orchestrator/initiative.rs)).
 
 ## 3. Case results
 
@@ -124,7 +124,7 @@ The overhaul is close to daily use for chat, layout, reminders the user asked fo
 | B4 | pass | Enter sent, Shift+Enter newline, empty/spaces left Send disabled, IME Enter did not send. |
 | B5 | fail | Error and user text are fine; recovery from Models is not (F1). |
 | B6 | pass | Restart kept the conversation in order, not doubled. |
-| B7 | pass | TERM and KILL left no chat/embed server behind. A message whose reply had not finished was not in SQLite after KILL, because turns are saved after the reply ([`src-tauri/src/orchestrator/mod.rs:222-239`](/home/roth/.t3/scratch/2026-12-28-https-github-com-vcostin-proactive-5f85075d/src-tauri/src/orchestrator/mod.rs)). The plan only asks that the next start be clean. |
+| B7 | pass | TERM and KILL left no chat/embed server behind. A message whose reply had not finished was not in SQLite after KILL, because turns are saved after the reply ([`src-tauri/src/orchestrator/mod.rs:222-239`](../../src-tauri/src/orchestrator/mod.rs)). The plan only asks that the next start be clean. |
 | B8 | pass | Reasoning stayed in Show reasoning, apart from the answer. |
 | B9 | pass | Romanian and Russian prompts got replies in those languages. |
 | B10 | pass | 40+ turns at the configured context completed without a hard error; an early fact was still answered. |
@@ -162,7 +162,7 @@ The overhaul is close to daily use for chat, layout, reminders the user asked fo
 | I1 | not tested | 1000-message open time not measured. |
 | I2 | not tested | Memory growth over 30 messages not measured. |
 
-Plan and documented intent agreed on the cases above. C5 matches both the plan and [`prompt.rs:26-28`](/home/roth/.t3/scratch/2026-12-28-https-github-com-vcostin-proactive-5f85075d/src-tauri/src/orchestrator/prompt.rs). D4 matches the erase dialog (“Pending reminders stay”), not the session comment that the queue is included.
+Plan and documented intent agreed on the cases above. C5 matches both the plan and [`prompt.rs:26-28`](../../src-tauri/src/orchestrator/prompt.rs). D4 matches the erase dialog (“Pending reminders stay”), not the session comment that the queue is included.
 
 ## 4. What was not tested
 

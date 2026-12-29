@@ -88,9 +88,9 @@ Removed: `chat_token`, `scheduler_updated`, `flush_due_deferred`, `fire_deferred
 - Test behaviour through public seams with a fake model, embedder or clock. No mocks of internals.
 - `export CARGO_BUILD_JOBS=8`: several builds run at once on this machine.
 - `binaries/` and `models/` are gitignored. In a worktree, symlink them from
-  `/home/roth/Work/proactive-agent/`, treat them as read-only, and do not commit the links.
+  `~/Work/proactive-agent/`, treat them as read-only, and do not commit the links.
 - Never touch the real `~/.config/com.proactive.agent`, `~/.local/share/com.proactive.agent`
-  or `/home/roth/Work/proactive-agent/data`. To run the app set `XDG_CONFIG_HOME` and
+  or `~/Work/proactive-agent/data`. To run the app set `XDG_CONFIG_HOME` and
   `XDG_DATA_HOME` to temporary directories.
 - One model server on the GPU at a time: wrap live model runs in
   `flock /tmp/proactive-agent-gpu.lock`, on ports 18100 to 18199, and stop what you start.

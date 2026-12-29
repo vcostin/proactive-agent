@@ -13,7 +13,7 @@ Four more problems will be met in the first days: you cannot scroll up while a r
 - The real app ran in a hidden KWin session with its own D-Bus, sound server, settings and data. The model ran on the graphics card for everything that depends on its answers, and on the processor elsewhere.
 - **Real input** (keyboard, mouse and wheel events from the compositor): A4, Enter and Shift+Enter in B4, H2, H3, and the scrolling checks. **JavaScript events** (setting the field, `click()`): almost all other chat, settings and model cases. IME was only a synthetic event.
 - Speech was played into a virtual microphone. The desktop notification service was a stand-in that records notifications.
-- Evidence is in `$H/evidence/`, where `$H` is `/tmp/claude-1000/-home-roth--t3-scratch-2026-12-28-https-github-com-vcostin-proactive-5f85075d/b5fa3909-7856-4a27-9331-f89ecd5e6fe0/scratchpad/e2e`. Where no file is named, the evidence is what I read in the run's output, quoted here.
+- Evidence is in `$H/evidence/`, where `$H` is `<temporary directory>/e2e`. Where no file is named, the evidence is what I read in the run's output, quoted here.
 - "n/m" means it happened in n of m tries.
 
 ## 2. Findings
