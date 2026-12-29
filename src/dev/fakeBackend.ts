@@ -98,6 +98,7 @@ const voices = [
 let modelFile = '/home/you/models/Qwen3-8B-Q5_K_M.gguf';
 
 let stopRequested = false;
+let speechId = 0;
 
 /** Plays what a message would look up, and says what to answer with. */
 async function lookUp(message: string): Promise<{ steps: WebStep[]; text?: string }> {
@@ -232,7 +233,9 @@ function handle(cmd: string, args: Record<string, unknown>): unknown {
     }
 
     case 'stop_speaking': return null;
-    case 'speak_text': console.info('[fake] speak:', args.text); return null;
+    case 'begin_reply_speech': return ++speechId;
+    case 'add_reply_speech':
+    case 'speak_next': console.info('[fake] speak:', args.pieces); return null;
     case 'start_voice_input':
       setTimeout(() => void emit('voice_transcript', 'What do I have tomorrow?'), 4000);
       return null;

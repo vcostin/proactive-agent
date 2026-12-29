@@ -1,4 +1,5 @@
 use super::*;
+use crate::audio::{Speaker, SpeechPiece};
 
 /// Download a curated Piper voice (onnx + json) into `models/tts/`.
 /// Emits `download_progress` while fetching. Does not change `tts_voice_id`.
@@ -54,7 +55,7 @@ pub async fn list_curated_voices(
     Ok(crate::audio::list_curated_piper_voices(&tts_dir))
 }
 
-/// Currently selected Piper voice id (may fall back at speak time if files missing).
+/// The selected voice. If its files are missing, the default voice speaks.
 #[tauri::command]
 pub async fn get_tts_voice(config: State<'_, SharedConfig>) -> CmdResult<String> {
     let cfg = config.read().await;
@@ -92,46 +93,45 @@ pub async fn set_tts_voice(
 pub async fn preview_voice(
     voice_id: String,
     config: State<'_, SharedConfig>,
-    piper_speak: State<'_, SharedPiperSpeak>,
+    speaker: State<'_, Speaker>,
     app_handle: tauri::AppHandle,
 ) -> CmdResult<()> {
     let tts_dir = config.read().await.models_dir.join("tts");
     if !crate::audio::piper_voice_pair_present(&tts_dir, &voice_id) {
         download_curated_voice_emitting(&voice_id, &tts_dir, &app_handle).await?;
     }
-    let speak = piper_speak.inner().clone();
-    speak.preview(&voice_id).await.map_err(|e| format!("The voice could not be played: {e:#}"))
+    speaker.preview(&voice_id).await.map_err(|e| format!("The voice could not be played: {e:#}"))
 }
 
-/// Speak `text` through the default audio output using Piper TTS.
-/// Fire-and-forget — returns immediately, audio plays in the background.
-/// Uses the configured Piper voice id (falls back to the default when files are missing).
-/// Starting speak replaces any in-flight Piper playback.
+/// A reply is about to be read aloud. Ends the reading of the one before it, and returns the
+/// number that its pieces are sent with.
 #[tauri::command]
-pub async fn speak_text(
-    text: String,
-    config: State<'_, SharedConfig>,
-    piper_speak: State<'_, SharedPiperSpeak>,
+pub async fn begin_reply_speech(config: State<'_, SharedConfig>, speaker: State<'_, Speaker>) -> CmdResult<u64> {
+    let voice_id = config.read().await.tts_voice_id.clone();
+    speaker.begin_reply(&voice_id).map_err(|e| format!("{e:#}"))
+}
+
+/// The next pieces of a reply, in the order in which they are to be heard. Returns at once.
+/// Pieces of a reply that is no longer read aloud are ignored.
+#[tauri::command]
+pub async fn add_reply_speech(
+    reply: u64,
+    pieces: Vec<SpeechPiece>,
+    last: bool,
+    speaker: State<'_, Speaker>,
 ) -> CmdResult<()> {
-    // Guard against unbounded piper stdin input
-    const MAX_TTS_BYTES: usize = 4 * 1024;
-    if text.len() > MAX_TTS_BYTES {
-        return Err(format!(
-            "text too long for TTS ({} bytes, max {MAX_TTS_BYTES})",
-            text.len()
-        ));
-    }
+    speaker.add(reply, pieces, last).map_err(|e| format!("{e:#}"))
+}
 
-    let voice_id = {
-        let cfg = config.read().await;
-        cfg.tts_voice_id.clone()
-    };
-
-    let speak = piper_speak.inner().clone();
-    tauri::async_runtime::spawn(async move {
-        let _ = speak.speak(&text, &voice_id).await;
-    });
-    Ok(())
+/// Speak a message of its own. If a reply is being read, it comes after the current sentence.
+#[tauri::command]
+pub async fn speak_next(
+    pieces: Vec<SpeechPiece>,
+    config: State<'_, SharedConfig>,
+    speaker: State<'_, Speaker>,
+) -> CmdResult<()> {
+    let voice_id = config.read().await.tts_voice_id.clone();
+    speaker.say_next(&voice_id, pieces).map_err(|e| format!("{e:#}"))
 }
 
 /// Start microphone capture and STT loop.
@@ -142,7 +142,7 @@ pub async fn start_voice_input(
     voice_session: State<'_, SharedVoiceSession>,
     audio_energy: State<'_, SharedAudioEnergy>,
     stt_engine: State<'_, SharedSttEngine>,
-    piper_speak: State<'_, SharedPiperSpeak>,
+    speaker: State<'_, Speaker>,
     app_handle: tauri::AppHandle,
 ) -> CmdResult<()> {
     let stt = stt_engine
@@ -183,7 +183,7 @@ pub async fn start_voice_input(
         started.sample_rate,
         started.channels,
         {
-            let playback = piper_speak.gate();
+            let playback = speaker.gate();
             move || playback.is_audible()
         },
         app_handle,
@@ -211,8 +211,13 @@ pub async fn stop_voice_input(
     Ok(())
 }
 
-/// Stop speaking immediately, for example when voice output is switched off.
+/// Stop reading the reply aloud, or with `everything` also a reminder being spoken, for example
+/// when voice output is switched off.
 #[tauri::command]
-pub fn stop_speaking(piper_speak: State<'_, SharedPiperSpeak>) {
-    piper_speak.stop();
+pub fn stop_speaking(everything: bool, speaker: State<'_, Speaker>) {
+    if everything {
+        speaker.stop();
+    } else {
+        speaker.stop_reply();
+    }
 }

@@ -11,6 +11,7 @@ import type {
   DownloadProgress, Fact, Followup, GenSettings, InternetConfig, ModelInfo, ProactivityConfig,
   SetupStatus, SidecarHealthEvent, SystemStatus, WebStep,
 } from './types.ts';
+import type { SpeechPiece } from './lib/speech.ts';
 
 export interface BackendEvents {
   chat_delta: ChatDelta;
@@ -21,6 +22,8 @@ export interface BackendEvents {
   followups_changed: null;
   voice_transcript: string;
   voice_error: string;
+  /** Something could not be read aloud. */
+  speech_error: string;
   sidecar_health: SidecarHealthEvent;
   download_progress: DownloadProgress;
   debug_event: DebugEvent;
@@ -129,8 +132,14 @@ export const api = {
   testSearch: (settings: InternetConfig) => call<string[]>('test_search', { settings }),
 
   // Voice
-  speak: (text: string) => call<void>('speak_text', { text }),
-  stopSpeaking: () => call<void>('stop_speaking'),
+  /** Ends the reading of the reply before. Returns the number to send the pieces with. */
+  beginReplySpeech: () => call<number>('begin_reply_speech'),
+  addReplySpeech: (reply: number, pieces: SpeechPiece[], last: boolean) =>
+    call<void>('add_reply_speech', { reply, pieces, last }),
+  /** A message of its own. It does not interrupt a sentence of a reply. */
+  speakNext: (pieces: SpeechPiece[]) => call<void>('speak_next', { pieces }),
+  /** Ends the reading of a reply, or with `everything` that of a reminder too. */
+  stopSpeaking: (everything: boolean) => call<void>('stop_speaking', { everything }),
   startVoiceInput: () => call<void>('start_voice_input'),
   stopVoiceInput: () => call<void>('stop_voice_input'),
   getAudioEnergy: () => call<number>('get_audio_energy'),

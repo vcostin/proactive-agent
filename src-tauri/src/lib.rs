@@ -36,9 +36,6 @@ pub type SharedSidecars = Arc<Sidecars>;
 pub type SharedProactivity = Arc<Proactivity>;
 /// Active VoiceSession. None = not recording.
 pub type SharedVoiceSession = Arc<std::sync::Mutex<Option<audio::VoiceSession>>>;
-/// Cancels in-flight Piper playback when a new speak/preview starts (owned by PiperSpeak).
-pub type SharedPiperSpeak =
-    Arc<audio::PiperSpeak<audio::PiperPlayEngine, audio::DebugEventSpeakLog>>;
 /// Live microphone energy (RMS as f32 bits) — updated by the capture thread, read by UI.
 pub type SharedAudioEnergy = Arc<std::sync::atomic::AtomicU32>;
 /// In-process Host STT engine. `None` = soft-fail / not ready (Core agent still up).
@@ -73,11 +70,14 @@ pub fn run() {
             let event_log: SharedEventLog = new_event_log();
             let sidecars: SharedSidecars = Sidecars::new(event_log.clone());
             let voice_session: SharedVoiceSession = Arc::new(std::sync::Mutex::new(None));
-            let piper_speak: SharedPiperSpeak = Arc::new(audio::PiperSpeak::new(
-                models_dir,
-                audio::PiperPlayEngine,
-                audio::DebugEventSpeakLog::new(app_handle.clone()),
-            ));
+            let speaker = audio::Speaker::new(
+                audio::Voices::new(
+                    vec![Arc::new(audio::PiperEngine::new(models_dir.join("tts")))],
+                    constants::TTS_DEFAULT_VOICE_ID,
+                ),
+                audio::DefaultOutput,
+                audio::EventSpeechLog::new(app_handle.clone()),
+            );
             let audio_energy: SharedAudioEnergy = Arc::new(std::sync::atomic::AtomicU32::new(0));
             let stt_engine: SharedSttEngine = Arc::new(std::sync::Mutex::new(None));
 
@@ -85,7 +85,7 @@ pub fn run() {
             app.manage(event_log.clone());
             app.manage(sidecars.clone());
             app.manage(voice_session.clone());
-            app.manage(piper_speak.clone());
+            app.manage(speaker);
             app.manage(audio_energy.clone());
             app.manage(stt_engine.clone());
 
@@ -178,7 +178,9 @@ pub fn run() {
             commands::models::get_gen_settings,
             commands::models::set_gen_settings,
             #[cfg(debug_assertions)] commands::debug::diagnose_chat_server,
-            commands::voice::speak_text,
+            commands::voice::begin_reply_speech,
+            commands::voice::add_reply_speech,
+            commands::voice::speak_next,
             commands::voice::stop_speaking,
             commands::chat::reset_chat,
             commands::voice::start_voice_input,
