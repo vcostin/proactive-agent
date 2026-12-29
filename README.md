@@ -1,43 +1,87 @@
 # Proactive Agent
 
 A desktop assistant that runs entirely on your computer. You type or talk to it,
-it remembers what you told it, and it can come back to you later with a reminder.
-No account, no API key, no cloud. The internet is only used to download its parts.
+it remembers what you told it, and it comes back to you later: with a reminder you
+asked for, or to ask how your interview went. No account, no API key, no cloud. The
+internet is only used to download its parts.
 
 Built with Tauri 2, Rust, React, llama.cpp, Parakeet (speech to text) and Piper
 (text to speech).
 
 ## What it does
 
-- Chat with a local model of your choice.
-- Voice typing and spoken replies, both on the CPU.
-- Memory: earlier conversation and short facts about you, stored in SQLite.
-- Reminders you ask for, and occasional check-ins you can turn off.
-- Setup repair: check and restore downloaded parts without losing memory.
+- **Chats** with a local model of your choice and answers in the language you write in.
+- **Reminds you.** "Remind me tomorrow at 9 to call the bank." Reminders are kept when
+  the app is closed; one that came due meanwhile is delivered at the next start.
+- **Checks in.** Mention an interview, a trip or an exam, and it asks afterwards how it
+  went. Tell it not to, and it will not. Check-ins respect quiet hours and a daily
+  limit, and can be turned off.
+- **Remembers.** Short facts about you are learned from the conversation while you
+  pause. You can read them in Settings, make it forget one, or erase everything.
+- **Listens and speaks**, if you want. Speech runs on the processor, so the graphics
+  card is free for the model. The voices are English.
+- **Repairs itself.** "Check setup" finds missing or outdated parts and downloads them
+  again, without touching your memory.
 
-Linux x86_64 is the platform it is developed and verified on. Windows and macOS
-are meant to compile (CI checks them) but are not verified. On Intel Macs there
-is no download for the chat engine or ONNX Runtime.
+## Requirements
 
-## Using it
+| | |
+|--|--|
+| System | Linux x86_64. Windows and macOS are only checked to compile, never tried. On Intel Macs there is no download for the chat engine or ONNX Runtime. |
+| Graphics card | Optional, with a Vulkan driver. Without one, use the smallest model. |
+| Disk | 1 GB for the parts, plus the chat model. |
 
-On first start the Setup Wizard downloads what is missing, showing what each part
-is for and how large it is, and then offers a chat model that fits your graphics
-card. You can also point it at a `.gguf` model file you already have. Downloads
-can be stopped and resumed, and every file is checked against a pinned SHA-256.
+## Choosing a model
 
-Rough disk space: 1 GB for the parts, plus 5 to 17 GB for a chat model.
+Setup lists these and recommends one that fits your graphics card. You can change it
+later in **Models**, or use any `.gguf` file you already have.
 
-To erase the conversation and memories, use the erase button in Settings.
+| Model | Size | For |
+|--|--|--|
+| Gemma 4 E4B | 5.2 GB | Almost any computer |
+| **Gemma 4 12B** | 7.0 GB | Graphics cards with about 12 GB of memory. The one this app is tested with. |
+| Qwen 3.8 27B (compact) | 10.9 GB | 16 GB cards. Knows more, answers more slowly. |
+| Qwen 3.8 27B | 16.6 GB | Cards with 24 GB or more |
 
-## Building it
+## Getting started
+
+There are no ready-made packages to download yet, so build it. You need Rust, Deno 2
+and [Tauri's system packages](https://tauri.app/start/prerequisites/).
 
 ```bash
+git clone https://github.com/vcostin/proactive-agent
+cd proactive-agent
 deno install
-deno task setup        # pinned runtimes and small models into binaries/ and models/
-deno task tauri dev
+deno task setup        # downloads the runtimes and small models
+deno task tauri dev    # the app then offers a chat model
 ```
 
-See [SETUP.md](SETUP.md) for prerequisites, packaging and troubleshooting,
-[ARCHITECTURE.md](ARCHITECTURE.md) for how it works, and
-[CONTEXT.md](CONTEXT.md) for the vocabulary used in code and docs.
+Downloads can be stopped and resumed, and every file is checked against a pinned
+SHA-256.
+
+**Coming from a version before December 2026?** Run `deno task setup` again: the
+runtimes were replaced. Memory moved from LanceDB to SQLite and does not come over by
+itself; the old folders are left as they are. Your settings are kept.
+
+## Good to know
+
+- Reminders are only delivered while the app runs. Leave "Keep running in the
+  background" on, and closing the window only hides it.
+- Newly learned facts appear about a minute and a half after you stop chatting.
+- It is a small model: it can get things wrong, or miss that something you told it
+  matters now. Do not rely on it for your health or safety.
+
+## Development
+
+```bash
+deno test -A src/                  # front end
+cd src-tauri && cargo test         # back end
+```
+
+`cargo run --example chat_eval` measures how well a chat model handles reminders,
+check-ins, languages and memory. Run it when you change a prompt or a model.
+
+- [SETUP.md](SETUP.md): prerequisites, packaging, where files live, troubleshooting
+- [ARCHITECTURE.md](ARCHITECTURE.md): how it works, and why
+- [CONTEXT.md](CONTEXT.md): the vocabulary used in code and docs
+- [CONTRIBUTING.md](CONTRIBUTING.md) and [ROADMAP.md](ROADMAP.md)
