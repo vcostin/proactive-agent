@@ -1,272 +1,491 @@
-pub mod adapter;
-pub mod context;
-pub mod scheduler;
+//! The conversation: one `Agent` that answers messages, acts through tools, and writes
+//! to the user first when a follow-up is due.
+//!
+//! Replies run one at a time through a queue. Nothing else waits for them: memory,
+//! follow-ups and settings are reachable while a reply is being written.
 
-use anyhow::Result;
-use chrono::Utc;
-use regex::Regex;
-use serde::Deserialize;
-use std::sync::{Arc, OnceLock};
-use tokio::sync::RwLock;
+pub mod adapter;
+pub mod clock;
+pub mod context;
+mod prompt;
+pub mod server;
+mod initiative;
+mod reply;
+#[doc(hidden)]
+pub mod testing;
+mod tools;
+
+#[cfg(test)]
+mod tests;
+
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{bail, Result};
+use serde::Serialize;
+use tokio::sync::{Notify, RwLock};
 use uuid::Uuid;
 
 use crate::config::AppConfig;
-use crate::memory::MemoryStore;
-use crate::monitor::DeferredMessage;
+use crate::memory::{MemoryStore, NewTurn, Recall, Role, StoredTurn};
+use crate::proactivity::FollowupBook;
 
-use adapter::{LlamaCppAdapter, ModelAdapter};
-use context::{AssembledContext, Turn};
+use adapter::{ChatRequest, Delta, GenParams, Message, ModelAdapter};
+use clock::Clock;
+use context::{AssembledContext, Limits, Parts, Prompt};
+use reply::Reply;
+use server::ModelServer;
+use tools::Tools;
 
-static DEFER_RE: OnceLock<Regex> = OnceLock::new();
+/// Model calls that may use tools within one reply. One more follows without tools.
+const MAX_TOOL_ROUNDS: usize = 4;
+/// Memory helps a reply but must not hold it up when the embed server hangs.
+const RECALL_LIMIT: Duration = Duration::from_secs(3);
+const SAVE_LIMIT: Duration = Duration::from_secs(3);
+/// Facts given to the model although they do not match the message. Whether an allergy matters
+/// for "suggest a dessert" is for the model to see, not for a search.
+const MAX_OTHER_FACTS: usize = 40;
+/// A runaway reply ends here even if the context would allow more.
+const MAX_REPLY_TOKENS: usize = 8192;
 
-#[derive(Deserialize)]
-struct DeferJson {
-    message: String,
-    after_minutes: i64,
-    trigger: String,
+/// A turn as the UI sees it.
+#[derive(Debug, Clone, Serialize)]
+pub struct ChatTurn {
+    #[serde(flatten)]
+    pub turn: StoredTurn,
+    /// The user ended this reply early.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
 }
 
-pub struct Orchestrator {
-    pub adapter: Box<dyn ModelAdapter + Send + Sync>,
-    pub memory: MemoryStore,
-    pub last_context: Option<AssembledContext>,
-    recent_turns: Vec<Turn>,
-    session_id: String,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatState {
+    WaitingForModel,
+    Thinking,
+    Writing,
+    Idle,
+}
+
+/// Progress of a reply.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ChatEvent {
+    Delta(Delta),
+    State(ChatState),
+}
+
+pub type EventSink = Arc<dyn Fn(ChatEvent) + Send + Sync>;
+
+pub struct Agent {
+    model: Arc<dyn ModelAdapter>,
+    server: Arc<dyn ModelServer>,
+    tools: Tools,
     config: Arc<RwLock<AppConfig>>,
+
+    /// Held for a whole reply, and by nothing that a view waits for. Waiters are served in order.
+    queue: tokio::sync::Mutex<()>,
+    /// User messages being answered or queued.
+    users: AtomicUsize,
+    /// Replies being looked over for something to follow up on.
+    noticing: AtomicUsize,
+    /// Tells background work on the model to give way, because something is waiting for it.
+    give_way: Notify,
+    /// Ends the reply in progress.
+    stop: Mutex<Option<Arc<Notify>>>,
+    /// Goes up when the chat is cleared, so that replies begun before it are not saved.
+    epoch: AtomicU64,
+    /// First turn of the prompt. Kept between replies, so that the prompt only grows at the
+    /// end and llama.cpp can reuse its cache.
+    window_start: Mutex<Option<String>>,
+    last_context: Mutex<Option<AssembledContext>>,
 }
 
-impl Orchestrator {
-    pub async fn new(config: Arc<RwLock<AppConfig>>) -> Result<Self> {
-        let (db_path, embed_port, llama_port) = {
-            let cfg = config.read().await;
-            (
-                cfg.db_path.to_str().unwrap_or("data/memory").to_string(),
-                cfg.embed_port,
-                cfg.llama_port,
-            )
-        };
-
-        let memory = MemoryStore::open(&db_path, embed_port).await?;
-        let adapter: Box<dyn ModelAdapter + Send + Sync> =
-            // "llama-chat" matches the --alias flag in start_chat_server
-            Box::new(LlamaCppAdapter::new(llama_port, "llama-chat"));
-
-        Ok(Self {
-            adapter,
-            memory,
-            last_context: None,
-            recent_turns: Vec::new(),
-            session_id: Uuid::new_v4().to_string(),
+impl Agent {
+    pub fn new(
+        model: Arc<dyn ModelAdapter>,
+        server: Arc<dyn ModelServer>,
+        memory: MemoryStore,
+        followups: Arc<dyn FollowupBook>,
+        config: Arc<RwLock<AppConfig>>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            model,
+            server,
+            tools: Tools { followups, memory, clock },
             config,
-        })
+            queue: Default::default(),
+            users: Default::default(),
+            noticing: Default::default(),
+            give_way: Notify::new(),
+            stop: Default::default(),
+            epoch: Default::default(),
+            window_start: Default::default(),
+            last_context: Default::default(),
+        }
     }
 
-    /// Full conversation turn: embed → retrieve → assemble → infer → parse → store.
-    /// Streams tokens to the frontend via `chat_token` events on `app_handle`.
-    pub async fn send_message(
-        &mut self,
-        user_input: String,
-        app_handle: &tauri::AppHandle,
-    ) -> Result<(String, Option<DeferredMessage>)> {
-        // Snapshot config — release lock before async LLM call
-        let (persona, top_k_ep, top_k_sem, window, temperature, top_p) = {
-            let cfg = self.config.read().await;
-            (
-                cfg.persona_prompt.clone(),
-                cfg.top_k_episodic,
-                cfg.top_k_semantic,
-                cfg.recent_turns_window,
-                cfg.temperature,
-                cfg.top_p,
-            )
-        };
-
-        // 1. Embed input — best-effort: if the embed server is down, proceed without memory.
-        //    Chat still works; memory retrieval is silently skipped until the server is up.
-        let embedding = self.memory.embedding.embed(&user_input).await.ok();
-
-        // 2. Retrieve memories (skipped when embedding unavailable)
-        let (episodic, semantic) = if let Some(ref emb) = embedding {
-            let ep = self.memory.episodic.retrieve_similar(emb.clone(), top_k_ep).await
-                .unwrap_or_default();
-            let sem = self.memory.semantic.retrieve_relevant(emb.clone(), top_k_sem).await
-                .unwrap_or_default();
-            (ep, sem)
-        } else {
-            (vec![], vec![])
-        };
-
-        // 3. Assemble context
-        let semantic_facts: Vec<String> = semantic.iter().map(|f| f.fact.clone()).collect();
-        // Prefix each episodic entry with its role so the LLM always knows
-        // whether a retrieved memory snippet was said by the user or itself.
-        // Prevents role-blurring when past assistant turns are retrieved.
-        let episodic_texts: Vec<String> = episodic.iter().map(|e| {
-            let label = match e.role.as_str() {
-                "user" => "User",
-                "assistant" => "Assistant",
-                other => other,
-            };
-            format!("{label}: {}", e.content)
-        }).collect();
-
-        let recent: Vec<Turn> = self
-            .recent_turns
-            .iter()
-            .rev()
-            .take(window)
-            .cloned()
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-
-        // 3b. Trim to fit context window — drop oldest episodic entries first
-        let mut episodic_texts = episodic_texts;
-        let mut recent = recent;
-        let limit = {
-            let cfg = self.config.read().await;
-            cfg.context_window_tokens
-        };
-        // Gradually remove episodic entries until we fit
-        while !episodic_texts.is_empty() {
-            let probe = AssembledContext::assemble(&persona, &semantic_facts, &episodic_texts, recent.clone(), user_input.clone());
-            if probe.total_tokens() <= limit { break; }
-            episodic_texts.remove(0);
-        }
-        // If still over, trim recent turns from the front
-        while recent.len() > 1 {
-            let probe = AssembledContext::assemble(&persona, &semantic_facts, &episodic_texts, recent.clone(), user_input.clone());
-            if probe.total_tokens() <= limit { break; }
-            recent.remove(0);
-        }
-
-        let ctx = AssembledContext::assemble(
-            &persona,
-            &semantic_facts,
-            &episodic_texts,
-            recent,
-            user_input.clone(),
-        );
-
-        // 4. Call LLM with streaming — tokens emitted as chat_token events
-        let params = crate::orchestrator::adapter::GenParams { temperature, top_p };
-        let response = self.adapter.complete_streaming(ctx.clone(), app_handle, params).await?;
-
-        // 5. Parse <defer> tags
-        let (clean, deferred) = parse_defer(&response.content);
-
-        // 6. Store both turns — best-effort, skipped when embed server is unavailable
-        use crate::memory::episodic::{RawTurn, Role};
-        if let Ok(user_embed) = self.memory.embedding.embed(&user_input).await {
-            let importance = importance_heuristic(&user_input);
-            let _ = self.memory.episodic.store(
-                RawTurn {
-                    session_id: self.session_id.clone(),
-                    role: Role::User,
-                    content: user_input.clone(),
-                    importance_score: importance,
-                },
-                user_embed,
-            ).await;
-        }
-        if let Ok(asst_embed) = self.memory.embedding.embed(&clean).await {
-            let _ = self.memory.episodic.store(
-                RawTurn {
-                    session_id: self.session_id.clone(),
-                    role: Role::Assistant,
-                    content: clean.clone(),
-                    importance_score: 0.7,
-                },
-                asst_embed,
-            ).await;
-        }
-
-        // 7. Update recent-turns window
-        self.recent_turns.push(Turn { role: "user".to_string(), content: user_input });
-        self.recent_turns.push(Turn { role: "assistant".to_string(), content: clean.clone() });
-
-        // 8. Persist context for debug inspector
-        self.last_context = Some(ctx);
-
-        Ok((clean, deferred))
+    pub fn memory(&self) -> &MemoryStore {
+        &self.tools.memory
     }
 
-    /// Replace the chat adapter without touching memory or persona.
-    /// The alias is always "llama-chat" — matches --alias in start_chat_server.
-    pub fn swap_adapter(&mut self, port: u16, _model_path: impl Into<String>) {
-        self.adapter = Box::new(LlamaCppAdapter::new(port, "llama-chat"));
+    pub fn model(&self) -> Arc<dyn ModelAdapter> {
+        self.model.clone()
     }
 
-    /// Full memory reset: clears episodic + semantic tables and the recent turns window.
-    /// Frees the model from past conversation context entirely.
-    pub async fn reset_memory(&mut self) -> anyhow::Result<()> {
-        // Delete all rows from both LanceDB tables
-        self.memory.episodic.clear_all().await?;
-        self.memory.semantic.clear_all().await?;
-        // Reset the in-memory recent turns window
-        self.recent_turns.clear();
-        self.last_context = None;
+    /// Whether a reply is being written or waiting. Background model work should hold off.
+    pub fn is_busy(&self) -> bool {
+        self.users.load(Ordering::SeqCst) > 0
+            || self.noticing.load(Ordering::SeqCst) > 0
+            || self.queue.try_lock().is_err()
+    }
+
+    /// The latest turns, oldest first.
+    pub fn history(&self, limit: usize) -> Result<Vec<ChatTurn>> {
+        let stopped = self.memory().stopped_turns()?;
+        let turns = self.memory().recent_turns(limit)?;
+        Ok(turns.into_iter().map(|turn| ChatTurn { stopped: stopped.contains(&turn.id), turn }).collect())
+    }
+
+    pub fn last_context(&self) -> Option<AssembledContext> {
+        lock(&self.last_context).clone()
+    }
+
+    /// End the reply in progress, if any. Its text so far is kept.
+    pub fn stop_generation(&self) {
+        if let Some(stop) = &*lock(&self.stop) {
+            stop.notify_one();
+        }
+    }
+
+    /// Run `f` between two replies. Used to restart the model server.
+    pub async fn between_replies<T>(&self, f: impl std::future::Future<Output = T>) -> T {
+        self.give_way.notify_waiters();
+        let _turn = self.queue.lock().await;
+        f.await
+    }
+
+    /// Forget every turn and fact, and drop replies in progress or waiting.
+    pub async fn reset(&self) -> Result<()> {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        self.stop_generation();
+        self.give_way.notify_waiters();
+        let _turn = self.queue.lock().await;
+        self.memory().clear_all()?;
+        *lock(&self.window_start) = None;
+        *lock(&self.last_context) = None;
         Ok(())
     }
 
-    /// Run one distillation pass: read recent episodic turns, ask the LLM to
-    /// extract durable facts, store them in semantic memory.
-    /// Called from a background task — never blocks conversation.
-    pub async fn distill(&mut self) -> anyhow::Result<usize> {
-        let turns = self.memory.episodic.retrieve_recent(30).await?;
-        let count = self.memory.semantic
-            .distill_from_episodic(&turns, self.adapter.as_ref(), &self.memory.embedding)
-            .await?;
-        Ok(count)
+    /// Answer the user. Waits for a loading model and for replies already in progress.
+    pub async fn send_message(self: &Arc<Self>, input: String, on_event: EventSink) -> Result<ChatTurn> {
+        let epoch = self.epoch.load(Ordering::SeqCst);
+        let (turn, exchange) = self.answer(input, on_event, epoch).await?;
+        if let Some(exchange) = exchange {
+            self.noticing.fetch_add(1, Ordering::SeqCst);
+            let agent = self.clone();
+            tokio::spawn(async move {
+                if let Err(e) = agent.notice(exchange, epoch).await {
+                    eprintln!("[ORCHESTRATOR] could not look for something to follow up on: {e:#}");
+                }
+                agent.noticing.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+        Ok(turn)
     }
-}
 
-/// Strip `<defer>` tag and parse its JSON payload.
-/// Handles both `<defer>{...}</defer>` (proper) and `<defer>{...}` (no closing tag —
-/// models often omit the closing tag). JSON must start with `{`.
-fn parse_defer(response: &str) -> (String, Option<DeferredMessage>) {
-    let re = DEFER_RE.get_or_init(|| {
-        // Match <defer> followed by JSON up to </defer> or end-of-string
-        Regex::new(r"(?s)<defer>\s*(\{.*?\})(?:\s*</defer>|$|\n)").expect("static regex is valid")
-    });
+    /// Returns the saved reply and, if a check-in may be in order, the messages it came from.
+    async fn answer(
+        &self,
+        input: String,
+        on_event: EventSink,
+        epoch: u64,
+    ) -> Result<(ChatTurn, Option<Exchange>)> {
+        let input = input.trim().to_string();
+        if input.is_empty() {
+            bail!("The message is empty.");
+        }
+        let sent_at = self.tools.clock.now();
+        let _user = Counted::new(&self.users);
+        self.give_way.notify_waiters();
+        let _turn = self.queue.lock().await;
+        self.check_epoch(epoch)?;
 
-    if let Some(caps) = re.captures(response) {
-        let full_match = caps.get(0).unwrap();
-        let json_str = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        let stop = Arc::new(Notify::new());
+        *lock(&self.stop) = Some(stop.clone());
+        // A reset between the check above and this point found nothing to stop.
+        let reply = Reply::new(on_event);
+        let _idle = reply.idle_when_done();
+        self.check_epoch(epoch)?;
+        // Dropping the losing future closes the connection, which ends generation.
+        let outcome = tokio::select! {
+            biased;
+            _ = stop.notified() => None,
+            r = self.reply(&input, &reply) => Some(r),
+        };
+        *lock(&self.stop) = None;
+        self.check_epoch(epoch)?;
+        let stopped = outcome.is_none();
+        let exchange = outcome.transpose()?.flatten();
 
-        // Remove the tag from the response text
-        let cleaned = format!(
-            "{}{}",
-            response[..full_match.start()].trim_end(),
-            response[full_match.end()..].trim_start()
-        );
-
-        match serde_json::from_str::<DeferJson>(json_str.trim()) {
-            Ok(d) => {
-                let msg = DeferredMessage {
-                    id: Uuid::new_v4().to_string(),
-                    message: d.message,
-                    trigger: d.trigger,
-                    fire_at: Utc::now()
-                        + chrono::Duration::minutes(d.after_minutes),
-                };
-                return (cleaned, Some(msg));
+        self.save(Role::User, input, sent_at).await;
+        let text = reply.text();
+        let now = self.tools.clock.now();
+        if text.is_empty() {
+            // Stopped before the first word: nothing worth keeping.
+            return Ok((ChatTurn { turn: unsaved(Role::Assistant, text, now), stopped }, None));
+        }
+        let turn = self.save(Role::Assistant, text, now).await;
+        if stopped {
+            if let Err(e) = self.memory().mark_stopped(&turn.id) {
+                eprintln!("[MEMORY] could not mark turn as stopped: {e:#}");
             }
-            Err(e) => {
-                // Discard malformed defer tag per architecture risk note
-                eprintln!("[ORCHESTRATOR] malformed <defer> JSON, discarding: {e}");
-                return (cleaned, None);
+        }
+        Ok((ChatTurn { turn, stopped }, exchange))
+    }
+
+    fn check_epoch(&self, epoch: u64) -> Result<()> {
+        if self.epoch.load(Ordering::SeqCst) != epoch {
+            bail!("The chat was cleared before this message was answered.");
+        }
+        Ok(())
+    }
+
+    /// Generate the reply to `input` into `reply`: model calls until one asks for no tools.
+    /// Returns the exchange if it should be looked over by `notice`.
+    async fn reply(&self, input: &str, reply: &Reply) -> Result<Option<Exchange>> {
+        self.server.wait_ready(&|| reply.state(ChatState::WaitingForModel)).await?;
+        reply.state(ChatState::Thinking);
+
+        let cfg = self.config.read().await.clone();
+        let request = format!("{input}\n\n{}", prompt::answer_language(input));
+        let prompt = self.prompt_for(&request, Some(input), true, &cfg).await?;
+        *lock(&self.last_context) = Some(prompt.inspect);
+        let mut messages = prompt.messages;
+
+        let mut done: Vec<ToolRun> = Vec::new();
+        for round in 0..=MAX_TOOL_ROUNDS {
+            let req = ChatRequest {
+                messages: messages.clone(),
+                tools: if round < MAX_TOOL_ROUNDS { tools::specs() } else { vec![] },
+                params: GenParams { temperature: cfg.temperature, top_p: cfg.top_p },
+                thinking: cfg.thinking,
+                max_tokens: Some(prompt.room.clamp(256, MAX_REPLY_TOKENS) as u32),
+                json_schema: None,
+            };
+            reply.begin_round();
+            let result = self.model.chat(req, &mut |d| reply.delta(d)).await;
+            let completion = match result {
+                Ok(c) => {
+                    reply.end_round();
+                    c
+                }
+                // The action already happened, so report it instead of an error that
+                // would make the user ask again.
+                Err(e) if done.iter().any(|d| d.result.confirmation.is_some()) => {
+                    eprintln!("[ADAPTER] reply failed after a tool ran: {e:#}");
+                    break;
+                }
+                Err(e) => {
+                    // If the server died, its own explanation is more useful.
+                    self.explain_failure().await?;
+                    return Err(e);
+                }
+            };
+            if completion.tool_calls.is_empty() || round == MAX_TOOL_ROUNDS {
+                break;
+            }
+
+            reply.state(ChatState::Thinking);
+            let mut calls = completion.tool_calls;
+            for (i, call) in calls.iter_mut().enumerate() {
+                if call.id.is_empty() {
+                    call.id = format!("call{round}{i}");
+                }
+            }
+            let mut results = Vec::new();
+            for call in &calls {
+                let key = (call.function.name.clone(), call.function.arguments.clone());
+                let repeated = done.iter().any(|d| d.key == key && d.result.confirmation.is_some());
+                let text = if repeated {
+                    "Already done in this turn. Now answer the user.".to_string()
+                } else {
+                    // Spawned, so that stopping the reply cannot interrupt a write halfway.
+                    let (tools, function) = (self.tools.clone(), call.function.clone());
+                    let result = tokio::spawn(async move { tools.run(&function).await }).await?;
+                    let text = result.text.clone();
+                    done.push(ToolRun { key, result });
+                    text
+                };
+                let text = if completion.content.trim().is_empty() {
+                    text
+                } else {
+                    format!("{text}\n{}", prompt::ALREADY_SHOWN)
+                };
+                results.push(Message { tool_call_id: Some(call.id.clone()), ..Message::new("tool", text) });
+            }
+            for call in &mut calls {
+                // Templates parse the arguments, so invalid JSON would fail the next call.
+                if !matches!(serde_json::from_str(&call.function.arguments), Ok(serde_json::Value::Object(_))) {
+                    call.function.arguments = "{}".into();
+                }
+            }
+            messages.push(Message { tool_calls: calls, ..Message::new("assistant", completion.content) });
+            messages.extend(results);
+        }
+
+        // Follow-ups were already dealt with, one way or the other.
+        let planned = done.iter().any(|d| d.key.0.ends_with("_followup") && d.result.confirmation.is_some());
+        if reply.is_blank() {
+            let confirmations: Vec<String> = done.into_iter().filter_map(|d| d.result.confirmation).collect();
+            reply.begin_round();
+            reply.delta(Delta::Content(if confirmations.is_empty() {
+                "Sorry, I could not come up with an answer to that. Could you say it differently?".into()
+            } else {
+                confirmations.join("\n")
+            }));
+            reply.end_round();
+        }
+        if planned || !cfg.proactivity.check_ins {
+            return Ok(None);
+        }
+        messages.push(Message::new("assistant", reply.text()));
+        Ok(Some(Exchange { input: input.into(), messages, language: prompt::language_of(input) }))
+    }
+
+    /// After a failed call: if the server is gone, fail with the reason it gave.
+    async fn explain_failure(&self) -> Result<()> {
+        // Give the process a moment to be reported as exited.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let check = self.server.wait_ready(&|| {});
+        tokio::time::timeout(Duration::from_secs(1), check).await.unwrap_or(Ok(()))
+    }
+
+    /// The prompt for `input`. `query` finds memories; `with_pending` lists the
+    /// follow-ups, which a due message must not mention. Every kind of call starts with the same system prompt, tools and turns, so
+    /// that none of them costs another its prompt cache.
+    async fn prompt_for(
+        &self,
+        input: &str,
+        query: Option<&str>,
+        with_pending: bool,
+        cfg: &AppConfig,
+    ) -> Result<Prompt> {
+        let history = self.conversation(cfg.recent_turns_window)?;
+        let recall = match query {
+            Some(q) => self.recall(q, cfg.top_k_semantic, cfg.top_k_episodic, &history).await,
+            None => Recall::default(),
+        };
+        let other_facts = match query {
+            Some(_) => self.memory().other_facts(&recall.facts, MAX_OTHER_FACTS).unwrap_or_else(|e| {
+                eprintln!("[MEMORY] could not read facts: {e:#}");
+                Vec::new()
+            }),
+            None => Vec::new(),
+        };
+        let followups = if with_pending { self.tools.followups.pending().await } else { Vec::new() };
+        let parts = Parts {
+            system: prompt::system(&cfg.persona_prompt),
+            tools: tools::specs(),
+            history,
+            recall,
+            other_facts,
+            followups,
+            input: input.to_string(),
+        };
+        let prompt = context::fit(parts, self.limits(cfg).await, &*self.server, &*self.tools.clock).await?;
+        *lock(&self.window_start) = prompt.oldest_turn.clone();
+        Ok(prompt)
+    }
+
+    async fn limits(&self, cfg: &AppConfig) -> Limits {
+        let window = self.server.context_window().await.unwrap_or(cfg.context_window_tokens);
+        // Thinking uses up reply space too.
+        let reserve = if cfg.thinking { (window / 3).min(4096) } else { (window / 4).min(1024) };
+        Limits { window, reserve, keep_turns: cfg.recent_turns_window }
+    }
+
+    /// The turns that belong in the prompt: from where the last prompt started, until that
+    /// gets twice as long as wanted, then only the wanted number again.
+    fn conversation(&self, wanted: usize) -> Result<Vec<StoredTurn>> {
+        let mut turns = self.memory().recent_turns(wanted * 2)?;
+        let start = lock(&self.window_start).clone();
+        let from = start
+            .and_then(|id| turns.iter().position(|t| t.id == id))
+            .unwrap_or(turns.len().saturating_sub(wanted));
+        turns.drain(..from);
+        Ok(turns)
+    }
+
+    async fn recall(&self, query: &str, facts: usize, turns: usize, in_prompt: &[StoredTurn]) -> Recall {
+        let exclude: Vec<String> = in_prompt.iter().map(|t| t.id.clone()).collect();
+        let recall = self.memory().recall(query, facts, turns, &exclude);
+        match tokio::time::timeout(RECALL_LIMIT, recall).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                eprintln!("[MEMORY] answering without recall: {e:#}");
+                Recall::default()
+            }
+            Err(_) => {
+                eprintln!("[MEMORY] answering without recall: timed out");
+                Recall::default()
             }
         }
     }
 
-    (response.to_string(), None)
+    /// Save a turn. The user gets the text even when saving fails or embedding is slow: the
+    /// text is stored first, and an embedding cut off here is made up for by the memory loop.
+    async fn save(&self, role: Role, content: String, created_at: chrono::DateTime<chrono::Utc>) -> StoredTurn {
+        let new = NewTurn { role, content: content.clone(), created_at };
+        match tokio::time::timeout(SAVE_LIMIT, self.memory().record_turn(new)).await {
+            Ok(Ok(turn)) => return turn,
+            Ok(Err(e)) => eprintln!("[MEMORY] could not save turn: {e:#}"),
+            Err(_) => {
+                let recent = self.memory().recent_turns(4).unwrap_or_default();
+                let same = |t: &StoredTurn| t.role == role && t.created_at == created_at && t.content == content;
+                if let Some(turn) = recent.into_iter().rev().find(same) {
+                    return turn;
+                }
+                eprintln!("[MEMORY] saving a turn is taking too long");
+            }
+        }
+        unsaved(role, content, created_at)
+    }
 }
 
-/// Rough importance heuristic — very short turns are low-signal.
-/// EXTEND: replace with LLM-scored importance
-fn importance_heuristic(text: &str) -> f32 {
-    let words = text.split_whitespace().count();
-    if words < 5 { 0.3 } else if words > 50 { 0.9 } else { 0.7 }
+/// A message with its answer, as the model saw it.
+struct Exchange {
+    input: String,
+    messages: Vec<Message>,
+    language: Option<&'static str>,
+}
+
+struct ToolRun {
+    /// Name and arguments, to notice a model that repeats itself.
+    key: (String, String),
+    result: tools::ToolResult,
+}
+
+fn unsaved(role: Role, content: String, created_at: chrono::DateTime<chrono::Utc>) -> StoredTurn {
+    StoredTurn { id: Uuid::new_v4().to_string(), role, content, created_at }
+}
+
+struct Counted<'a>(&'a AtomicUsize);
+
+impl<'a> Counted<'a> {
+    fn new(n: &'a AtomicUsize) -> Self {
+        n.fetch_add(1, Ordering::SeqCst);
+        Self(n)
+    }
+}
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }

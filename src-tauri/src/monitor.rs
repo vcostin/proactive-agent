@@ -1,8 +1,11 @@
 use chrono::{DateTime, Utc};
+use regex::Regex;
+
+use crate::orchestrator::server::ServerState;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use tauri::Emitter;
 
 // ── Sidecar health ────────────────────────────────────────────────────────────
@@ -22,32 +25,43 @@ pub struct SidecarHealth {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelInfo {
     pub filename: String,
-    /// Parsed from filename: Q4_K_M, Q5_K_S, etc.
+    /// Absolute path, as `swap_model` expects it.
+    pub path: String,
+    /// Parsed from filename: Q4_K_M, IQ3_XXS, etc. Empty if unknown.
     pub quant_type: String,
-    /// Parsed from filename: 7B, 13B, 70B, etc.
+    /// Parsed from filename: 8B, E4B, 300M, etc. Empty if unknown.
     pub param_count: String,
     pub file_size_bytes: u64,
     pub last_modified: DateTime<Utc>,
 }
 
 impl ModelInfo {
-    /// Best-effort parse of quant and param count from a GGUF filename.
+    /// Describe the model file at `path`. Size and date are zero if it cannot be read.
+    pub fn from_path(path: &std::path::Path) -> Self {
+        let filename = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let (quant_type, param_count) = Self::parse_filename(&filename);
+        let meta = std::fs::metadata(path).ok();
+        Self {
+            filename,
+            path: path.to_string_lossy().into_owned(),
+            quant_type,
+            param_count,
+            file_size_bytes: meta.as_ref().map_or(0, |m| m.len()),
+            last_modified: meta.and_then(|m| m.modified().ok()).map(Into::into).unwrap_or_default(),
+        }
+    }
+
+    /// Quantization and size as far as the file name tells them, otherwise empty.
     pub fn parse_filename(filename: &str) -> (String, String) {
+        static QUANT: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?:^|[-_.])(I?Q\d(?:_(?:K|\d|XXS|XS|S|M|L|XL|NL))*|BF16|F16|F32)(?:[-_.]|$)").expect("static regex")
+        });
+        // "8B", "0.6B", "300M", and "E4B" for models that need as much memory as a 4B one.
+        static PARAMS: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?:^|[-_.])(E?\d+(?:\.\d+)?[BM])(?:[-_.]|$)").expect("static regex"));
         let upper = filename.to_uppercase();
-
-        let quant = ["Q8_0", "Q6_K", "Q5_K_M", "Q5_K_S", "Q4_K_M", "Q4_K_S", "Q4_0", "Q3_K_M"]
-            .iter()
-            .find(|&&q| upper.contains(q))
-            .map(|&q| q.to_string())
-            .unwrap_or_else(|| "UNKNOWN".to_string());
-
-        let param = ["405B", "236B", "70B", "34B", "13B", "8B", "7B", "3B", "1B"]
-            .iter()
-            .find(|&&p| upper.contains(p))
-            .map(|&p| p.to_string())
-            .unwrap_or_else(|| "?B".to_string());
-
-        (quant, param)
+        let first = |re: &Regex| re.captures(&upper).map(|c| c[1].to_string()).unwrap_or_default();
+        (first(&QUANT), first(&PARAMS))
     }
 }
 
@@ -99,24 +113,6 @@ impl Default for AudioState {
     }
 }
 
-// ── Scheduler state ───────────────────────────────────────────────────────────
-
-/// A message the LLM deferred for later delivery.
-/// Defined here so both monitor and the scheduler (Phase 3) share the type.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DeferredMessage {
-    pub id: String,
-    pub message: String,
-    pub trigger: String,
-    pub fire_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SchedulerState {
-    pub pending: Vec<DeferredMessage>,
-    pub last_fired: Option<DeferredMessage>,
-}
-
 // ── Top-level status ──────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -125,7 +121,6 @@ pub struct SystemStatus {
     pub active_model: Option<ModelInfo>,
     pub memory: MemoryStats,
     pub audio: AudioState,
-    pub scheduler: SchedulerState,
 }
 
 impl Default for SystemStatus {
@@ -141,7 +136,6 @@ impl Default for SystemStatus {
                 last_embed_latency_ms: 0,
             },
             audio: AudioState::default(),
-            scheduler: SchedulerState { pending: vec![], last_fired: None },
         }
     }
 }
@@ -241,7 +235,7 @@ async fn poll_sidecar(client: &Client, port: u16) -> (SidecarState, u16, u64) {
                 } else if status.as_u16() == 503 {
                     // llama.cpp returns 503 + {"status":"loading model"} while the GGUF loads
                     let body = r.text().await.unwrap_or_default();
-                    if body.contains("loading") {
+                    if body.to_lowercase().contains("loading") {
                         SidecarState::Loading
                     } else {
                         SidecarState::Offline
@@ -270,6 +264,7 @@ pub async fn run_monitor_loop(
     config: Arc<tokio::sync::RwLock<crate::config::AppConfig>>,
     event_log: SharedEventLog,
     app_handle: tauri::AppHandle,
+    mut chat_server: tokio::sync::watch::Receiver<ServerState>,
 ) {
     let client = Client::builder()
         .timeout(std::time::Duration::from_secs(3))
@@ -283,7 +278,11 @@ pub async fn run_monitor_loop(
 
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
     loop {
-        interval.tick().await;
+        // A start, stop or crash of the chat server is reported at once.
+        tokio::select! {
+            _ = interval.tick() => {}
+            Ok(()) = chat_server.changed() => {}
+        }
         let (llama_port, embed_port) = {
             let cfg = config.read().await;
             (cfg.llama_port, cfg.embed_port)
@@ -295,7 +294,12 @@ pub async fn run_monitor_loop(
         ];
 
         for (name, port) in sidecars {
-            let (state, status_code, latency_ms) = poll_sidecar(&client, port).await;
+            let (mut state, status_code, latency_ms) = poll_sidecar(&client, port).await;
+            // Our process is on its way up, even if it does not listen or answer yet.
+            let starting = matches!(*chat_server.borrow(), ServerState::Starting | ServerState::Running { .. });
+            if name == "llama" && state == SidecarState::Offline && starting {
+                state = SidecarState::Loading;
+            }
 
             // Debounce: accumulate consecutive polls, commit after 2 agree
             let confirmed = {
@@ -330,6 +334,25 @@ pub async fn run_monitor_loop(
                     "status_code": status_code,
                 }),
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_file_names_tell_size_and_quantization() {
+        for (name, quant, params) in [
+            ("Qwen3.8-27B-UD-IQ3_XXS.gguf", "IQ3_XXS", "27B"),
+            ("Qwen3-8B-Q5_K_M.gguf", "Q5_K_M", "8B"),
+            ("gemma-4-12b-it-qat-q4_0.gguf", "Q4_0", "12B"),
+            ("gemma-4-E4B_q4_0-it.gguf", "Q4_0", "E4B"),
+            ("embeddinggemma-300M-Q8_0.gguf", "Q8_0", "300M"),
+            ("my-model.gguf", "", ""),
+        ] {
+            assert_eq!(ModelInfo::parse_filename(name), (quant.into(), params.into()), "{name}");
         }
     }
 }

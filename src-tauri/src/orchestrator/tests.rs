@@ -1,0 +1,947 @@
+//! The conversation loop against a scripted model, and once against a real HTTP server.
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{bail, Result};
+use async_trait::async_trait;
+use chrono::DateTime;
+use serde_json::{json, Value};
+use tokio::sync::{watch, RwLock};
+
+use super::adapter::{ChatRequest, Completion, Delta, FunctionCall, LlamaCppAdapter, ModelAdapter, ToolCall};
+use super::clock::{Clock, LocalTime};
+use super::server::{LlamaServer, ModelServer, ServerState};
+use super::testing::{serve, serve_embeddings, FixedClock, InMemoryFollowups, Response};
+use super::{context, Agent, ChatEvent, ChatState, EventSink};
+use crate::config::AppConfig;
+use crate::memory::{MemoryStore, NewTurn, Role};
+use crate::proactivity::{Followup, FollowupBook, FollowupKind, NewFollowup, Occasion, SpeakUp, When};
+
+/// Monday afternoon.
+const NOW: &str = "2026-12-28T14:05:00+02:00";
+/// Nothing listens here, which stands in for an embed server that is down.
+const NO_EMBED: u16 = 9;
+
+// ── Fakes ─────────────────────────────────────────────────────────────────────
+
+enum Step {
+    Say(&'static str),
+    Call(&'static str, Value),
+    /// Arguments exactly as given, valid or not.
+    CallRaw(&'static str, &'static str),
+    SayAndCall(&'static str, &'static str, Value),
+    Fail,
+    Json(Value),
+    /// Write this, then never finish.
+    Hang(&'static str),
+}
+
+#[derive(Default)]
+struct ScriptedModel {
+    steps: Mutex<VecDeque<Step>>,
+    requests: Mutex<Vec<ChatRequest>>,
+    /// Answer to "is there an event ahead?", which is asked after replies and not scripted.
+    ahead: Mutex<Option<Value>>,
+    running: AtomicUsize,
+    overlapped: AtomicBool,
+}
+
+impl ScriptedModel {
+    fn then(&self, steps: impl IntoIterator<Item = Step>) {
+        self.steps.lock().unwrap().extend(steps);
+    }
+    fn requests(&self) -> Vec<ChatRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+    fn last_request(&self) -> ChatRequest {
+        self.requests().pop().expect("the model was not called")
+    }
+}
+
+#[async_trait]
+impl ModelAdapter for ScriptedModel {
+    async fn chat(&self, req: ChatRequest, on_delta: &mut (dyn FnMut(Delta) + Send)) -> Result<Completion> {
+        struct Running<'a>(&'a AtomicUsize);
+        impl Drop for Running<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        if req.json_schema.as_ref().is_some_and(|s| s["properties"].get("starts_at").is_some()) {
+            let ahead = self.ahead.lock().unwrap().clone().unwrap_or_else(|| ahead("none", "2026-12-29T10:00", 0));
+            // Cites the whole message, unless the test says otherwise.
+            let message = req.messages.iter().rev().filter(|m| m.role == "user").nth(1).map(|m| &m.content);
+            let said = message.and_then(|m| m.split("</context>").nth(1)?.split("[Answer in").next()).unwrap_or_default();
+            let mut ahead = ahead;
+            ahead.as_object_mut().unwrap().entry("citation").or_insert_with(|| said.trim().into());
+            return Ok(Completion { content: ahead.to_string(), ..Default::default() });
+        }
+        if self.running.fetch_add(1, Ordering::SeqCst) > 0 {
+            self.overlapped.store(true, Ordering::SeqCst);
+        }
+        let _running = Running(&self.running);
+        self.requests.lock().unwrap().push(req);
+        let step = self.steps.lock().unwrap().pop_front().unwrap_or(Step::Say("ok"));
+        tokio::task::yield_now().await;
+
+        let mut out = Completion::default();
+        let (text, call) = match step {
+            Step::Fail => bail!("chat stream interrupted"),
+            Step::Hang(text) => {
+                on_delta(Delta::Content(text.into()));
+                return std::future::pending().await;
+            }
+            Step::Say(text) => (text, None),
+            Step::Json(v) => return Ok(Completion { content: v.to_string(), ..Default::default() }),
+            Step::Call(name, args) => ("", Some((name, args.to_string()))),
+            Step::CallRaw(name, args) => ("", Some((name, args.to_string()))),
+            Step::SayAndCall(text, name, args) => (text, Some((name, args.to_string()))),
+        };
+        for piece in text.split_inclusive(' ') {
+            on_delta(Delta::Content(piece.into()));
+        }
+        out.content = text.into();
+        if let Some((name, arguments)) = call {
+            out.tool_calls.push(ToolCall {
+                kind: "function".into(),
+                function: FunctionCall { name: name.into(), arguments },
+                ..Default::default()
+            });
+        }
+        Ok(out)
+    }
+}
+
+fn ahead(event: &str, starts_at: &str, hours: u32) -> Value {
+    json!({"event": event, "hours": hours, "on_day": "later", "question": "How did it go?", "starts_at": starts_at, "worth_asking": true})
+}
+
+struct FakeServer {
+    window: usize,
+}
+
+#[async_trait]
+impl ModelServer for FakeServer {
+    async fn wait_ready(&self, _: &(dyn Fn() + Send + Sync)) -> Result<()> {
+        Ok(())
+    }
+    async fn context_window(&self) -> Option<usize> {
+        Some(self.window)
+    }
+    async fn count_tokens(&self, _: &str) -> Option<usize> {
+        None
+    }
+}
+
+// ── Harness ───────────────────────────────────────────────────────────────────
+
+struct Setup {
+    agent: Arc<Agent>,
+    model: Arc<ScriptedModel>,
+    followups: Arc<InMemoryFollowups>,
+    events: Arc<Mutex<Vec<ChatEvent>>>,
+    dir: PathBuf,
+}
+
+impl Drop for Setup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn setup() -> Setup {
+    setup_with(8192, NO_EMBED)
+}
+
+fn setup_with(window: usize, embed_port: u16) -> Setup {
+    let dir = std::env::temp_dir().join(format!("pa-agent-{}", uuid::Uuid::new_v4()));
+    let model = Arc::new(ScriptedModel::default());
+    let followups = Arc::new(InMemoryFollowups::new(clock()));
+    let agent = agent_on(&dir, embed_port, model.clone(), Arc::new(FakeServer { window }), followups.clone());
+    Setup { agent, model, followups, events: Default::default(), dir }
+}
+
+fn clock() -> Arc<dyn Clock> {
+    Arc::new(FixedClock(DateTime::parse_from_rfc3339(NOW).unwrap()))
+}
+
+fn agent_on(
+    dir: &std::path::Path,
+    embed_port: u16,
+    model: Arc<dyn ModelAdapter>,
+    server: Arc<dyn ModelServer>,
+    followups: Arc<InMemoryFollowups>,
+) -> Arc<Agent> {
+    let config = Arc::new(RwLock::new(AppConfig::with_data_dir(dir.to_path_buf())));
+    let memory = MemoryStore::open(dir, embed_port).unwrap();
+    Arc::new(Agent::new(model, server, memory, followups, config, clock()))
+}
+
+impl Setup {
+    fn sink(&self) -> EventSink {
+        let events = self.events.clone();
+        Arc::new(move |e| events.lock().unwrap().push(e))
+    }
+    async fn send(&self, text: &str) -> Result<super::ChatTurn> {
+        self.agent.send_message(text.into(), self.sink()).await
+    }
+    fn send_in_background(&self, text: &str) -> tokio::task::JoinHandle<Result<super::ChatTurn>> {
+        let (agent, sink, text) = (self.agent.clone(), self.sink(), text.to_string());
+        tokio::spawn(async move { agent.send_message(text, sink).await })
+    }
+    /// Text streamed to the UI so far.
+    fn streamed(&self) -> String {
+        let events = self.events.lock().unwrap();
+        events.iter().filter_map(|e| if let ChatEvent::Delta(Delta::Content(t)) = e { Some(t.as_str()) } else { None }).collect()
+    }
+    fn states(&self) -> Vec<ChatState> {
+        let events = self.events.lock().unwrap();
+        events.iter().filter_map(|e| if let ChatEvent::State(s) = e { Some(*s) } else { None }).collect()
+    }
+    fn history(&self) -> Vec<(Role, String)> {
+        self.agent.history(100).unwrap().into_iter().map(|t| (t.turn.role, t.turn.content)).collect()
+    }
+    async fn until(&self, what: impl Fn(&Setup) -> bool) {
+        for _ in 0..500 {
+            if what(self) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("it did not happen in time");
+    }
+    async fn schedule(&self, message: &str, minutes: f64) -> Followup {
+        let new = NewFollowup {
+            kind: FollowupKind::Reminder,
+            message: message.into(),
+            reason: "asked".into(),
+            when: When::AfterMinutes(minutes),
+        };
+        self.followups.schedule(new).await.unwrap()
+    }
+    async fn record(&self, role: Role, content: &str, at: &str) {
+        let created_at = DateTime::parse_from_rfc3339(at).unwrap().to_utc();
+        self.agent.memory().record_turn(NewTurn { role, content: content.into(), created_at }).await.unwrap();
+    }
+}
+
+fn tool_results(req: &ChatRequest) -> Vec<String> {
+    req.messages.iter().filter(|m| m.role == "tool").map(|m| m.content.clone()).collect()
+}
+
+// ── Tools ─────────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_reminder_is_scheduled_even_from_sloppy_arguments() {
+    for (args, want) in [
+        (json!({"after_minutes": 20, "kind": "reminder", "message": "Pizza!", "reason": "oven"}), "2026-12-28T14:25"),
+        // Numbers as text, optional fields missing.
+        (json!({"after_minutes": "20", "message": "Pizza!"}), "2026-12-28T14:25"),
+        (json!({"at": "2026-12-28T17:30", "message": "Pizza!"}), "2026-12-28T17:30"),
+        // Every field filled in, with a placeholder for the unused one.
+        (json!({"after_minutes": 0, "at": "2026-12-29T09:00:00Z", "message": "Pizza!", "reason": null}), "2026-12-29T09:00"),
+        (json!({"after_minutes": 25, "at": "", "message": "Pizza!"}), "2026-12-28T14:30"),
+    ] {
+        let s = setup();
+        s.model.then([Step::Call("schedule_followup", args.clone()), Step::Say("Done.")]);
+        let turn = s.send("remind me").await.unwrap();
+        let pending = s.followups.pending().await;
+        assert_eq!(pending.len(), 1, "{args}");
+        let at = clock().local(pending[0].fire_at).format("%Y-%m-%dT%H:%M").to_string();
+        assert_eq!((at.as_str(), pending[0].message.as_str(), pending[0].kind), (want, "Pizza!", FollowupKind::Reminder));
+        assert_eq!(turn.turn.content, "Done.");
+    }
+}
+
+#[tokio::test]
+async fn the_model_can_correct_a_bad_call() {
+    let s = setup();
+    s.model.then([
+        Step::CallRaw("schedule_followup", "{\"message\": "),
+        Step::Call("remind", json!({})),
+        Step::Call("schedule_followup", json!({"message": "Call mum", "at": "2026-12-28T09:00"})),
+        Step::Call("schedule_followup", json!({"message": "Call mum", "after_minutes": 10, "at": "2026-12-28T20:00"})),
+        Step::Say("When exactly?"),
+    ]);
+    let turn = s.send("remind me to call mum").await.unwrap();
+    assert_eq!(turn.turn.content, "When exactly?");
+    assert!(s.followups.pending().await.is_empty());
+    let last = s.model.last_request();
+    let errors = tool_results(&last);
+    for (error, hint) in errors.iter().zip(["valid JSON", "schedule_followup", "already passed", "only one"]) {
+        assert!(error.starts_with("Error:") && error.contains(hint), "{error}");
+    }
+    assert_eq!(errors.len(), 4);
+    // Chat templates parse the arguments, so invalid JSON must not be sent back.
+    let calls = last.messages.iter().flat_map(|m| &m.tool_calls);
+    assert!(calls.into_iter().all(|c| serde_json::from_str::<Value>(&c.function.arguments).is_ok() && !c.id.is_empty()));
+}
+
+#[tokio::test]
+async fn followups_can_be_listed_and_cancelled_by_short_id_or_text() {
+    let s = setup();
+    let pizza = s.schedule("Take out the pizza", 20.0).await;
+    // One character misspelt, as seen from a real model (a Cyrillic letter).
+    let garbled = format!("{}\u{435}", &pizza.id[..7]);
+    let mum = s.schedule("Call mum", 60.0).await;
+    s.model.then([
+        Step::Call("list_followups", json!({})),
+        Step::Call("cancel_followup", json!({"id": garbled})),
+        Step::Call("cancel_followup", json!({"id": "nonsense"})),
+        Step::Say("Cancelled."),
+    ]);
+    s.send("cancel the pizza").await.unwrap();
+    let results = tool_results(&s.model.last_request());
+    assert!(results[0].contains(&pizza.id[..8]) && results[0].contains("14:25") && results[0].contains("Call mum"));
+    assert!(results[1].contains("Cancelled: Take out the pizza"));
+    assert!(results[2].contains(&mum.id[..8]), "the error lists what can be cancelled");
+    s.model.then([Step::Call("cancel_followup", json!({"id": "call mum"})), Step::Say("Gone.")]);
+    s.send("that one too").await.unwrap();
+    assert!(s.followups.pending().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_remembered_fact_is_in_later_prompts() {
+    let embed = serve_embeddings().await.unwrap();
+    let s = setup_with(8192, embed.port);
+    let fact = json!({"fact": "The user drinks coffee without sugar.", "category": "preference"});
+    s.model.then([Step::Call("remember_fact", fact), Step::Say("Noted.")]);
+    s.send("I take my coffee without sugar").await.unwrap();
+    s.send("a coffee without sugar please").await.unwrap();
+    let prompt = s.model.last_request().messages.pop().unwrap().content;
+    assert!(prompt.contains("The user drinks coffee without sugar. (noted "), "{prompt}");
+}
+
+#[tokio::test]
+async fn facts_are_given_even_when_nothing_in_the_message_matches_them() {
+    // Without an embed server, too.
+    let s = setup();
+    s.agent.memory().remember("The user is allergic to peanuts.", "other").await.unwrap();
+    s.send("suggest a dessert").await.unwrap();
+    let prompt = s.model.last_request().messages.pop().unwrap().content;
+    assert!(prompt.contains("allergic to peanuts"), "{prompt}");
+}
+
+#[tokio::test]
+async fn facts_that_do_not_match_make_room_for_those_that_do() {
+    let embed = serve_embeddings().await.unwrap();
+    let s = setup_with(3072, embed.port);
+    s.agent.memory().remember("The user drinks coffee without sugar.", "preference").await.unwrap();
+    for i in 0..30 {
+        let about = format!("Friend{i} of the user studied subject{i} in town{i} and moved away in year{i}.");
+        s.agent.memory().remember(&about, "person").await.unwrap();
+    }
+    s.send("coffee without sugar").await.unwrap();
+    let prompt = s.model.last_request().messages.pop().unwrap().content;
+    assert!(prompt.contains("drinks coffee without sugar"), "{prompt}");
+    assert!((1..30).contains(&prompt.matches("studied").count()), "{prompt}");
+}
+
+// ── There is always an answer ─────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_reply_that_is_only_a_tool_call_still_says_something() {
+    let call = || Step::Call("schedule_followup", json!({"message": "Call mum", "at": "2026-12-28T17:30"}));
+    // The model goes quiet after the tool, or fails.
+    for after in [Step::Say(""), Step::Say(" \n"), Step::Fail] {
+        let s = setup();
+        s.model.then([call(), after]);
+        let turn = s.send("remind me to call mum at 17:30").await.unwrap();
+        assert_eq!(turn.turn.content, "Reminder set for Monday 28 December 2026 at 17:30: Call mum");
+        assert_eq!(s.streamed(), turn.turn.content);
+        assert_eq!(s.followups.pending().await.len(), 1);
+    }
+    let s = setup();
+    s.model.then([Step::Say("")]);
+    assert!(!s.send("hello").await.unwrap().turn.content.is_empty());
+}
+
+#[tokio::test]
+async fn a_model_that_keeps_calling_tools_is_ended_and_repeats_have_no_effect() {
+    let s = setup();
+    s.model.then((0..20).map(|_| Step::Call("schedule_followup", json!({"message": "Call mum", "after_minutes": 5}))));
+    let turn = s.send("remind me").await.unwrap();
+    assert!(turn.turn.content.contains("Call mum"));
+    assert_eq!(s.followups.pending().await.len(), 1);
+    let requests = s.model.requests();
+    assert_eq!(requests.len(), super::MAX_TOOL_ROUNDS + 1);
+    assert!(requests.last().unwrap().tools.is_empty());
+}
+
+#[tokio::test]
+async fn text_before_and_after_a_tool_call_is_one_reply() {
+    let s = setup();
+    let args = json!({"message": "Call mum", "after_minutes": 5});
+    s.model.then([Step::SayAndCall("One moment.", "schedule_followup", args), Step::Say("\n\nAll set.")]);
+    let turn = s.send("remind me").await.unwrap();
+    assert_eq!(turn.turn.content, "One moment.\n\nAll set.");
+    assert_eq!(s.streamed(), turn.turn.content);
+    use ChatState::*;
+    assert_eq!(s.states(), [Thinking, Writing, Thinking, Writing, Idle]);
+}
+
+#[tokio::test]
+async fn an_answer_repeated_after_the_tool_call_is_shown_once() {
+    for (again, want) in [
+        ("Good luck! I'll check in.", "Good luck! I'll check in."),
+        ("\n\nGood luck! I'll check in. ", "Good luck! I'll check in."),
+        // What is new is kept.
+        ("Good luck! I'll check in at 16:00.", "Good luck! I'll check in.\n\nI'll check in at 16:00."),
+    ] {
+        let s = setup();
+        let args = json!({"message": "How did it go?", "after_minutes": 90, "kind": "check_in"});
+        s.model.then([Step::SayAndCall("Good luck! I'll check in.", "schedule_followup", args), Step::Say(again)]);
+        let turn = s.send("I have an interview").await.unwrap();
+        assert_eq!(turn.turn.content, want);
+        assert_eq!(s.streamed().trim(), want);
+    }
+}
+
+#[tokio::test]
+async fn a_failed_message_is_not_recorded_until_a_retry_succeeds() {
+    let s = setup();
+    s.model.then([Step::Fail, Step::Say("Hi!")]);
+    let err = s.send("hello").await.unwrap_err();
+    assert!(err.to_string().contains("interrupted"));
+    assert_eq!(s.states().last(), Some(&ChatState::Idle));
+    assert!(s.history().is_empty());
+    s.send("hello").await.unwrap();
+    assert_eq!(s.history(), [(Role::User, "hello".into()), (Role::Assistant, "Hi!".into())]);
+    // The retry must not show the model its own failed attempt either.
+    assert_eq!(s.model.last_request().messages.len(), 2);
+}
+
+// ── Stop, queue, reset ────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn stopping_keeps_the_partial_text_and_marks_it() {
+    let s = setup();
+    s.model.then([Step::Hang("Once upon a time")]);
+    let reply = s.send_in_background("tell me a story");
+    s.until(|s| s.streamed().contains("time")).await;
+    s.agent.stop_generation();
+    let turn = tokio::time::timeout(Duration::from_secs(5), reply).await.unwrap().unwrap().unwrap();
+    assert!(turn.stopped);
+    assert_eq!(turn.turn.content, "Once upon a time");
+    assert_eq!(s.model.running.load(Ordering::SeqCst), 0, "generation goes on");
+
+    let history = s.agent.history(10).unwrap();
+    assert_eq!(history.iter().map(|t| t.stopped).collect::<Vec<_>>(), [false, true]);
+    assert_eq!(serde_json::to_value(&history[1]).unwrap()["stopped"], true);
+    assert!(serde_json::to_value(&history[0]).unwrap().get("stopped").is_none());
+    // The next message works normally.
+    s.model.then([Step::Say("Sure.")]);
+    assert!(!s.send("shorter please").await.unwrap().stopped);
+}
+
+#[tokio::test]
+async fn stopping_before_the_first_word_is_not_an_error() {
+    let s = setup();
+    s.model.then([Step::Hang("")]);
+    let reply = s.send_in_background("tell me a story");
+    s.until(|s| !s.model.requests().is_empty()).await;
+    s.agent.stop_generation();
+    let turn = reply.await.unwrap().unwrap();
+    assert!(turn.stopped && turn.turn.content.is_empty());
+    assert_eq!(s.history(), [(Role::User, "tell me a story".into())]);
+    // Two user messages in a row would be rejected by many chat templates.
+    s.send("are you there?").await.unwrap();
+    let roles: Vec<_> = s.model.last_request().messages.into_iter().map(|m| m.role).collect();
+    assert_eq!(roles, ["system", "user"]);
+}
+
+#[tokio::test]
+async fn replies_queue_up_while_everything_else_stays_available() {
+    let s = setup();
+    s.record(Role::User, "earlier", "2026-12-28T13:00:00+02:00").await;
+    s.model.then([Step::Hang("first"), Step::Say("second")]);
+    let first = s.send_in_background("one");
+    s.until(|s| s.streamed() == "first").await;
+    let second = s.send_in_background("two");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(s.model.requests().len(), 1, "the second reply did not wait");
+
+    // Views do not wait for the reply.
+    assert!(s.agent.is_busy());
+    assert_eq!(s.history().len(), 1);
+    assert!(s.agent.last_context().is_some());
+    assert_eq!(s.agent.memory().fact_count().unwrap(), 0);
+
+    s.agent.stop_generation();
+    assert!(first.await.unwrap().unwrap().stopped);
+    let second = second.await.unwrap().unwrap();
+    assert_eq!((second.turn.content.as_str(), second.stopped), ("second", false));
+    assert!(!s.model.overlapped.load(Ordering::SeqCst));
+    assert!(!s.agent.is_busy());
+}
+
+#[tokio::test]
+async fn reset_drops_the_reply_in_progress_and_keeps_reminders() {
+    let s = setup();
+    s.record(Role::User, "earlier", "2026-12-28T13:00:00+02:00").await;
+    s.schedule("Call mum", 60.0).await;
+    s.model.then([Step::Hang("Let me")]);
+    let running = s.send_in_background("one");
+    s.until(|s| s.streamed() == "Let me").await;
+    let waiting = s.send_in_background("two");
+    s.until(|s| s.agent.users.load(Ordering::SeqCst) == 2).await;
+    s.agent.reset().await.unwrap();
+    assert!(running.await.unwrap().is_err() && waiting.await.unwrap().is_err());
+    assert!(s.history().is_empty());
+    assert_eq!(s.followups.pending().await.len(), 1);
+}
+
+// ── What the model sees ───────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn the_conversation_continues_after_a_restart() {
+    let s = setup();
+    s.record(Role::User, "My interview is tomorrow at 10", "2026-12-27T18:00:00+02:00").await;
+    s.record(Role::Assistant, "Good luck!", "2026-12-27T18:00:05+02:00").await;
+    s.record(Role::Proactive, "How did it go?", "2026-12-28T12:00:00+02:00").await;
+    // `s.agent` was created before these turns existed; a new one starts from the file.
+    let model = Arc::new(ScriptedModel::default());
+    let agent = agent_on(&s.dir, NO_EMBED, model.clone(), Arc::new(FakeServer { window: 8192 }), s.followups.clone());
+    agent.send_message("Great, I got it".into(), s.sink()).await.unwrap();
+    let messages = model.last_request().messages;
+    let roles: Vec<_> = messages.iter().map(|m| m.role.as_str()).collect();
+    assert_eq!(roles, ["system", "user", "assistant", "user", "assistant", "user"]);
+    assert_eq!(messages[1].content, "[Sun 27 Dec 2026, 18:00]\nMy interview is tomorrow at 10");
+    assert!(messages[3].content.contains("12:00") && messages[3].content.contains("you speak first"));
+    assert_eq!(messages[4].content, "How did it go?");
+    assert!(messages[5].content.contains("Great, I got it\n\n[Answer in "), "{}", messages[5].content);
+}
+
+#[tokio::test]
+async fn the_model_knows_the_time_and_only_the_end_of_the_prompt_changes() {
+    let s = setup();
+    s.schedule("Call mum", 60.0).await;
+    s.send("hello").await.unwrap();
+    s.send("what time is it?").await.unwrap();
+    s.send("thanks").await.unwrap();
+    let requests = s.model.requests();
+    let last = &requests[1].messages.last().unwrap().content;
+    for expected in ["Monday 2026-12-28", "14:05", "UTC+02:00", "Tue 2026-12-29 (tomorrow)", "Call mum"] {
+        assert!(last.contains(expected), "{expected} is missing in {last}");
+    }
+    // Everything but the last message is a prefix of the next prompt.
+    let stable = &requests[1].messages[..requests[1].messages.len() - 1];
+    assert_eq!(stable, &requests[2].messages[..stable.len()]);
+    assert!(stable.iter().all(|m| !m.content.contains("<context>\nNow")));
+}
+
+#[tokio::test]
+async fn recalled_turns_are_dated_labelled_and_not_repeated() {
+    let embed = serve_embeddings().await.unwrap();
+    let s = setup_with(8192, embed.port);
+    s.record(Role::User, "My sister Ana moved to Lisbon", "2026-03-02T10:00:00+02:00").await;
+    s.record(Role::Assistant, "How does your sister Ana like Lisbon?", "2026-03-02T10:00:09+02:00").await;
+    for i in 0..10 {
+        let role = if i % 2 == 0 { Role::User } else { Role::Assistant };
+        s.record(role, &format!("still about Lisbon {i}"), "2026-12-28T13:00:00+02:00").await;
+    }
+    s.send("Where does my sister Ana live, Lisbon?").await.unwrap();
+    let messages = s.model.last_request().messages;
+    let last = &messages.last().unwrap().content;
+    assert!(last.contains("- 2 Mar 2026, the user: My sister Ana moved to Lisbon"), "{last}");
+    assert!(last.contains("- 2 Mar 2026, you: How does your sister Ana like Lisbon?"), "{last}");
+    assert!(!last.contains("still about"), "turns already in the conversation were recalled: {last}");
+}
+
+#[tokio::test]
+async fn a_full_context_drops_memories_first_and_then_old_turns() {
+    let embed = serve_embeddings().await.unwrap();
+    let s = setup_with(4096, embed.port);
+    s.record(Role::User, &format!("gardening {}", "tomato ".repeat(300)), "2026-03-02T10:00:00+02:00").await;
+    for i in 0..10 {
+        let role = if i % 2 == 0 { Role::User } else { Role::Assistant };
+        s.record(role, &format!("turn {i} {}", "слово ".repeat(130)), "2026-12-28T14:00:00+02:00").await;
+    }
+    s.send("more about tomato gardening").await.unwrap();
+    let req = s.model.last_request();
+    let size: usize = req.messages.iter().map(|m| context::estimate_tokens(&m.content)).sum();
+    let tools: usize = req.tools.iter().map(|t| context::estimate_tokens(&t.parameters.to_string())).sum();
+    assert!(size + tools + 1000 <= 4096, "{size} + {tools} leaves no room for the reply");
+    let all: String = req.messages.iter().map(|m| m.content.as_str()).collect();
+    assert!(!all.contains("tomato tomato"), "memories go first");
+    assert!(!all.contains("turn 0 ") && all.contains("turn 9 "), "the oldest turns go next");
+    assert!(all.contains("more about tomato gardening\n\n[Answer in "));
+
+    let err = s.send(&"far too long ".repeat(2000)).await.unwrap_err().to_string();
+    assert!(err.contains("too long") && err.contains("context size"), "{err}");
+}
+
+// ── Speaking first ────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_due_reminder_is_written_in_context_and_enters_the_history() {
+    let s = setup();
+    s.record(Role::User, "remind me about mum", "2026-12-28T10:00:00+02:00").await;
+    let mut due = s.schedule("Call mum", 5.0).await;
+    due.fire_at -= chrono::Duration::hours(3);
+    s.model.then([Step::Say(r#"{"message": "Time to call your mum."}"#), Step::Say("Nice!")]);
+    let turn = s.agent.speak_up(Occasion::Due(vec![due])).await.unwrap().unwrap();
+    assert_eq!((turn.role, turn.content.as_str()), (Role::Proactive, "Time to call your mum."));
+    let req = s.model.last_request();
+    assert!(req.json_schema.is_some());
+    let request = &req.messages.last().unwrap().content;
+    assert!(request.contains("Call mum") && request.contains("2 h 55 min ago"), "{request}");
+
+    s.send("yes, done").await.unwrap();
+    let messages = s.model.last_request().messages;
+    assert_eq!(messages[messages.len() - 2].content, "Time to call your mum.");
+    assert_eq!(messages[messages.len() - 2].role, "assistant");
+}
+
+#[tokio::test]
+async fn a_reminder_is_never_lost_to_a_failing_model() {
+    for step in [Step::Fail, Step::Say("not json"), Step::Say(r#"{"message": " "}"#)] {
+        let s = setup();
+        let due = vec![s.schedule("Call mum", 5.0).await, s.schedule("Buy milk", 6.0).await];
+        s.model.then([step]);
+        let turn = s.agent.speak_up(Occasion::Due(due)).await.unwrap().unwrap();
+        assert_eq!(turn.content, "A few things came up:\n- Call mum\n- Buy milk");
+        assert_eq!(s.history(), [(Role::Proactive, turn.content.clone())]);
+    }
+}
+
+#[tokio::test]
+async fn a_hanging_embedding_server_neither_loses_nor_repeats_a_reminder() {
+    let hanging = serve(|_, _| std::future::pending::<Response>()).await.unwrap();
+    let s = setup_with(8192, hanging.port);
+    let due = s.schedule("Call mum", 5.0).await;
+    s.model.then([Step::Fail]);
+    let started = std::time::Instant::now();
+    let turn = s.agent.speak_up(Occasion::Due(vec![due])).await.unwrap().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(10));
+    let saved = s.agent.memory().recent_turns(10).unwrap();
+    assert_eq!(saved.iter().map(|t| &t.id).collect::<Vec<_>>(), [&turn.id]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reminder_waits_for_a_reply_but_not_forever() {
+    let s = setup();
+    let due = s.schedule("Call mum", 5.0).await;
+    s.model.then([Step::Hang("a very long story")]);
+    let reply = s.send_in_background("tell me a story");
+    s.until(|s| !s.streamed().is_empty()).await;
+    let started = tokio::time::Instant::now();
+    let turn = s.agent.speak_up(Occasion::Due(vec![due])).await.unwrap().unwrap();
+    assert_eq!(turn.content, "Call mum");
+    let waited = started.elapsed();
+    assert!(waited >= Duration::from_secs(10) && waited < Duration::from_secs(20), "{waited:?}");
+    assert!(!reply.is_finished(), "the reply was cut off");
+    s.agent.stop_generation();
+    assert_eq!(reply.await.unwrap().unwrap().turn.content, "a very long story");
+}
+
+#[tokio::test]
+async fn when_idle_the_model_may_stay_silent() {
+    let idle = || Occasion::Idle { since: clock().now() - chrono::Duration::hours(5) };
+    let s = setup();
+    assert!(s.agent.speak_up(idle()).await.unwrap().is_none(), "there has been no conversation yet");
+    assert!(s.model.requests().is_empty());
+
+    s.record(Role::User, "The interview is at 10", "2026-12-28T09:00:00+02:00").await;
+    let verdict = |matter: &str, over_at: &str, known: bool, before: bool, text: &str| {
+        let v = json!({"matter": matter, "outcome_known": known, "over_at": over_at, "raised_before": before, "text": text});
+        s.model.then([Step::Json(v)]);
+        s.agent.speak_up(idle())
+    };
+    let (past, future, ask) = ("2026-12-28T11:00", "2026-12-28T16:00", "How was the interview?");
+    // Each reason for silence is enough, even though the model wrote a message.
+    for silent in [
+        verdict("none", past, false, false, ask),
+        verdict("interview", future, false, false, ask),
+        verdict("interview", past, true, false, ask),
+        verdict("interview", past, false, true, ask),
+        verdict("interview", past, false, false, ""),
+        verdict("interview", "soon", false, false, ask),
+    ] {
+        assert!(silent.await.unwrap().is_none());
+    }
+    assert_eq!(s.history().len(), 1);
+    let turn = verdict("interview", past, false, false, ask).await.unwrap().unwrap();
+    assert_eq!((turn.role, turn.content.as_str()), (Role::Proactive, ask));
+    s.model.then([Step::Fail]);
+    assert!(s.agent.speak_up(idle()).await.is_err());
+    assert_eq!(s.history().len(), 2);
+}
+
+#[tokio::test]
+async fn an_idle_check_in_gives_way_to_the_user() {
+    let s = setup();
+    s.record(Role::User, "hi", "2026-12-28T09:00:00+02:00").await;
+    let idle = || Occasion::Idle { since: clock().now() };
+    s.model.then([Step::Hang(""), Step::Say("Hello!")]);
+    let agent = s.agent.clone();
+    let thinking = tokio::spawn(async move { agent.speak_up(idle()).await });
+    s.until(|s| s.model.requests().len() == 1).await;
+    assert_eq!(s.send("hello").await.unwrap().turn.content, "Hello!");
+    assert!(thinking.await.unwrap().unwrap().is_none());
+
+    // A reminder does not wait for it either.
+    let agent = s.agent.clone();
+    s.model.then([Step::Hang(""), Step::Json(json!({"message": "Call mum!"}))]);
+    let thinking = tokio::spawn(async move { agent.speak_up(idle()).await });
+    let before = s.model.requests().len();
+    s.until(|s| s.model.requests().len() > before).await;
+    let due = Occasion::Due(vec![s.schedule("Call mum", 5.0).await]);
+    assert_eq!(s.agent.speak_up(due).await.unwrap().unwrap().content, "Call mum!");
+    assert!(thinking.await.unwrap().unwrap().is_none());
+
+    // And it does not even start while a reply is being written.
+    s.model.then([Step::Hang("busy")]);
+    let reply = s.send_in_background("tell me a story");
+    s.until(|s| s.streamed().ends_with("busy")).await;
+    assert!(s.agent.speak_up(idle()).await.unwrap().is_none());
+    assert!(!reply.is_finished());
+    s.agent.stop_generation();
+    reply.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn an_event_the_user_mentions_gets_one_check_in_afterwards() {
+    let s = setup();
+    let expect = |ahead: Value| *s.model.ahead.lock().unwrap() = Some(ahead);
+    let settled = |s: &Setup| !s.agent.is_busy();
+
+    // Nothing to plan: no event, one in the past, or a time that makes no sense.
+    for nothing in [
+        ahead("none", "2026-12-29T10:00", 1),
+        ahead("interview", "2026-12-27T10:00", 1),
+        json!({"event": "interview"}),
+    ] {
+        expect(nothing);
+        s.send("hello").await.unwrap();
+        s.until(settled).await;
+        assert!(s.followups.pending().await.is_empty());
+    }
+
+    expect(ahead("job interview", "2026-12-29T10:00", 1));
+    let turn = s.send("I have a job interview tomorrow at 10").await.unwrap();
+    assert_eq!(turn.turn.content, "ok", "the reply does not wait for this");
+    s.until(settled).await;
+    // The model still sees the event in the conversation, but one check-in is enough.
+    s.send("thanks").await.unwrap();
+    s.until(settled).await;
+    let pending = s.followups.pending().await;
+    assert_eq!(pending.len(), 1);
+    assert_eq!((pending[0].kind, pending[0].message.as_str()), (FollowupKind::CheckIn, "How did it go?"));
+    assert_eq!(clock().local(pending[0].fire_at).format("%d %H:%M").to_string(), "29 12:00");
+}
+
+#[tokio::test]
+async fn the_chosen_day_wins_over_the_digits_of_the_date() {
+    let s = setup();
+    let mut trip = ahead("trip", "2026-12-30T14:00", 0);
+    trip["on_day"] = json!("Sat 2027-01-02");
+    *s.model.ahead.lock().unwrap() = Some(trip);
+    s.send("We are flying to Lisbon on Saturday at 14:00").await.unwrap();
+    s.until(|s| !s.agent.is_busy()).await;
+    let pending = s.followups.pending().await;
+    assert_eq!(clock().local(pending[0].fire_at).format("%d %H:%M").to_string(), "02 15:00");
+}
+
+#[tokio::test]
+async fn a_due_message_is_written_without_seeing_other_reminders() {
+    let s = setup();
+    let due = s.schedule("Drink water", 5.0).await;
+    s.schedule("Call Ana", 60.0).await;
+    s.model.then([Step::Json(json!({"message": "Time to drink some water."}))]);
+    s.agent.speak_up(Occasion::Due(vec![due])).await.unwrap();
+    let prompt = s.model.last_request().messages.pop().unwrap().content;
+    assert!(prompt.contains("Drink water") && !prompt.contains("Call Ana"), "{prompt}");
+}
+
+#[tokio::test]
+async fn a_check_in_the_user_declines_is_dropped_but_never_a_reminder() {
+    let s = setup();
+    let reminder = s.schedule("Call mum", 60.0).await;
+    *s.model.ahead.lock().unwrap() = Some(ahead("dentist", "2026-12-29T15:00", 1));
+    s.send("I see the dentist tomorrow at 15:00").await.unwrap();
+    s.until(|s| !s.agent.is_busy()).await;
+    let pending = s.followups.pending().await;
+    let check_in = pending.iter().find(|f| f.kind == FollowupKind::CheckIn).unwrap();
+    // The event is still mentioned, which must not plan it again.
+    let mut declined = ahead("dentist", "2026-12-29T15:00", 1);
+    declined["drop"] = json!([&check_in.id[..8], &reminder.id[..8]]);
+    *s.model.ahead.lock().unwrap() = Some(declined);
+    s.send("don't ask me about the dentist").await.unwrap();
+    s.until(|s| !s.agent.is_busy()).await;
+    assert_eq!(s.followups.pending().await, [reminder]);
+}
+
+#[tokio::test]
+async fn nothing_is_added_when_the_model_planned_or_cancelled_itself() {
+    let s = setup();
+    *s.model.ahead.lock().unwrap() = Some(ahead("interview", "2026-12-29T10:00", 1));
+    s.model.then([
+        Step::Call("schedule_followup", json!({"message": "How was it?", "kind": "check_in", "at": "2026-12-29T18:00"})),
+        Step::Say("Good luck!"),
+    ]);
+    s.send("I have an interview tomorrow").await.unwrap();
+    s.until(|s| !s.agent.is_busy()).await;
+    assert_eq!(s.followups.pending().await.len(), 1);
+    s.model.then([Step::Call("cancel_followup", json!({"id": "how was it?"})), Step::Say("Fine.")]);
+    s.send("no need to ask me about it").await.unwrap();
+    s.until(|s| !s.agent.is_busy()).await;
+    assert!(s.followups.pending().await.is_empty());
+}
+
+// ── Over HTTP ─────────────────────────────────────────────────────────────────
+
+fn sse(events: &[Value]) -> String {
+    events.iter().map(|e| format!("data: {e}\n\n")).chain(["data: [DONE]\n\n".to_string()]).collect()
+}
+
+fn http_agent(s: &Setup, port: u16, process: Option<watch::Receiver<ServerState>>) -> Arc<Agent> {
+    let url = format!("http://127.0.0.1:{port}");
+    let server = match process {
+        Some(p) => LlamaServer::managed(port, p),
+        None => LlamaServer::external(&url),
+    };
+    agent_on(&s.dir, NO_EMBED, Arc::new(LlamaCppAdapter::with_base_url(url)), Arc::new(server), s.followups.clone())
+}
+
+#[tokio::test]
+async fn a_message_sent_while_the_model_loads_is_answered_through_the_real_client() {
+    let (health, chats) = (Arc::new(AtomicUsize::new(0)), Arc::new(Mutex::new(Vec::<Value>::new())));
+    let (h, c) = (health.clone(), chats.clone());
+    let stub = serve(move |path, body| {
+        let (h, c) = (h.clone(), c.clone());
+        async move {
+            match path.as_str() {
+                "/health" if h.fetch_add(1, Ordering::SeqCst) < 2 => {
+                    Response::json(503, json!({"error": {"message": "Loading model"}}))
+                }
+                "/health" => Response::json(200, json!({"status": "ok"})),
+                "/props" => Response::json(200, json!({"default_generation_settings": {"n_ctx": 6000}})),
+                "/tokenize" => Response::json(200, json!({"tokens": vec![1; body.len() / 4]})),
+                _ => {
+                    let mut chats = c.lock().unwrap();
+                    chats.push(serde_json::from_str(&body).unwrap());
+                    let events = if chats.len() == 1 {
+                        sse(&[
+                            json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "x", "function": {"name": "schedule_followup", "arguments": "{\"message\":\"Tea\","}}]}}]}),
+                            json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": "\"after_minutes\":3}"}}]}, "finish_reason": "tool_calls"}]}),
+                        ])
+                    } else {
+                        sse(&[
+                            json!({"choices": [{"delta": {"reasoning_content": "easy"}}]}),
+                            json!({"choices": [{"delta": {"content": "Gata, îți amintesc!"}, "finish_reason": "stop"}]}),
+                        ])
+                    };
+                    Response { status: 200, content_type: "text/event-stream", chunks: vec![(Duration::ZERO, events)] }
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let s = setup();
+    let agent = http_agent(&s, stub.port, None);
+    let turn = agent.send_message("ceai în 3 minute".into(), s.sink()).await.unwrap();
+    assert_eq!(turn.turn.content, "Gata, îți amintesc!");
+    assert_eq!(s.followups.pending().await[0].message, "Tea");
+    use ChatState::*;
+    assert_eq!(s.states(), [WaitingForModel, Thinking, Thinking, Writing, Idle]);
+    assert!(s.events.lock().unwrap().contains(&ChatEvent::Delta(Delta::Reasoning("easy".into()))));
+
+    let chats = chats.lock().unwrap();
+    let messages = chats[1]["messages"].as_array().unwrap();
+    assert_eq!(messages[messages.len() - 1]["role"], "tool");
+    assert_eq!(messages[messages.len() - 1]["tool_call_id"], "x");
+    assert_eq!(chats[0]["chat_template_kwargs"]["enable_thinking"], false);
+    let room = chats[0]["max_tokens"].as_u64().unwrap();
+    assert!((1000..6000).contains(&room), "{room}");
+}
+
+#[tokio::test]
+async fn stopping_closes_the_connection_so_the_server_stops_generating() {
+    let stub = serve(|path, _| async move {
+        if path == "/v1/chat/completions" {
+            let piece = |t: &str| format!("data: {}\n\n", json!({"choices": [{"delta": {"content": t}}]}));
+            // Tokens keep coming, as they do from llama-server.
+            let chunks = (0..3000).map(|_| (Duration::from_millis(20), piece("la "))).collect();
+            return Response { status: 200, content_type: "text/event-stream", chunks };
+        }
+        Response::json(200, json!({}))
+    })
+    .await
+    .unwrap();
+    let s = setup();
+    let agent = http_agent(&s, stub.port, None);
+    let (a, sink) = (agent.clone(), s.sink());
+    let reply = tokio::spawn(async move { a.send_message("story".into(), sink).await });
+    s.until(|s| s.streamed().starts_with("la la")).await;
+    agent.stop_generation();
+    assert!(reply.await.unwrap().unwrap().stopped);
+    s.until(|_| stub.aborted.lock().unwrap().iter().any(|p| p == "/v1/chat/completions")).await;
+}
+
+#[tokio::test]
+async fn a_missing_or_dead_server_fails_fast_with_its_reason() {
+    // A free port that nothing listens on.
+    let port = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+    let s = setup();
+    let state = watch::Sender::new(ServerState::NotConfigured);
+    let agent = http_agent(&s, port, Some(state.subscribe()));
+    let send = |a: Arc<Agent>| {
+        let sink = s.sink();
+        async move {
+            let reply = a.send_message("hi".into(), sink);
+            tokio::time::timeout(Duration::from_secs(5), reply).await.expect("it hangs").unwrap_err().to_string()
+        }
+    };
+    assert!(send(agent.clone()).await.contains("No chat model is selected"));
+    state.send_replace(ServerState::Down("The chat model server stopped (exit code 1).".into()));
+    assert!(send(agent.clone()).await.contains("exit code 1"));
+    // It exits while the message waits for it.
+    state.send_replace(ServerState::Starting);
+    let waiting = send(agent.clone());
+    let (err, _) = tokio::join!(waiting, async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        state.send_replace(ServerState::Down("out of memory".into()));
+    });
+    assert!(err.contains("out of memory"));
+    assert!(send(http_agent(&s, port, None)).await.contains("No chat model server is running"));
+    assert!(s.history().is_empty());
+}
+
+#[test]
+fn a_language_is_named_only_when_it_is_clear() {
+    for (text, language) in [
+        ("What is the highest mountain in Europe?", Some("English")),
+        ("tell me a joke", Some("English")),
+        ("Great, I got it", Some("English")),
+        ("Cât timp se fierb ouăle tari?", Some("Romanian")),
+        ("Напомни мне завтра позвонить маме", Some("Russian")),
+        ("Нагадай мені завтра зателефонувати мамі", Some("Ukrainian")),
+        ("спасибо", Some("Russian")),
+        ("ok", None),
+        ("pizza", None),
+        ("spune-mi o gluma", None),
+    ] {
+        assert_eq!(super::prompt::language_of(text), language, "{text}");
+    }
+}
+
+#[tokio::test]
+async fn an_event_from_an_earlier_message_is_not_planned_again() {
+    let s = setup();
+    let mut old = ahead("dentist", "2026-12-29T15:00", 1);
+    old["citation"] = "dentist appointment tomorrow at 15:00".into();
+    *s.model.ahead.lock().unwrap() = Some(old);
+    s.send("What's 12 times 12?").await.unwrap();
+    s.until(|s| !s.agent.is_busy()).await;
+    assert!(s.followups.pending().await.is_empty());
+    s.send("I have a dentist appointment tomorrow, at 15:00!").await.unwrap();
+    s.until(|s| !s.agent.is_busy()).await;
+    assert_eq!(s.followups.pending().await.len(), 1);
+}

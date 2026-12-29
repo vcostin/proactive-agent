@@ -1,5 +1,5 @@
 node_modules/
-dist/
+/dist/
 .DS_Store
 
 # Tauri
@@ -7,12 +7,12 @@ src-tauri/target/
 src-tauri/gen/
 
 # Sidecar binaries are populated by build script, not committed
-binaries/*
-!binaries/.gitkeep
+/binaries/*
+!/binaries/.gitkeep
 
 # Local DB data and downloaded models (populated at runtime, never committed)
-data/
-models/
+/data/
+/models/
 .cache/
 
 # Machine-local cargo config (contains hardcoded protoc path)

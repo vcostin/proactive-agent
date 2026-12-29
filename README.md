@@ -1,235 +1,87 @@
 # Proactive Agent
 
-A fully local, voice-enabled AI assistant with persistent memory and proactive behaviour.
-Runs on your machine — no cloud, no telemetry, no API keys required.
+A desktop assistant that runs entirely on your computer. You type or talk to it,
+it remembers what you told it, and it comes back to you later: with a reminder you
+asked for, or to ask how your interview went. No account, no API key, no cloud. The
+internet is only used to download its parts.
 
----
+Built with Tauri 2, Rust, React, llama.cpp, Parakeet (speech to text) and Piper
+(text to speech).
 
 ## What it does
 
-- **Talks and listens** — speak to it with a mic, hear responses aloud
-- **Remembers you** — stores conversation history in a local vector database; retrieves relevant memories on every turn
-- **Thinks ahead** — the LLM can schedule follow-up messages to itself, which fire later without you doing anything ("proactive" mode)
-- **Stays local** — inference, speech recognition, and text-to-speech all run on your GPU/CPU
+- **Chats** with a local model of your choice and answers in the language you write in.
+- **Reminds you.** "Remind me tomorrow at 9 to call the bank." Reminders are kept when
+  the app is closed; one that came due meanwhile is delivered at the next start.
+- **Checks in.** Mention an interview, a trip or an exam, and it asks afterwards how it
+  went. Tell it not to, and it will not. Check-ins respect quiet hours and a daily
+  limit, and can be turned off.
+- **Remembers.** Short facts about you are learned from the conversation while you
+  pause. You can read them in Settings, make it forget one, or erase everything.
+- **Listens and speaks**, if you want. Speech runs on the processor, so the graphics
+  card is free for the model. The voices are English.
+- **Repairs itself.** "Check setup" finds missing or outdated parts and downloads them
+  again, without touching your memory.
 
----
+## Requirements
 
-## System requirements
+| | |
+|--|--|
+| System | Linux x86_64. Windows and macOS are only checked to compile, never tried. On Intel Macs there is no download for the chat engine or ONNX Runtime. |
+| Graphics card | Optional, with a Vulkan driver. Without one, use the smallest model. |
+| Disk | 1 GB for the parts, plus the chat model. |
 
-| Component | Minimum | Recommended |
-|-----------|---------|-------------|
-| OS | Linux x86_64 / Windows 10 x64 | Arch / Windows 11 |
-| RAM | 16 GB | 32 GB+ |
-| GPU | Any (CPU fallback) | Vulkan-capable with 8 GB+ VRAM |
-| Disk | 15 GB free | 30 GB free |
-| JS toolchain | **Deno 2+** (preferred) or Node 20+ | Deno |
+## Choosing a model
 
-> Voice input works on **Linux** (managed Parakeet launcher, auto-started with the app) and **Windows** (frozen sidecar when present). Long-term STT target is in-process `ort` — see `STT_ORT_MIGRATION.md`.
+Setup lists these and recommends one that fits your graphics card. You can change it
+later in **Models**, or use any `.gguf` file you already have.
 
-Growth backlog (proactivity → ort → GPU offload → polish): [`ROADMAP.md`](ROADMAP.md).
+| Model | Size | For |
+|--|--|--|
+| Gemma 4 E4B | 5.2 GB | Almost any computer |
+| **Gemma 4 12B** | 7.0 GB | Graphics cards with about 12 GB of memory. The one this app is tested with. |
+| Qwen 3.8 27B (compact) | 10.9 GB | 16 GB cards. Knows more, answers more slowly. |
+| Qwen 3.8 27B | 16.6 GB | Cards with 24 GB or more |
 
----
+## Getting started
 
-## Quick start (Linux / Deno)
-
-```bash
-deno install                 # installs npm deps into node_modules/
-deno task setup              # llama, piper, embed/TTS models, Parakeet launcher
-# drop a chat .gguf into models/
-deno task tauri dev          # Parakeet STT starts with the app on :5092
-```
-
-Node is still supported: `npm install && npm run setup && npm run tauri -- dev`.
-
----
-
-## Quick start (from installer)
-
-1. Run `proactive-agent_0.1.0_x64_en-US.msi` or `proactive-agent_0.1.0_x64-setup.exe`
-2. Launch **Proactive Agent** from the Start Menu
-3. The setup wizard walks you through downloading required models (~4–8 GB depending on choice)
-4. Start chatting
-
----
-
-## Developer setup
-
-### Prerequisites
-
-- [Rust](https://rustup.rs/) (stable, 1.77+)
-- [Deno](https://deno.com/) 2+ **or** [Node.js](https://nodejs.org/) 20+
-- [Tauri CLI prerequisites](https://tauri.app/start/prerequisites/) (WebKitGTK 4.1 on Linux, WebView2 on Windows)
-
-### Install
+There are no ready-made packages to download yet, so build it. You need Rust, Deno 2
+and [Tauri's system packages](https://tauri.app/start/prerequisites/).
 
 ```bash
-git clone <repo>
+git clone https://github.com/vcostin/proactive-agent
 cd proactive-agent
-deno install                 # or: npm install
-deno task setup              # OS-detecting; or setup:linux / setup:mac / setup:windows
+deno install
+deno task setup        # downloads the runtimes and small models
+deno task tauri dev    # the app then offers a chat model
 ```
 
-### Run in dev mode
+Downloads can be stopped and resumed, and every file is checked against a pinned
+SHA-256.
+
+**Coming from a version before December 2026?** Run `deno task setup` again: the
+runtimes were replaced. Memory moved from LanceDB to SQLite and does not come over by
+itself; the old folders are left as they are. Your settings are kept.
+
+## Good to know
+
+- Reminders are only delivered while the app runs. Leave "Keep running in the
+  background" on, and closing the window only hides it.
+- Newly learned facts appear about a minute and a half after you stop chatting.
+- It is a small model: it can get things wrong, or miss that something you told it
+  matters now. Do not rely on it for your health or safety.
+
+## Development
 
 ```bash
-deno task tauri dev          # or: npm run tauri -- dev
+deno test -A src/                  # front end
+cd src-tauri && cargo test         # back end
 ```
 
-The app opens with the setup wizard on first run. Pick a model, let it download, start chatting.
+`cargo run --example chat_eval` measures how well a chat model handles reminders,
+check-ins, languages and memory. Run it when you change a prompt or a model.
 
-### Build installer
-
-```bash
-deno task tauri build
-# Linux → src-tauri/target/release/bundle/...
-# Windows → msi / nsis under the same path
-```
-
----
-
-## Voice
-
-| Feature | Default | Toggle |
-|---------|---------|--------|
-| Mic input (STT) | Off | 🎤 button in chat header |
-| Voice output (TTS) | Off | 🔊 button in chat header |
-
-**STT:** Speak → silence → transcribed and sent automatically. Requires Parakeet on
-`:5092` (started automatically on Linux; frozen sidecar or manual start on Windows).
-If STT is still warming up, the mic waits briefly before failing with a visible error.
-
-**TTS:** Every assistant response is read aloud. Markdown, code blocks, and URLs are
-stripped before synthesis so they don't get read literally.
-
-Manual Linux Parakeet (debug only): `deno task parakeet:linux`.
-
----
-
-## Memory
-
-The agent maintains two memory layers:
-
-- **Episodic** — every conversation turn, embedded and stored in LanceDB. Semantically
-  similar past turns are retrieved and injected into context on each new message.
-- **Semantic** — long-term facts distilled from episodic memory by a background task
-  that runs every 10 minutes. Stores persistent information like your preferences,
-  ongoing projects, and recurring topics.
-
-To reset memory: type `RESET` in the chat input and confirm. This wipes both layers
-and clears recent turns. The app config and models are not affected.
-
----
-
-## Proactivity
-
-The LLM can append a `<defer>` tag to any response:
-
-```
-<defer>{"message": "Did you finish that report?", "after_minutes": 60, "trigger": "follow_up"}</defer>
-```
-
-The Rust scheduler stores this, fires the message after the specified delay, and delivers
-it to the chat window as if the agent just thought of it. The tag is always stripped
-from the visible response — you only see the follow-up when it fires.
-
-Use the **Scheduler** panel in the debug tab to inspect pending deferred messages
-or trigger them immediately for testing.
-
----
-
-## Debug panel
-
-Open the **Debug** tab for live system state:
-
-| Panel | Shows |
-|-------|-------|
-| Sidecar Health | Green/red dot per process, port, latency |
-| Memory Stats | Episodic + semantic row counts, last write/distillation time |
-| Memory Browser | Scrollable list of recent episodic entries |
-| Audio State | VAD status, mic energy level, last STT/TTS latencies |
-| Scheduler | Pending deferred messages, "Fire Now" button |
-| Context Inspector | Exact context sent on last LLM call, token counts per section |
-| Event Log | Live stream of internal events, filterable by component tag |
-
----
-
-## Config file
-
-| OS | Path |
-|----|------|
-| Windows | `%APPDATA%\com.proactive.agent\config.json` |
-| Linux | `~/.config/com.proactive.agent/config.json` (or XDG config) |
-| Dev | under the project `data/` tree |
-
-Delete this file to reset all settings to defaults (model path, ports, persona prompt,
-temperature, context window, etc.). The app recreates it on next launch.
-
----
-
-## Model hot-swap
-
-Open the **Models** tab, click **Load** on any `.gguf` file in the models directory.
-The chat server restarts in the background — no app restart needed. The embedding model
-(`nomic-embed-text`) is fixed and never swapped; it runs on a separate server instance
-so vector space compatibility is preserved across chat model changes.
-
----
-
-## macOS
-
-Script exists at `scripts/fetch-sidecars-macos.sh` but is untested.
-STT on macOS waits on the `ort` migration (no frozen sidecar yet) — see `ROADMAP.md`.
-
-## Platform support
-
-| | Windows | Linux | macOS |
-|--|---------|-------|-------|
-| Setup | `deno task setup` / `setup:windows` | `deno task setup` | `deno task setup` / `setup:mac` |
-| GPU | Vulkan + VCRedist check | Vulkan | Metal (no Vulkan row) |
-| STT (Parakeet) | Frozen sidecar when present | Auto-started with app (managed Python launcher) | Rebuild needed |
-| TTS (Piper) | Yes | Yes | Yes |
-
-System requirements adapt per OS: VCRedist is Windows-only; llama-server is probed on all three.
-On Linux, `deno task setup` installs a Parakeet launcher under `binaries/parakeet/`; the app
-spawns it on startup like llama embed (no separate terminal).
-
----
-
-## Project layout
-
-```
-proactive-agent/
-├── src/                  React frontend (TypeScript)
-│   ├── components/
-│   │   ├── chat/         ChatWindow, WaveformVisualizer
-│   │   ├── debug/        DebugPanel and all sub-panels
-│   │   ├── models/       ModelPanel, ModelList, ModelSelector
-│   │   └── setup/        SetupWizard, SystemRequirements, RequirementsBanner
-│   └── hooks/            useChat, useLlamaReady, useAudioEnergy
-├── src-tauri/            Rust backend (Tauri 2)
-│   └── src/
-│       ├── orchestrator/ Conversation loop, context assembly, scheduler
-│       ├── memory/       Episodic store, semantic store, embedding service
-│       ├── audio/        Mic capture, STT client, TTS client
-│       ├── commands.rs   All Tauri invoke endpoints
-│       ├── monitor.rs    Health polling, debug event emitter
-│       └── config.rs     Runtime config, persisted to AppData
-├── binaries/             Sidecars (gitignored, from `deno task setup`)
-│   ├── llama/            llama-server + Vulkan libs
-│   ├── parakeet/         Windows: frozen exe · Linux: shell launcher (~600 B)
-│   └── piper/            Piper TTS + espeak-ng-data
-├── .cache/parakeet-tdt/  Linux Parakeet Python env (gitignored, from setup)
-├── models/               GGUF model files (gitignored)
-│   ├── *.gguf            Chat models (downloaded by user)
-│   ├── nomic-embed-text-v1.5.Q8_0.gguf
-│   └── tts/              en_US-lessac-medium.onnx + .json
-├── scripts/
-│   ├── setup.ts / setup.sh           # OS dispatcher
-│   ├── run-frontend.ts / .sh         # Prefer Deno, fall back to npm
-│   ├── run-parakeet-linux.sh         # Install/run Linux STT (+ --install)
-│   ├── fetch-sidecars-linux.sh
-│   ├── fetch-sidecars-macos.sh
-│   └── fetch-sidecars-windows.ps1
-├── deno.json             Deno tasks (preferred JS toolchain)
-└── package.json          npm-compatible scripts (still supported)
-```
+- [SETUP.md](SETUP.md): prerequisites, packaging, where files live, troubleshooting
+- [ARCHITECTURE.md](ARCHITECTURE.md): how it works, and why
+- [CONTEXT.md](CONTEXT.md): the vocabulary used in code and docs
+- [CONTRIBUTING.md](CONTRIBUTING.md) and [ROADMAP.md](ROADMAP.md)

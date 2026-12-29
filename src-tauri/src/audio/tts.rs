@@ -15,6 +15,27 @@ use super::piper_speak::SpeakEngine;
 #[derive(Debug, Default)]
 pub struct PlaybackGate {
     generation: AtomicU64,
+    audible: std::sync::Mutex<Audible>,
+}
+
+#[derive(Debug, Default)]
+struct Audible {
+    playing: usize,
+    last_end: Option<std::time::Instant>,
+}
+
+/// Room echo and output buffering outlast the last sample by about this much.
+const ECHO_TAIL: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// Marks playback as audible until dropped.
+struct AudibleGuard<'a>(&'a PlaybackGate);
+
+impl Drop for AudibleGuard<'_> {
+    fn drop(&mut self) {
+        let mut a = self.0.audible.lock().unwrap_or_else(|e| e.into_inner());
+        a.playing -= 1;
+        a.last_end = Some(std::time::Instant::now());
+    }
 }
 
 /// Token issued by [`PlaybackGate::begin`]. Stale when a newer begin has run.
@@ -23,9 +44,18 @@ pub struct PlaybackToken(u64);
 
 impl PlaybackGate {
     pub fn new() -> Self {
-        Self {
-            generation: AtomicU64::new(0),
-        }
+        Self::default()
+    }
+
+    /// True while speech is coming out of the speakers, or has only just stopped.
+    pub fn is_audible(&self) -> bool {
+        let a = self.audible.lock().unwrap_or_else(|e| e.into_inner());
+        a.playing > 0 || a.last_end.is_some_and(|t| t.elapsed() < ECHO_TAIL)
+    }
+
+    fn mark_audible(&self) -> AudibleGuard<'_> {
+        self.audible.lock().unwrap_or_else(|e| e.into_inner()).playing += 1;
+        AudibleGuard(self)
     }
 
     /// Invalidate any prior token and return the new current generation.
@@ -244,8 +274,11 @@ fn play_pcm_blocking(
         |e| eprintln!("[TTS] playback error: {e}"),
         None,
     )?;
+    let _audible = gate.mark_audible();
     stream.play()?;
-    let _ = rx.recv();
+    // A device that disappears mid-playback stops calling back, so never wait forever.
+    let length = samples.len() as f64 / (dst_rate as f64 * dst_channels.max(1) as f64);
+    let _ = rx.recv_timeout(std::time::Duration::from_secs_f64(length + 3.0));
     Ok(())
 }
 
@@ -306,15 +339,6 @@ mod tests {
         assert!(out.contains("for details"), "trailing text preserved");
     }
 
-    #[test]
-    fn strips_defer_tag() {
-        let out = clean_for_speech(
-            r#"Nice chat. <defer>{"message":"follow up","after_minutes":60}</defer>"#,
-        );
-        assert!(!out.contains("<defer>"), "defer tag removed");
-        assert!(!out.contains("follow up"), "defer content removed");
-        assert!(out.contains("Nice chat"), "main text preserved");
-    }
 
     #[test]
     fn empty_or_whitespace_only_is_empty() {
@@ -426,5 +450,22 @@ mod tests {
                 "sample {i}: expected 0.5, got {v}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod audible_tests {
+    use super::*;
+
+    #[test]
+    fn the_microphone_stays_muted_through_playback_and_its_echo() {
+        let gate = PlaybackGate::new();
+        assert!(!gate.is_audible());
+        let playing = gate.mark_audible();
+        assert!(gate.is_audible());
+        drop(playing);
+        assert!(gate.is_audible(), "echo tail");
+        gate.audible.lock().unwrap().last_end = Some(std::time::Instant::now() - ECHO_TAIL * 2);
+        assert!(!gate.is_audible());
     }
 }

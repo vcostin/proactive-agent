@@ -35,7 +35,12 @@ pub use voice_session::{
 use tauri::Emitter;
 use tokio::sync::mpsc;
 
+/// Shorter bursts are clicks and coughs, not speech.
+const MIN_UTTERANCE_MS: usize = 400;
+const MAX_UTTERANCE_MS: usize = 25_000;
 const SILENCE_MS: u64 = 1000; // 1s silence before sending — captures complete sentences
+/// Speech that began while the agent was speaking goes on until a gap of this length.
+const SAME_SENTENCE: std::time::Duration = std::time::Duration::from_millis(400);
 const MIC_GAIN: f32 = 1.5;   // kept for API compat, replaced by normalization in amplify()
 /// Keep this much audio before/after the energy island (protects plosive onsets).
 const TRIM_PAD_MS: u32 = 200;
@@ -150,148 +155,114 @@ fn prepare_for_stt(samples: &[f32], device_rate: u32, channels: u16) -> (Vec<f32
     }
 }
 
-/// Filter out common STT hallucinations for non-speech audio.
-/// Returns empty string if the transcript should be discarded.
+/// Trim a transcript and drop ones that hold no words, such as "F." or "(music)".
 fn clean_transcript(text: &str) -> String {
     let t = text.trim();
-    if t.is_empty() { return String::new(); }
-
-    // Whisper hallucinates these for silence, music, background noise
-    let hallucinations = [
-        "[blank_audio]", "[music]", "[silence]", "[noise]", "[laughter]",
-        "[applause]", "[cough]", "[inaudible]", "[ blank_audio ]",
-        "subtitles by", "www.", ".com", "thank you for watching",
-        "thank you.", "you",
-    ];
-    let lower = t.to_lowercase();
-    if hallucinations.iter().any(|h| lower == *h) {
+    let bracketed = [('(', ')'), ('[', ']'), ('*', '*')]
+        .iter()
+        .any(|&(open, close)| t.len() > 1 && t.starts_with(open) && t.ends_with(close));
+    let letters = t.chars().filter(|c| c.is_alphanumeric()).count();
+    if bracketed || letters < 2 {
         return String::new();
     }
-
-    // Whisper wraps ambient sound descriptions in () or [] or **
-    // e.g. "(motor running)", "[sound of birds]", "(dramatic music)"
-    if (t.starts_with('(') && t.ends_with(')')) ||
-       (t.starts_with('[') && t.ends_with(']')) ||
-       (t.starts_with('*') && t.ends_with('*')) {
-        return String::new();
-    }
-
-    // Keep short real words ("ok", "no", "Si") — only drop near-empty noise
-    // like "F." / "." that used to fail the old `len < 4` gate.
-    let letters = t.chars().filter(|c| c.is_alphabetic()).count();
-    if letters < 2 {
-        return String::new();
-    }
-
     t.to_string()
 }
 
-/// Run the STT loop: accumulate VAD frames, transcribe on silence,
-/// emit `voice_transcript` events to the frontend.
-/// Exits when the audio channel closes (capture session stopped / Drop).
-///
-/// When `stt` is `None`, transcription stays off (soft-fail / not ready) while
-/// the mic path can still deliver frames for waveform/debug.
-pub async fn run_stt_loop(
-    mut audio_rx: mpsc::Receiver<Vec<f32>>,
-    stt: Option<std::sync::Arc<SttClient>>,
-    sample_rate: u32,
-    channels: u16,
-    app_handle: tauri::AppHandle,
-) {
-    debug_event(&app_handle, format!(
-        "STT loop started — device: {sample_rate} Hz {channels}ch → target: {} Hz mono; engine={}",
-        crate::constants::STT_SAMPLE_RATE,
-        if stt.is_some() { "in-process ort" } else { "unavailable (transcription off)" }
-    ));
+/// Collects voiced frames into utterances. A pause ends one; so does the length
+/// limit, because steady background noise may never pause.
+struct UtteranceBuffer {
+    samples: Vec<f32>,
+    min_samples: usize,
+    max_samples: usize,
+}
 
-    let mut buffer: Vec<f32> = Vec::new();
-    let mut frames_received: u64 = 0;
-    let mut last_frame_log = std::time::Instant::now();
-
-    loop {
-        match tokio::time::timeout(
-            std::time::Duration::from_millis(SILENCE_MS),
-            audio_rx.recv(),
-        ).await {
-            Ok(Some(frame)) => {
-                frames_received += 1;
-                buffer.extend_from_slice(&frame);
-                // Log frame activity every 5 seconds so we can confirm VAD is triggering
-                if last_frame_log.elapsed().as_secs() >= 5 {
-                    debug_event(&app_handle, format!(
-                        "VAD active — {frames_received} frames received ({} samples buffered)",
-                        buffer.len()
-                    ));
-                    last_frame_log = std::time::Instant::now();
-                }
-            }
-            Ok(None) => break, // channel closed — voice stopped
-            Err(_) => {
-                // Silence gap — require at least 0.4s of audio
-                let min_samples = sample_rate as usize * 2 / 5;
-                if buffer.len() >= min_samples {
-                    // Run CPU-bound rubato resampling off the tokio executor thread
-                    let buf = buffer.clone();
-                    let (prepared, resampled_ok) = tokio::task::spawn_blocking(
-                        move || prepare_for_stt(&buf, sample_rate, channels)
-                    ).await.unwrap_or_else(|_| (buffer.clone(), false));
-
-                    if !resampled_ok {
-                        debug_event(&app_handle, format!(
-                            "rubato failed for {sample_rate}→{} Hz — falling back to native rate",
-                            crate::constants::STT_SAMPLE_RATE
-                        ));
-                    }
-
-                    let out_rate = if resampled_ok {
-                        crate::constants::STT_SAMPLE_RATE
-                    } else {
-                        sample_rate
-                    };
-
-                    let boosted = amplify(&trim_silence(&prepared, out_rate), MIC_GAIN);
-                    if let Some(client) = stt.clone() {
-                        let audio = boosted.clone();
-                        let result = tokio::task::spawn_blocking(move || {
-                            client.transcribe(&audio, out_rate, 1)
-                        })
-                        .await;
-                        match result {
-                            Ok(Ok(text)) => {
-                                let cleaned = clean_transcript(&text);
-                                if !cleaned.is_empty() {
-                                    let _ = app_handle.emit("voice_transcript", cleaned);
-                                } else if !text.trim().is_empty() {
-                                    debug_event(&app_handle, format!(
-                                        "STT discarded as hallucination/noise: {text:?}"
-                                    ));
-                                }
-                            }
-                            Ok(Err(e)) => {
-                                let msg = format!("STT transcribe error: {e:#}");
-                                debug_event(&app_handle, msg.clone());
-                                let _ = app_handle.emit("voice_error", msg);
-                            }
-                            Err(e) => {
-                                let msg = format!("STT blocking task join error: {e}");
-                                debug_event(&app_handle, msg.clone());
-                                let _ = app_handle.emit("voice_error", msg);
-                            }
-                        }
-                    } else {
-                        debug_event(
-                            &app_handle,
-                            "STT utterance skipped — engine unavailable (Setup repair)".into(),
-                        );
-                    }
-                    buffer.clear();
-                }
-            }
+impl UtteranceBuffer {
+    fn new(sample_rate: u32, channels: u16) -> Self {
+        let per_ms = sample_rate as usize * channels.max(1) as usize;
+        Self {
+            samples: Vec::new(),
+            min_samples: per_ms * MIN_UTTERANCE_MS / 1000,
+            max_samples: per_ms * MAX_UTTERANCE_MS / 1000,
         }
     }
 
-    debug_event(&app_handle, "STT loop exited".to_string());
+    fn push(&mut self, frame: &[f32]) -> Option<Vec<f32>> {
+        self.samples.extend_from_slice(frame);
+        if self.samples.len() >= self.max_samples { self.take() } else { None }
+    }
+
+    /// The utterance so far, or `None` when it is too short to be speech.
+    fn take(&mut self) -> Option<Vec<f32>> {
+        let done = std::mem::take(&mut self.samples);
+        (done.len() >= self.min_samples).then_some(done)
+    }
+}
+
+/// Turn microphone frames into `voice_transcript` events until the capture channel
+/// closes. While `agent_is_speaking` returns true, input is discarded: the microphone
+/// would otherwise pick up the agent's own voice and it would answer itself. A sentence of
+/// the user that began meanwhile is discarded to its end, because half of one misleads.
+pub async fn run_stt_loop(
+    mut audio_rx: mpsc::Receiver<Vec<f32>>,
+    stt: std::sync::Arc<SttClient>,
+    sample_rate: u32,
+    channels: u16,
+    agent_is_speaking: impl Fn() -> bool + Send + 'static,
+    app_handle: tauri::AppHandle,
+) {
+    debug_event(&app_handle, format!("listening at {sample_rate} Hz, {channels} ch"));
+
+    // Transcribe in a separate task, in order, so speech that arrives meanwhile is kept.
+    let (utterance_tx, mut utterance_rx) = mpsc::unbounded_channel::<Vec<f32>>();
+    let app = app_handle.clone();
+    let transcriber = tokio::spawn(async move {
+        while let Some(samples) = utterance_rx.recv().await {
+            let engine = stt.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                let (prepared, ok) = prepare_for_stt(&samples, sample_rate, channels);
+                let rate = if ok { crate::constants::STT_SAMPLE_RATE } else { sample_rate };
+                engine.transcribe(&amplify(&trim_silence(&prepared, rate), MIC_GAIN), rate, 1)
+            })
+            .await;
+            match result {
+                Ok(Ok(text)) => {
+                    let text = clean_transcript(&text);
+                    if !text.is_empty() {
+                        let _ = app.emit("voice_transcript", text);
+                    }
+                }
+                Ok(Err(e)) => report_voice_error(&app, format!("Could not transcribe speech: {e:#}")),
+                Err(e) => report_voice_error(&app, format!("Speech recognition crashed: {e}")),
+            }
+        }
+    });
+
+    let mut buffer = UtteranceBuffer::new(sample_rate, channels);
+    let pause = std::time::Duration::from_millis(SILENCE_MS);
+    let mut discarded_at: Option<std::time::Instant> = None;
+    loop {
+        let finished = match tokio::time::timeout(pause, audio_rx.recv()).await {
+            Ok(Some(_)) if agent_is_speaking() || discarded_at.is_some_and(|t| t.elapsed() < SAME_SENTENCE) => {
+                buffer.samples.clear();
+                discarded_at = Some(std::time::Instant::now());
+                None
+            }
+            Ok(Some(frame)) => buffer.push(&frame),
+            Ok(None) => break,
+            Err(_) => buffer.take(),
+        };
+        if let Some(samples) = finished {
+            let _ = utterance_tx.send(samples);
+        }
+    }
+    drop(utterance_tx);
+    let _ = transcriber.await;
+    debug_event(&app_handle, "stopped listening".to_string());
+}
+
+fn report_voice_error(app: &tauri::AppHandle, message: String) {
+    debug_event(app, message.clone());
+    let _ = app.emit("voice_error", message);
 }
 
 /// Emit a debug event synchronously from async context.
@@ -314,14 +285,32 @@ mod tests {
         assert_eq!(clean_transcript("no"), "no");
         assert_eq!(clean_transcript("Si"), "Si");
         assert_eq!(clean_transcript("Face."), "Face.");
+        assert_eq!(clean_transcript(" Thank you. "), "Thank you.");
+        assert_eq!(clean_transcript("Да."), "Да.");
     }
 
     #[test]
     fn clean_transcript_drops_near_empty_noise() {
         assert!(clean_transcript("F.").is_empty());
         assert!(clean_transcript(".").is_empty());
-        assert!(clean_transcript("you").is_empty());
         assert!(clean_transcript("[music]").is_empty());
+    }
+
+    #[test]
+    fn a_click_is_ignored_and_a_phrase_is_kept() {
+        let mut b = UtteranceBuffer::new(16_000, 2);
+        assert!(b.push(&vec![0.1; 3_200]).is_none()); // 100 ms
+        assert!(b.take().is_none());
+        assert!(b.push(&vec![0.1; 32_000]).is_none()); // 1 s
+        assert_eq!(b.take().map(|v| v.len()), Some(32_000));
+        assert!(b.take().is_none(), "an utterance is delivered once");
+    }
+
+    #[test]
+    fn endless_noise_is_cut_into_utterances() {
+        let mut b = UtteranceBuffer::new(16_000, 1);
+        let cuts = (0..60).filter_map(|_| b.push(&vec![0.1; 16_000])).count(); // 60 s
+        assert_eq!(cuts, 2);
     }
 
     #[test]

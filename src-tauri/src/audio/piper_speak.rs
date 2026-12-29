@@ -9,7 +9,6 @@ use std::sync::Arc;
 use anyhow::Result;
 use async_trait::async_trait;
 
-use super::piper_download::{download_curated_piper_voice, VoiceDownloadProgress, VoiceFileFetcher};
 use super::piper_voice::{
     piper_voice_pair_present, resolve_piper_voice, PIPER_VOICE_PREVIEW_SAMPLE,
 };
@@ -84,6 +83,11 @@ where
         self.gate.clone()
     }
 
+    /// Silence whatever is being spoken.
+    pub fn stop(&self) {
+        self.gate.begin();
+    }
+
     fn tts_dir(&self) -> PathBuf {
         self.models_dir.join("tts")
     }
@@ -128,23 +132,8 @@ where
         }
     }
 
-    /// Preview fixed sample for `voice_id` without mutating config.
-    /// If the curated onnx+json pair is missing, downloads it first via `fetcher`.
-    pub async fn preview<F, P>(
-        &self,
-        voice_id: &str,
-        fetcher: &F,
-        mut on_progress: P,
-    ) -> Result<()>
-    where
-        F: VoiceFileFetcher,
-        P: FnMut(VoiceDownloadProgress),
-    {
-        let tts_dir = self.tts_dir();
-        if !piper_voice_pair_present(&tts_dir, voice_id) {
-            download_curated_piper_voice(voice_id, &tts_dir, fetcher, &mut on_progress)
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-        }
+    /// Speak the fixed sample with an installed voice, without changing the selected one.
+    pub async fn preview(&self, voice_id: &str) -> Result<()> {
         self.speak(PIPER_VOICE_PREVIEW_SAMPLE, voice_id).await
     }
 }
@@ -164,9 +153,6 @@ pub fn clean_for_speech(text: &str) -> String {
     if let Ok(re) = regex::Regex::new(r"https?://\S+") {
         s = re.replace_all(&s, "").to_string();
     }
-    if let Ok(re) = regex::Regex::new(r"(?s)<defer>.*?</defer>") {
-        s = re.replace_all(&s, "").to_string();
-    }
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -178,7 +164,6 @@ mod tests {
     use std::sync::Mutex;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use crate::audio::piper_download::VoiceFileFetcher;
 
     struct NullLog;
     impl SpeakLog for NullLog {
@@ -250,55 +235,6 @@ mod tests {
         }
     }
 
-    struct FixtureFetcher {
-        /// Maps URL suffix / voice file → bytes to write.
-        files: Mutex<Vec<(String, Vec<u8>)>>,
-        fetch_count: AtomicUsize,
-    }
-
-    impl FixtureFetcher {
-        fn for_voice(voice_id: &str) -> Self {
-            Self {
-                files: Mutex::new(vec![
-                    (
-                        format!("{voice_id}.onnx"),
-                        format!("onnx-{voice_id}").into_bytes(),
-                    ),
-                    (
-                        format!("{voice_id}.onnx.json"),
-                        format!("json-{voice_id}").into_bytes(),
-                    ),
-                ]),
-                fetch_count: AtomicUsize::new(0),
-            }
-        }
-    }
-
-    impl VoiceFileFetcher for FixtureFetcher {
-        fn fetch_to(
-            &self,
-            url: &str,
-            dest: &Path,
-            on_bytes: &mut dyn FnMut(u64, u64),
-        ) -> Result<(), String> {
-            self.fetch_count.fetch_add(1, Ordering::SeqCst);
-            let files = self.files.lock().unwrap();
-            let bytes = files
-                .iter()
-                .find(|(name, _)| url.ends_with(name) || url.contains(name))
-                .map(|(_, b)| b.clone())
-                .ok_or_else(|| format!("fixture missing for {url}"))?;
-            let total = bytes.len() as u64;
-            on_bytes(0, total);
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            fs::write(dest, &bytes).map_err(|e| e.to_string())?;
-            on_bytes(total, total);
-            Ok(())
-        }
-    }
-
     fn unique_temp(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -357,9 +293,8 @@ mod tests {
 
         let engine = RecordingEngine::default();
         let speak = PiperSpeak::new(root.clone(), engine, NullLog);
-        let fetcher = FixtureFetcher::for_voice("en_US-joe-medium");
         speak
-            .preview("en_US-joe-medium", &fetcher, |_| {})
+            .preview("en_US-joe-medium")
             .await
             .unwrap();
 
@@ -367,37 +302,6 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, PIPER_VOICE_PREVIEW_SAMPLE);
         assert_eq!(calls[0].1, "en_US-joe-medium.onnx");
-        assert_eq!(fetcher.fetch_count.load(Ordering::SeqCst), 0);
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[tokio::test]
-    async fn preview_downloads_missing_curated_pair_then_speaks() {
-        let root = unique_temp("ensure");
-        fs::create_dir_all(root.join("tts")).unwrap();
-
-        let engine = RecordingEngine::default();
-        let speak = PiperSpeak::new(root.clone(), engine, NullLog);
-        let fetcher = FixtureFetcher::for_voice("en_US-kristin-medium");
-        speak
-            .preview("en_US-kristin-medium", &fetcher, |_| {})
-            .await
-            .unwrap();
-
-        assert!(
-            fetcher.fetch_count.load(Ordering::SeqCst) >= 2,
-            "must fetch onnx + json"
-        );
-        assert!(piper_voice_pair_present(
-            &root.join("tts"),
-            "en_US-kristin-medium"
-        ));
-
-        let calls = speak.engine.calls.lock().unwrap();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].0, PIPER_VOICE_PREVIEW_SAMPLE);
-        assert_eq!(calls[0].1, "en_US-kristin-medium.onnx");
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -470,11 +374,10 @@ mod tests {
             ..Default::default()
         };
         let speak = Arc::new(PiperSpeak::new(root.clone(), engine, NullLog));
-        let fetcher = FixtureFetcher::for_voice("en_US-joe-medium");
 
         let s1 = speak.clone();
         let first = tokio::spawn(async move {
-            s1.preview("en_US-joe-medium", &fetcher, |_| {}).await
+            s1.preview("en_US-joe-medium").await
         });
 
         while !started.load(Ordering::SeqCst) {

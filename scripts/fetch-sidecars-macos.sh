@@ -1,16 +1,10 @@
 #!/usr/bin/env bash
-# Guest OS (macOS) Developer setup entry — modular / non-crashing stub.
+# Developer setup: installs the pinned runtimes and models into binaries/ and
+# models/. Downloads, versions and checksums live in the Rust code
+# (src-tauri/src/platform/pins.rs), shared with the Setup Wizard.
 #
-# Full Host parity for macOS is deferred. The Platform-module catalog for macOS
-# compiles in Rust; this script does not own a divergent URL list.
-# Prefer regenerating a projection when implementing macOS Host setup:
-#   cargo run --manifest-path src-tauri/Cargo.toml --bin dump_artifact_catalog -- --platform macos
+# Run: deno task setup   |   bash scripts/fetch-sidecars-macos.sh
+# Options are passed on, e.g. --list-chat-models or --chat-model <id>.
 set -euo pipefail
-
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-echo "macOS Developer setup: Guest OS path — not fully populated for this iteration."
-echo "  Platform-module catalog: use dump_artifact_catalog --platform macos"
-echo "  Project root: $ROOT"
-echo "  Shared core should still compile; open Setup Wizard / Setup repair in the app"
-echo "  for app-managed artifact status when running a build."
-exit 0
+exec cargo run --manifest-path "$ROOT/src-tauri/Cargo.toml" --bin setup_artifacts -- "$@"

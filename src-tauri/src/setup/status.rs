@@ -12,8 +12,7 @@ use crate::platform::{verify_catalog, ArtifactDef, LayoutRoots, VerifyStatus};
 use crate::sidecar_filename;
 
 fn ort_note() -> String {
-    "Host STT path: app-managed ONNX Runtime library under binaries/ort/ (repair via Setup Wizard)."
-        .into()
+    "Needed for voice typing.".into()
 }
 
 fn ready_by_id(statuses: &[VerifyStatus], id: &str) -> bool {
@@ -120,6 +119,8 @@ pub struct SetupStatus {
     pub stt_ready: bool,
     pub data_dir: String,
     pub binaries: BinariesStatus,
+    /// Why the user is asked for something they had already set up.
+    pub notice: Option<String>,
 }
 
 /// Derive SetupStatus from Platform catalog verify + required_for_* (+ chat model for Core).
@@ -151,6 +152,8 @@ pub fn derive_setup_status(
         stt_ready,
         data_dir,
         binaries: binaries_from_verify(&statuses),
+        notice: (!chat_model.is_empty() && !chat_model_present)
+            .then(|| format!("The chat model {chat_model} is no longer there. Choose it again or pick another one.")),
     }
 }
 
@@ -175,9 +178,7 @@ pub fn build_setup_status(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::{
-        linux, macos, windows, ArtifactKind, ArtifactRoot, ArtifactSource, VerifyRule,
-    };
+    use crate::platform::{linux, macos, windows, ArtifactRoot, ArtifactSource, VerifyRule};
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -230,7 +231,6 @@ mod tests {
         vec![
             ArtifactDef {
                 id: "core-bin",
-                kind: ArtifactKind::Sidecar,
                 root: ArtifactRoot::Binaries,
                 relative_dir: "",
                 filename: "llama-server",
@@ -242,7 +242,6 @@ mod tests {
             },
             ArtifactDef {
                 id: "optional-tts",
-                kind: ArtifactKind::Sidecar,
                 root: ArtifactRoot::Binaries,
                 relative_dir: "",
                 filename: "piper",
@@ -254,7 +253,6 @@ mod tests {
             },
             ArtifactDef {
                 id: "stt-piece-a",
-                kind: ArtifactKind::Data,
                 root: ArtifactRoot::Binaries,
                 relative_dir: "flag-stt",
                 filename: "a.bin",
@@ -266,7 +264,6 @@ mod tests {
             },
             ArtifactDef {
                 id: "stt-piece-b",
-                kind: ArtifactKind::Data,
                 root: ArtifactRoot::Binaries,
                 relative_dir: "flag-stt",
                 filename: "b.bin",

@@ -2,7 +2,7 @@
 
 The Host STT path today is the Parakeet HTTP sidecar (Python / managed launcher / `:5092`). When the Target STT path (`ort` in-process) meets this iteration’s verification bar, it becomes the Host STT path in one cut — the sidecar is removed rather than kept as a parallel or fallback path.
 
-Expand–contract (ship both, then delete) was rejected: dual readiness and Setup repair surfaces (launcher *and* ort) delay the real done bar and fight the temporary-sidecar framing already in `STT_ORT_MIGRATION.md`. Merge is gated on mel spectrogram parity and fixture-transcript parity with the current sidecar; until then the sidecar remains the live Host path.
+Expand–contract (ship both, then delete) was rejected: dual readiness and Setup repair surfaces (launcher *and* ort) delay the real done bar and fight the temporary-sidecar framing of the plan at the time. Merge is gated on mel spectrogram parity and fixture-transcript parity with the current sidecar; until then the sidecar remains the live Host path.
 
 **Verification gate (Host merge / sidecar delete):**
 1. Mel unit test: fixture PCM → Rust/ort nemo128 (onnx-asr preprocessor) vs Python/`onnx-asr` reference within ±1e-4.

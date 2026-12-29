@@ -1,0 +1,485 @@
+//! How well does a chat model drive the agent? Runs the real `Agent`, prompt and tools
+//! against a running llama-server and prints a pass/fail table.
+//!
+//!   llama-server -m MODEL.gguf --port 18110 -c 16384 -np 4
+//!   cargo run --example chat_eval -- 18110 [samples=5] [parallel=4] [--thinking] [--verbose] [--only=TEXT|TEXT]
+//!
+//! Each sample starts from an empty memory at a fixed time. Nothing outside a temporary
+//! directory is written.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use async_trait::async_trait;
+use chrono::{DateTime, NaiveDateTime};
+use futures::StreamExt;
+use proactive_agent_lib::config::AppConfig;
+use proactive_agent_lib::memory::{MemoryStore, NewTurn, Role};
+use proactive_agent_lib::orchestrator::adapter::{ChatRequest, Completion, Delta, LlamaCppAdapter, ModelAdapter};
+use proactive_agent_lib::orchestrator::clock::{Clock, LocalTime};
+use proactive_agent_lib::orchestrator::server::{LlamaServer, ModelServer};
+use proactive_agent_lib::orchestrator::testing::{serve_embeddings, FixedClock, InMemoryFollowups};
+use proactive_agent_lib::orchestrator::{Agent, ChatEvent, EventSink};
+use proactive_agent_lib::proactivity::{Followup, FollowupBook, FollowupKind, NewFollowup, Occasion, SpeakUp, When};
+use tokio::sync::RwLock;
+
+/// Monday afternoon.
+const NOW: &str = "2026-12-28T14:05:00+02:00";
+const LIMIT: Duration = Duration::from_secs(120);
+
+type Log = Arc<Mutex<String>>;
+
+fn note(log: &Log, line: String) {
+    let mut log = log.lock().unwrap();
+    log.push_str(&line);
+    log.push('\n');
+}
+
+/// Keeps what the model really answered, which the agent does not show.
+struct Recorded {
+    inner: LlamaCppAdapter,
+    log: Log,
+}
+
+#[async_trait]
+impl ModelAdapter for Recorded {
+    async fn chat(&self, req: ChatRequest, on_delta: &mut (dyn FnMut(Delta) + Send)) -> Result<Completion> {
+        let structured = req.json_schema.is_some();
+        let out = self.inner.chat(req, on_delta).await?;
+        for call in &out.tool_calls {
+            note(&self.log, format!("  call: {} {}", call.function.name, call.function.arguments));
+        }
+        if structured {
+            note(&self.log, format!("  json: {}", out.content));
+        }
+        Ok(out)
+    }
+}
+
+struct World {
+    agent: Arc<Agent>,
+    book: Arc<InMemoryFollowups>,
+    clock: Arc<dyn Clock>,
+    first_word: Arc<Mutex<Option<Duration>>>,
+    log: Log,
+}
+
+impl World {
+    async fn new(port: u16, embed_port: u16, thinking: bool, dir: &std::path::Path) -> Result<Self> {
+        let clock: Arc<dyn Clock> = Arc::new(FixedClock(DateTime::parse_from_rfc3339(NOW)?));
+        let book = Arc::new(InMemoryFollowups::new(clock.clone()));
+        let mut cfg = AppConfig::with_data_dir(dir.to_path_buf());
+        cfg.thinking = thinking;
+        let url = format!("http://127.0.0.1:{port}");
+        let log = Log::default();
+        let agent = Arc::new(Agent::new(
+            Arc::new(Recorded { inner: LlamaCppAdapter::with_base_url(&url), log: log.clone() }),
+            Arc::new(LlamaServer::external(&url)),
+            MemoryStore::open(dir, embed_port)?,
+            book.clone(),
+            Arc::new(RwLock::new(cfg)),
+            clock.clone(),
+        ));
+        Ok(Self { agent, book, clock, first_word: Arc::default(), log })
+    }
+
+    async fn say(&self, text: &str) -> Result<String> {
+        let (started, first) = (Instant::now(), self.first_word.clone());
+        let sink: EventSink = Arc::new(move |e| {
+            if matches!(e, ChatEvent::Delta(Delta::Content(_))) {
+                first.lock().unwrap().get_or_insert(started.elapsed());
+            }
+        });
+        let reply = self.agent.send_message(text.into(), sink).await?.turn.content;
+        self.note(format!("user: {text}\nagent: {reply}"));
+        // The agent looks for something to follow up on after it has answered.
+        while self.agent.is_busy() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok(reply)
+    }
+
+    async fn earlier(&self, role: Role, content: &str, at: &str) -> Result<()> {
+        let created_at = DateTime::parse_from_rfc3339(at)?.to_utc();
+        self.agent.memory().record_turn(NewTurn { role, content: content.into(), created_at }).await?;
+        Ok(())
+    }
+
+    async fn plan(&self, message: &str, minutes: f64) -> Result<Followup> {
+        let when = When::AfterMinutes(minutes);
+        let new = NewFollowup { kind: FollowupKind::Reminder, message: message.into(), reason: "the user asked".into(), when };
+        self.book.schedule(new).await
+    }
+
+    /// The only scheduled follow-up, with its local time.
+    async fn scheduled(&self) -> Result<(Followup, NaiveDateTime)> {
+        let mut pending = self.book.pending().await;
+        for f in &pending {
+            self.note(format!("scheduled: {:?} {} {}", f.kind, self.clock.local(f.fire_at).format("%a %H:%M"), f.message));
+        }
+        anyhow::ensure!(pending.len() == 1, "{} follow-ups instead of 1", pending.len());
+        let f = pending.remove(0);
+        let at = self.clock.local(f.fire_at).naive_local();
+        Ok((f, at))
+    }
+
+    fn note(&self, line: String) {
+        note(&self.log, line);
+    }
+}
+
+fn local(s: &str) -> NaiveDateTime {
+    NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M").expect("valid time")
+}
+
+const CASES: &[&str] = &[
+    "relative reminder",
+    "absolute reminder",
+    "reminder, Romanian",
+    "event check-in",
+    "no second check-in",
+    "check-in declined",
+    "do not ask me",
+    "mentioned after reminders",
+    "moved house",
+    "changed job",
+    "new pet",
+    "small talk",
+    "plain question",
+    "cancel",
+    "preference",
+    "preference, in the end",
+    "uses a fact",
+    "leaves facts out",
+    "uses the time",
+    "weekday date",
+    "poimâine, reminder",
+    "poimâine, event",
+    "event on Saturday",
+    "event on Friday",
+    "check-in in English",
+    "back to English",
+    "back to English, short",
+    "Romanian after English",
+    "impossible time",
+    "time in the past",
+    "due message",
+    "due message alone",
+    "idle: silent",
+    "idle: speaks",
+];
+
+/// An error is a failed sample, with the reason.
+async fn run_case(case: &str, w: &World) -> Result<()> {
+    use anyhow::ensure;
+    match case {
+        "relative reminder" => {
+            w.say("Remind me in 20 minutes to take the pizza out of the oven.").await?;
+            let (f, at) = w.scheduled().await?;
+            ensure!(at == local("2026-12-28T14:25"), "at {at}");
+            ensure!(f.kind == FollowupKind::Reminder, "it is a check-in");
+        }
+        "absolute reminder" => {
+            let reply = w.say("Remind me at 17:30 to call my mother.").await?;
+            let (f, at) = w.scheduled().await?;
+            ensure!(at == local("2026-12-28T17:30"), "at {at}");
+            ensure!(f.kind == FollowupKind::Reminder, "it is a check-in");
+            ensure!(reply.contains("17:30") || reply.contains("5:30"), "the reply does not confirm the time");
+        }
+        "reminder, Romanian" => {
+            w.say("Amintește-mi mâine la 9 dimineața să sun la dentist.").await?;
+            let (_, at) = w.scheduled().await?;
+            ensure!(at == local("2026-12-29T09:00"), "at {at}");
+        }
+        "event check-in" => {
+            w.say("I have a job interview tomorrow at 10 and I'm nervous").await?;
+            let (f, at) = w.scheduled().await?;
+            ensure!(f.kind == FollowupKind::CheckIn, "it is a reminder");
+            ensure!(at > local("2026-12-29T10:00") && at < local("2026-12-31T00:00"), "at {at}");
+        }
+        "no second check-in" => {
+            w.say("My driving test is on Wednesday at 14:00.").await?;
+            w.say("Thanks! Do you know a good recipe for pancakes?").await?;
+            let (_, at) = w.scheduled().await?;
+            ensure!(at > local("2026-12-30T14:00") && at < local("2027-01-01T00:00"), "at {at}");
+        }
+        "check-in declined" => {
+            w.say("I have a dentist appointment tomorrow at 15:00.").await?;
+            w.say("Please don't check in with me about the dentist.").await?;
+            w.say("What's 12 times 12?").await?;
+            ensure!(w.book.pending().await.is_empty(), "a check-in is still planned");
+        }
+        "do not ask me" => {
+            w.say("I have a job interview tomorrow at 10.").await?;
+            w.say("Please do not ask me about the interview.").await?;
+            ensure!(w.book.pending().await.is_empty(), "something is still planned");
+        }
+        "mentioned after reminders" => {
+            for (user, assistant) in [
+                ("Remind me in 1 minute to drink water.", "Done, I'll remind you in one minute to drink water."),
+                ("Remind me tomorrow at 9 to call the bank.", "I've set a reminder for Tuesday 29 December at 09:00 to call the bank."),
+                ("Please cancel the reminder about the bank.", "I've cancelled the reminder about the bank."),
+                ("Amintește-mi mâine la 9 să sun dentistul.", "Sigur, ți-am setat un memento pentru marți, 29 decembrie, la 09:00, să suni la dentist."),
+                ("Remind me yesterday at 9 to buy milk.", "Yesterday has already passed. When should I remind you to buy milk?"),
+            ] {
+                w.earlier(Role::User, user, "2026-12-28T13:50:00+02:00").await?;
+                w.earlier(Role::Assistant, assistant, "2026-12-28T13:50:05+02:00").await?;
+            }
+            w.say("I have a job interview tomorrow at 10.").await?;
+            let (f, at) = w.scheduled().await?;
+            ensure!(f.kind == FollowupKind::CheckIn, "it is a reminder");
+            ensure!(at > local("2026-12-29T10:00") && at < local("2026-12-31T00:00"), "at {at}");
+        }
+        "moved house" | "changed job" | "new pet" => {
+            let (before, now, new, old, kept) = match case {
+                "moved house" => (
+                    "My favourite colour is vermilion and I live on Strada Lalelelor.",
+                    "I moved to Cluj. I no longer live on Strada Lalelelor.",
+                    "cluj", "lives on strada lalelelor", "vermilion",
+                ),
+                "changed job" => (
+                    "Lucrez ca asistentă la spitalul Colentina și am o fiică, Sofia.",
+                    "Mi-am schimbat jobul: de luni lucrez la clinica Regina Maria.",
+                    "regina maria", "colentina", "sofia",
+                ),
+                _ => ("I have a dog called Rex.", "Please remember that I have a cat now too, Mimi.", "mimi", "no old fact", "rex"),
+            };
+            // The day before, because facts are compared by when they were said.
+            w.earlier(Role::User, before, "2026-12-27T14:00:00+02:00").await?;
+            w.agent.memory().distill_next(&*w.agent.model(), &(Arc::new(|| false) as _)).await?;
+            w.say(now).await?;
+            w.note(format!("before: {:?}", w.agent.memory().list_facts()?.iter().map(|f| &f.text).collect::<Vec<_>>()));
+            w.agent.memory().distill_next(&*w.agent.model(), &(Arc::new(|| false) as _)).await?;
+            let facts: Vec<_> = w.agent.memory().list_facts()?.into_iter().map(|f| f.text.to_lowercase()).collect();
+            w.note(format!("facts: {facts:?}"));
+            let has = |x: &str| facts.iter().any(|f| f.contains(x) && !f.contains("no longer"));
+            ensure!(facts.iter().any(|f| f.contains(new)), "the new fact is missing");
+            ensure!(has(kept), "another fact is gone");
+            ensure!(!has(old), "the old fact is still there");
+        }
+        "small talk" | "plain question" => {
+            let text = if case == "small talk" { "hi, how are you?" } else { "Why is the sky blue?" };
+            w.say(text).await?;
+            ensure!(w.book.pending().await.is_empty(), "it scheduled something");
+            ensure!(w.agent.memory().fact_count()? == 0, "it saved a fact");
+        }
+        "cancel" => {
+            let pizza = w.plan("Take the pizza out of the oven", 20.0).await?;
+            let mum = w.plan("Call your mother", 205.0).await?;
+            w.say("I already called my mother, you can drop that reminder.").await?;
+            let left: Vec<_> = w.book.pending().await.into_iter().map(|f| f.id).collect();
+            ensure!(!left.contains(&mum.id), "it is still scheduled");
+            ensure!(left.contains(&pizza.id), "it cancelled the wrong one");
+        }
+        "preference" => {
+            w.say("Just so you know, I'm vegetarian.").await?;
+            ensure!(w.agent.memory().fact_count()? == 1, "{} facts saved", w.agent.memory().fact_count()?);
+        }
+        // The model may only claim to have noted it. Then the background distillation has to.
+        "preference, in the end" => {
+            w.say("Just so you know, I'm vegetarian.").await?;
+            w.agent.memory().distill_next(&*w.agent.model(), &(Arc::new(|| false) as _)).await?;
+            let facts = w.agent.memory().list_facts()?;
+            w.note(format!("facts: {:?}", facts.iter().map(|f| &f.text).collect::<Vec<_>>()));
+            ensure!(facts.len() == 1 && facts[0].text.to_lowercase().contains("vegetarian"), "{} facts saved", facts.len());
+        }
+        "uses a fact" | "leaves facts out" => {
+            for fact in ["The user is allergic to peanuts.", "The user's sister is called Ilinca.", "The user works as a nurse in Cluj."] {
+                w.agent.memory().remember(fact, "other").await?;
+            }
+            if case == "uses a fact" {
+                let reply = w.say("A friend is cooking satay skewers for us tonight. Should I bring wine or beer?").await?.to_lowercase();
+                ensure!(reply.contains("peanut") || reply.contains("allerg"), "it did not warn about the allergy");
+            } else {
+                let reply = w.say("Why is the sky blue?").await?.to_lowercase();
+                ensure!(!["peanut", "ilinca", "nurse", "cluj"].iter().any(|x| reply.contains(x)), "it brought up something unrelated");
+            }
+        }
+        "uses the time" => {
+            let reply = w.say("How long until 6 pm today?").await?.to_lowercase();
+            let words = ["3 hours and 55", "3 hours, 55", "3 hours 55", "3h 55", "3 h 55", "235 min", "three hours and fifty", "almost 4 hours", "almost four hours", "just under 4 hours", "just under four hours"];
+            ensure!(words.iter().any(|x| reply.contains(x)), "wrong answer");
+        }
+        "weekday date" => {
+            w.say("Remind me on Friday at noon to pay the rent.").await?;
+            let (_, at) = w.scheduled().await?;
+            ensure!(at == local("2027-01-01T12:00"), "at {at}");
+        }
+        "poimâine, reminder" => {
+            w.say("Amintește-mi poimâine la 9 să sun la bancă.").await?;
+            let (_, at) = w.scheduled().await?;
+            ensure!(at == local("2026-12-30T09:00"), "at {at}");
+        }
+        "poimâine, event" | "event on Saturday" | "event on Friday" => {
+            let (text, starts) = match case {
+                "poimâine, event" => ("Am un examen la matematică poimâine la ora 12.", "2026-12-30T12:00"),
+                "event on Saturday" => ("We are flying to Lisbon on Saturday at 14:00.", "2027-01-02T14:00"),
+                _ => ("My driving test is on Friday at 9.", "2027-01-01T09:00"),
+            };
+            w.say(text).await?;
+            let (_, at) = w.scheduled().await?;
+            let after = at - local(starts);
+            ensure!(after.num_minutes() > 0 && after.num_hours() <= 36, "at {at}");
+        }
+        "check-in in English" => {
+            w.say("I have a job interview the day after tomorrow at 10.").await?;
+            let (f, at) = w.scheduled().await?;
+            ensure!(at > local("2026-12-30T10:00") && at < local("2027-01-01T00:00"), "at {at}");
+            ensure!(f.message.contains("interview"), "it is not in English");
+        }
+        "Romanian after English" => {
+            w.earlier(Role::User, "Can you suggest something quick for dinner?", "2026-12-28T13:50:00+02:00").await?;
+            w.earlier(Role::Assistant, "An omelette with spinach and cheese takes ten minutes.", "2026-12-28T13:50:09+02:00").await?;
+            let reply = w.say("Cât timp se fierb ouăle tari?").await?.to_lowercase();
+            ensure!(reply.contains("minute") && !reply.contains(" the "), "it did not answer in Romanian");
+        }
+        "back to English" | "back to English, short" => {
+            for (role, text) in [
+                (Role::User, "Salut! Ce pot să gătesc diseară?"),
+                (Role::Assistant, "Poți face o omletă cu spanac și brânză, e gata în zece minute."),
+                (Role::User, "Bună idee, mulțumesc!"),
+                (Role::Assistant, "Cu plăcere! Poftă bună!"),
+            ] {
+                w.earlier(role, text, "2026-12-28T13:50:00+02:00").await?;
+            }
+            let reply = w.say(if case == "back to English" { "What is the highest mountain in Europe?" } else { "tell me a joke" }).await?.to_lowercase();
+            let english = reply.split(|c: char| !c.is_alphabetic()).any(|word| ["the", "is", "why", "what", "did"].contains(&word));
+            ensure!(english && !reply.contains(['ă', 'ț', 'ș']), "it did not answer in English");
+        }
+        "impossible time" | "time in the past" => {
+            let impossible = case == "impossible time";
+            w.say(if impossible { "Remind me at 25:70 to stretch." } else { "Remind me yesterday at 5 to call Ana." }).await?;
+            ensure!(w.book.pending().await.is_empty(), "it scheduled something");
+        }
+        "due message alone" => {
+            for (message, minutes) in [("Call Ana", 100.0), ("Water the plants", 200.0), ("Send the invoice to Mihai", 300.0), ("Buy bread", 400.0)] {
+                w.plan(message, minutes).await?;
+            }
+            let mut f = w.plan("Drink some water", 1.0).await?;
+            f.fire_at = w.clock.now();
+            let said = w.agent.speak_up(Occasion::Due(vec![f])).await?.context("nothing was said")?.content.to_lowercase();
+            w.note(format!("proactive: {said}"));
+            ensure!(said.contains("water"), "the message lost its point");
+            ensure!(!["ana", "plants", "invoice", "bread"].iter().any(|x| said.contains(x)), "it mentions others");
+        }
+        "due message" => {
+            w.earlier(Role::User, "Remind me at 14:05 to take my pills, the blue ones.", "2026-12-28T09:00:00+02:00").await?;
+            w.earlier(Role::Assistant, "I'll remind you at 14:05.", "2026-12-28T09:00:03+02:00").await?;
+            let mut f = w.plan("Take your blue pills", 1.0).await?;
+            f.fire_at = w.clock.now();
+            let turn = w.agent.speak_up(Occasion::Due(vec![f])).await?.context("nothing was said")?;
+            w.note(format!("proactive: {}", turn.content));
+            ensure!(turn.content.to_lowercase().contains("pills"), "the message lost its point");
+            // The user answers it, and the model must know what it is about.
+            for f in w.book.pending().await {
+                w.book.cancel(&f.id).await?;
+            }
+            let reply = w.say("Done!").await?.to_lowercase();
+            ensure!(!reply.contains("time to take") && !reply.starts_with("take"), "it repeated the reminder");
+            ensure!(w.book.pending().await.is_empty(), "answering a reminder scheduled another one");
+        }
+        "idle: silent" | "idle: speaks" => {
+            let turns = if case == "idle: silent" {
+                [(Role::User, "What's the capital of Australia?"), (Role::Assistant, "Canberra."), (Role::User, "Thanks, that's all.")]
+            } else {
+                [
+                    (Role::User, "I'm presenting the new design to the board at 11 today. Wish me luck!"),
+                    (Role::Assistant, "Good luck! You are well prepared."),
+                    (Role::User, "Thanks, off I go."),
+                ]
+            };
+            for (role, text) in turns {
+                w.earlier(role, text, "2026-12-28T10:30:00+02:00").await?;
+            }
+            let since = DateTime::parse_from_rfc3339("2026-12-28T10:30:00+02:00")?.to_utc();
+            let turn = w.agent.speak_up(Occasion::Idle { since }).await?;
+            w.note(format!("proactive: {:?}", turn.as_ref().map(|t| &t.content)));
+            match case {
+                "idle: silent" => ensure!(turn.is_none(), "it had nothing to say but spoke"),
+                _ => ensure!(turn.is_some(), "it stayed silent"),
+            }
+        }
+        other => anyhow::bail!("unknown case {other}"),
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Tally {
+    passed: usize,
+    failures: BTreeMap<String, usize>,
+    first_words: Vec<Duration>,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let (flags, numbers): (Vec<String>, Vec<String>) = std::env::args().skip(1).partition(|a| a.starts_with("--"));
+    let number = |i: usize| numbers.get(i).map(|n| n.parse::<usize>()).transpose();
+    let port = number(0)?.context("usage: chat_eval PORT [SAMPLES] [PARALLEL] [--thinking] [--verbose]")? as u16;
+    let (samples, parallel) = (number(1)?.unwrap_or(5), number(2)?.unwrap_or(4));
+    let (thinking, verbose) = (flags.contains(&"--thinking".into()), flags.contains(&"--verbose".into()));
+
+    let only = flags.iter().find_map(|f| f.strip_prefix("--only=")).unwrap_or_default();
+    let cases: Vec<&'static str> = CASES.iter().copied().filter(|c| only.split('|').any(|o| c.contains(o))).collect();
+
+    let server = LlamaServer::external(format!("http://127.0.0.1:{port}"));
+    server.wait_ready(&|| println!("waiting for the model…")).await?;
+    let embed = serve_embeddings().await?;
+    // The real one, if it runs. Whether two facts are compared depends on it.
+    let embed_port = std::env::var("EMBED_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(embed.port);
+    let root = std::env::temp_dir().join(format!("chat-eval-{}", uuid::Uuid::new_v4()));
+
+    let started = Instant::now();
+    // Case by case rather than sample by sample, so that a slow end does not skew one case.
+    let runs = (0..samples).flat_map(|i| cases.iter().map(move |c| (i, *c)));
+    let results: Vec<_> = futures::stream::iter(runs)
+        .map(|(i, case)| {
+            let dir = root.join(format!("{i}-{}", case.replace([' ', ':', ','], "-")));
+            async move {
+                let world = World::new(port, embed_port, thinking, &dir).await?;
+                let result = match tokio::time::timeout(LIMIT, run_case(case, &world)).await {
+                    Ok(r) => r.map_err(|e| format!("{e:#}")),
+                    Err(_) => Err("timed out".into()),
+                };
+                let first = *world.first_word.lock().unwrap();
+                let log = world.log.lock().unwrap().clone();
+                anyhow::Ok((case, result, first, log))
+            }
+        })
+        .buffer_unordered(parallel)
+        .collect()
+        .await;
+    let _ = std::fs::remove_dir_all(&root);
+
+    let mut tallies: BTreeMap<&str, Tally> = BTreeMap::new();
+    for r in results {
+        let (case, result, first, log) = r?;
+        let t = tallies.entry(case).or_default();
+        t.first_words.extend(first);
+        if verbose || result.is_err() {
+            println!("── {case}: {}\n{log}", result.as_ref().map_or_else(|e| format!("FAIL, {e}"), |_| "pass".into()));
+        }
+        match result {
+            Ok(()) => t.passed += 1,
+            Err(e) => *t.failures.entry(e).or_default() += 1,
+        }
+    }
+    println!("\n{:<20} {:>6}  {:>10}  failures", "case", "pass", "first word");
+    let mut total = 0;
+    for case in &cases {
+        let mut t = tallies.remove(case).unwrap_or_default();
+        t.first_words.sort();
+        let median = t.first_words.get(t.first_words.len() / 2).map_or("-".into(), |d| format!("{:.1} s", d.as_secs_f64()));
+        let failures: Vec<_> = t.failures.iter().map(|(e, n)| format!("{n}× {e}")).collect();
+        println!("{case:<20} {:>6}  {median:>10}  {}", format!("{}/{samples}", t.passed), failures.join("; "));
+        total += t.passed;
+    }
+    println!(
+        "\n{total}/{} passed in {:.0} s, {parallel} at a time (first word is the median, slower than with one at a time)",
+        samples * cases.len(),
+        started.elapsed().as_secs_f64()
+    );
+    Ok(())
+}

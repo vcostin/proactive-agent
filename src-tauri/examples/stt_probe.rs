@@ -1,4 +1,4 @@
-use cpal::traits::{DeviceTrait, HostTrait};
+use cpal::traits::DeviceTrait;
 use proactive_agent_lib::audio::{pick_input_config, quiet_backend_probe_noise, resolve_input_device};
 fn main() {
     quiet_backend_probe_noise();

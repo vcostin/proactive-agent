@@ -10,11 +10,11 @@ crate-type = ["lib", "cdylib", "staticlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
-# lance-encoding/lance-file use prost-build which requires protoc — vendor it so no system install is needed
-protoc-bin-vendored = "3"
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon"] }
+# 2.5 needs a newer Tauri than the locked one.
+tauri-plugin-single-instance = "~2.4"
 tauri-plugin-shell = "2"
 tauri-plugin-dialog = "2"
 
@@ -26,17 +26,13 @@ reqwest = { version = "0.12", features = ["json", "stream", "multipart", "blocki
 async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
 
-# Pin exactly — the lancedb Rust API has had breaking changes between minor versions.
-# Run `cargo tree -i lancedb` and verify arrow-array version matches before updating.
-lancedb = "0.14"
-# Must match lancedb 0.14's transitive arrow dep (confirmed via `cargo tree -i arrow-array`)
-arrow-array = "53"
-arrow-schema = "53"
+rusqlite = { version = "0.44", features = ["bundled"] }
 futures = "0.3"
 
 cpal = "0.15"
 uuid = { version = "1", features = ["v4", "serde"] }
 regex = "1"
+whatlang = "0.16"
 sha2 = "0.10"
 rubato = "0.16"
 zip = { version = "2", default-features = false, features = ["deflate"] }
@@ -47,6 +43,18 @@ libc = "0.2"
 parakeet-rs = { version = "0.3", default-features = false, features = ["cpu", "load-dynamic"] }
 ort = { version = "2.0.0-rc.12", default-features = false, features = ["std", "ndarray", "api-24", "load-dynamic"] }
 ndarray = "0.17"
+
+# On Linux tauri-plugin-notification hides both clicks and failures, so talk to the
+# notification service directly there.
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = "5"
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+tauri-plugin-notification = "~2.3"
+
+[dev-dependencies]
+chrono-tz = "0.10"
+tokio = { version = "1", features = ["test-util"] }
 
 [package.metadata.bundle]
 identifier = "com.proactive.agent"
