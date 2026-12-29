@@ -211,7 +211,7 @@ impl Tools {
     async fn remember(&self, args: &Map<String, Value>) -> Result<ToolResult, String> {
         let fact = text(args, &["fact", "text", "content"]).ok_or("fact is missing.")?;
         let category = text(args, &["category"]).unwrap_or_else(|| "other".into());
-        match self.memory.remember(&fact, &category).await {
+        match self.memory.remember_at(&fact, &category, self.clock.now()).await {
             Ok(Some(f)) => Ok(ToolResult::done(format!("Saved: {}", f.text), format!("Noted: {}", f.text))),
             Ok(None) => Ok(ToolResult::done("This was already saved.", format!("Noted: {fact}"))),
             Err(e) => {

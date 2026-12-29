@@ -351,7 +351,7 @@ impl Agent {
             return Ok(None);
         }
         messages.push(Message::new("assistant", reply.text()));
-        Ok(Some(Exchange { messages, language: prompt::language_of(input) }))
+        Ok(Some(Exchange { input: input.into(), messages, language: prompt::language_of(input) }))
     }
 
     /// After a failed call: if the server is gone, fail with the reason it gave.
@@ -456,6 +456,7 @@ impl Agent {
 
 /// A message with its answer, as the model saw it.
 struct Exchange {
+    input: String,
     messages: Vec<Message>,
     language: Option<&'static str>,
 }

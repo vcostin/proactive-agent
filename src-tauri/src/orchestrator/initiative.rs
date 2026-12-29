@@ -116,7 +116,7 @@ impl Agent {
         // Only the agent's own ideas may be dropped here. Losing a reminder over a
         // misunderstanding would be worse than one too many.
         let check_ins: Vec<&Followup> = pending.iter().filter(|f| f.kind == FollowupKind::CheckIn).collect();
-        let Exchange { mut messages, language } = exchange;
+        let Exchange { input, mut messages, language } = exchange;
         messages.push(Message::new("user", prompt::ahead_request(&check_ins, &*self.tools.clock)));
         let form = self.unless_needed(self.fill_in::<Ahead>(messages, prompt::ahead_schema(&check_ins, &*self.tools.clock, language)));
         let Some((_turn, ahead)) = form.await? else { return Ok(()) };
@@ -131,7 +131,7 @@ impl Agent {
         }
         let Some(starts) = ahead.starts(&*self.tools.clock) else { return Ok(()) };
         let now = self.tools.clock.now_local().naive_local();
-        let nothing = prompt::is_none(&ahead.event) || prompt::is_none(&ahead.question) || !ahead.worth_asking;
+        let nothing = prompt::is_none(&ahead.event) || prompt::is_none(&ahead.question) || !ahead.worth_asking || !ahead.is_about(&input);
         if nothing || starts <= now || self.check_epoch(epoch).is_err() {
             return Ok(());
         }

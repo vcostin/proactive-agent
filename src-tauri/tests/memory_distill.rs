@@ -287,3 +287,36 @@ async fn the_loop_waits_for_a_pause() {
     assert_eq!(model.calls(), 0);
     eventually("distillation after the pause", || model.calls() == 1).await;
 }
+
+#[tokio::test]
+async fn a_fact_saved_during_the_chat_replaces_the_old_one_later() {
+    let (dir, e, model) = (TempDir::new(), FakeEmbedder::start().await, FakeModel::new());
+    let m = dir.store(&e);
+    m.remember_at("The user lives in Bucharest.", "other", at(0)).await.unwrap();
+    m.remember_at("The user has a cat.", "other", at(0)).await.unwrap();
+    say(&m, Role::User, "I live in Cluj now", 60).await;
+    m.remember_at("The user lives in Cluj.", "other", at(60)).await.unwrap();
+    // The extraction finds the same again, which needs no second comparison.
+    model.finds(&[(1, "The user lives in Cluj.")]).decides("update", 1);
+    assert_eq!(distill(&m, &model).await, Distilled::Batch { added: 0, updated: 1 });
+    assert_eq!(fact_texts(&m), ["The user has a cat.", "The user lives in Cluj."]);
+    assert_eq!(model.calls(), 2);
+
+    // Once compared, it is an ordinary fact.
+    say(&m, Role::User, "ok", 120).await;
+    model.finds(&[]);
+    distill(&m, &model).await;
+    assert_eq!(model.calls(), 3);
+}
+
+#[tokio::test]
+async fn facts_from_one_message_do_not_replace_each_other() {
+    let (dir, e, model) = (TempDir::new(), FakeEmbedder::start().await, FakeModel::new());
+    let m = dir.store(&e);
+    m.remember_at("The user lives in Bucharest.", "other", at(0)).await.unwrap();
+    say(&m, Role::User, "I live in Cluj, not in Bucharest", 60).await;
+    model.finds(&[(1, "The user lives in Cluj."), (1, "The user no longer lives in Bucharest.")]);
+    model.decides("update", 1).decides("update", 1);
+    distill(&m, &model).await;
+    assert_eq!(fact_texts(&m), ["The user lives in Cluj.", "The user no longer lives in Bucharest."]);
+}

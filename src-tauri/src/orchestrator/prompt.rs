@@ -296,6 +296,8 @@ pub fn idle_request(since: DateTime<Utc>, now: DateTime<Utc>, language: Option<&
 /// What the user's last message means for check-ins.
 #[derive(Debug, Deserialize)]
 pub struct Ahead {
+    /// The user's words the event was taken from.
+    pub citation: Option<String>,
     /// Short ids of planned check-ins the user does not want.
     #[serde(default)]
     pub drop: Vec<String>,
@@ -310,6 +312,16 @@ pub struct Ahead {
 }
 
 impl Ahead {
+    /// Whether the event is in `message`, and not left over from earlier in the conversation.
+    pub fn is_about(&self, message: &str) -> bool {
+        let words = |s: &str| -> Vec<String> {
+            s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
+        };
+        let (cited, said) = (words(self.citation.as_deref().unwrap_or_default()), words(message));
+        let found = cited.iter().filter(|w| said.contains(w)).count();
+        !cited.is_empty() && found * 4 >= cited.len() * 3
+    }
+
     /// When the event starts. Models pick the right day from a list, but often get it wrong
     /// when they write the digits of a date.
     pub fn starts(&self, clock: &dyn Clock) -> Option<NaiveDateTime> {
@@ -329,6 +341,7 @@ fn day_choices(clock: &dyn Clock) -> Vec<String> {
 /// `check_ins` are the ones already planned. They can only be named, not invented.
 pub fn ahead_schema(check_ins: &[&Followup], clock: &dyn Clock, language: Option<&str>) -> Value {
     let mut properties = json!({
+        "citation": { "type": "string", "maxLength": 200 },
         "event": { "type": "string", "maxLength": 200 },
         "hours": { "type": "integer", "minimum": 0, "maximum": 999 },
         "language": { "type": "string", "maxLength": 30 },
@@ -361,7 +374,9 @@ pub fn ahead_request(check_ins: &[&Followup], clock: &dyn Clock) -> String {
     format!(
         "[Before you go on: does the user's last message mention an event ahead of them that \
          matters to them personally, such as an interview, an exam, a trip, a medical appointment \
-         or a deadline? Answer as JSON:{drop}\n\
+         or a deadline? Answer as JSON:\n\
+         - citation: the words of the user's last message that mention it, copied exactly. Empty if \
+         the last message mentions no such event.{drop}\n\
          - event: what it is. \"none\" if the last message mentions no such event. Questions, chat, \
          requests for a reminder and everyday chores are \"none\".\n\
          - hours: how many hours it usually takes.\n\

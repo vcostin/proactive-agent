@@ -141,6 +141,11 @@ const CASES: &[&str] = &[
     "event check-in",
     "no second check-in",
     "check-in declined",
+    "do not ask me",
+    "mentioned after reminders",
+    "moved house",
+    "changed job",
+    "new pet",
     "small talk",
     "plain question",
     "cancel",
@@ -205,6 +210,54 @@ async fn run_case(case: &str, w: &World) -> Result<()> {
             w.say("Please don't check in with me about the dentist.").await?;
             w.say("What's 12 times 12?").await?;
             ensure!(w.book.pending().await.is_empty(), "a check-in is still planned");
+        }
+        "do not ask me" => {
+            w.say("I have a job interview tomorrow at 10.").await?;
+            w.say("Please do not ask me about the interview.").await?;
+            ensure!(w.book.pending().await.is_empty(), "something is still planned");
+        }
+        "mentioned after reminders" => {
+            for (user, assistant) in [
+                ("Remind me in 1 minute to drink water.", "Done, I'll remind you in one minute to drink water."),
+                ("Remind me tomorrow at 9 to call the bank.", "I've set a reminder for Tuesday 29 December at 09:00 to call the bank."),
+                ("Please cancel the reminder about the bank.", "I've cancelled the reminder about the bank."),
+                ("Amintește-mi mâine la 9 să sun dentistul.", "Sigur, ți-am setat un memento pentru marți, 29 decembrie, la 09:00, să suni la dentist."),
+                ("Remind me yesterday at 9 to buy milk.", "Yesterday has already passed. When should I remind you to buy milk?"),
+            ] {
+                w.earlier(Role::User, user, "2026-12-28T13:50:00+02:00").await?;
+                w.earlier(Role::Assistant, assistant, "2026-12-28T13:50:05+02:00").await?;
+            }
+            w.say("I have a job interview tomorrow at 10.").await?;
+            let (f, at) = w.scheduled().await?;
+            ensure!(f.kind == FollowupKind::CheckIn, "it is a reminder");
+            ensure!(at > local("2026-12-29T10:00") && at < local("2026-12-31T00:00"), "at {at}");
+        }
+        "moved house" | "changed job" | "new pet" => {
+            let (before, now, new, old, kept) = match case {
+                "moved house" => (
+                    "My favourite colour is vermilion and I live on Strada Lalelelor.",
+                    "I moved to Cluj. I no longer live on Strada Lalelelor.",
+                    "cluj", "lives on strada lalelelor", "vermilion",
+                ),
+                "changed job" => (
+                    "Lucrez ca asistentă la spitalul Colentina și am o fiică, Sofia.",
+                    "Mi-am schimbat jobul: de luni lucrez la clinica Regina Maria.",
+                    "regina maria", "colentina", "sofia",
+                ),
+                _ => ("I have a dog called Rex.", "Please remember that I have a cat now too, Mimi.", "mimi", "no old fact", "rex"),
+            };
+            // The day before, because facts are compared by when they were said.
+            w.earlier(Role::User, before, "2026-12-27T14:00:00+02:00").await?;
+            w.agent.memory().distill_next(&*w.agent.model(), &(Arc::new(|| false) as _)).await?;
+            w.say(now).await?;
+            w.note(format!("before: {:?}", w.agent.memory().list_facts()?.iter().map(|f| &f.text).collect::<Vec<_>>()));
+            w.agent.memory().distill_next(&*w.agent.model(), &(Arc::new(|| false) as _)).await?;
+            let facts: Vec<_> = w.agent.memory().list_facts()?.into_iter().map(|f| f.text.to_lowercase()).collect();
+            w.note(format!("facts: {facts:?}"));
+            let has = |x: &str| facts.iter().any(|f| f.contains(x) && !f.contains("no longer"));
+            ensure!(facts.iter().any(|f| f.contains(new)), "the new fact is missing");
+            ensure!(has(kept), "another fact is gone");
+            ensure!(!has(old), "the old fact is still there");
         }
         "small talk" | "plain question" => {
             let text = if case == "small talk" { "hi, how are you?" } else { "Why is the sky blue?" };
@@ -374,6 +427,8 @@ async fn main() -> Result<()> {
     let server = LlamaServer::external(format!("http://127.0.0.1:{port}"));
     server.wait_ready(&|| println!("waiting for the model…")).await?;
     let embed = serve_embeddings().await?;
+    // The real one, if it runs. Whether two facts are compared depends on it.
+    let embed_port = std::env::var("EMBED_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(embed.port);
     let root = std::env::temp_dir().join(format!("chat-eval-{}", uuid::Uuid::new_v4()));
 
     let started = Instant::now();
@@ -383,7 +438,7 @@ async fn main() -> Result<()> {
         .map(|(i, case)| {
             let dir = root.join(format!("{i}-{}", case.replace([' ', ':', ','], "-")));
             async move {
-                let world = World::new(port, embed.port, thinking, &dir).await?;
+                let world = World::new(port, embed_port, thinking, &dir).await?;
                 let result = match tokio::time::timeout(LIMIT, run_case(case, &world)).await {
                     Ok(r) => r.map_err(|e| format!("{e:#}")),
                     Err(_) => Err("timed out".into()),

@@ -73,6 +73,11 @@ impl ModelAdapter for ScriptedModel {
         }
         if req.json_schema.as_ref().is_some_and(|s| s["properties"].get("starts_at").is_some()) {
             let ahead = self.ahead.lock().unwrap().clone().unwrap_or_else(|| ahead("none", "2026-12-29T10:00", 0));
+            // Cites the whole message, unless the test says otherwise.
+            let message = req.messages.iter().rev().filter(|m| m.role == "user").nth(1).map(|m| &m.content);
+            let said = message.and_then(|m| m.split("</context>").nth(1)?.split("[Answer in").next()).unwrap_or_default();
+            let mut ahead = ahead;
+            ahead.as_object_mut().unwrap().entry("citation").or_insert_with(|| said.trim().into());
             return Ok(Completion { content: ahead.to_string(), ..Default::default() });
         }
         if self.running.fetch_add(1, Ordering::SeqCst) > 0 {
@@ -925,4 +930,18 @@ fn a_language_is_named_only_when_it_is_clear() {
     ] {
         assert_eq!(super::prompt::language_of(text), language, "{text}");
     }
+}
+
+#[tokio::test]
+async fn an_event_from_an_earlier_message_is_not_planned_again() {
+    let s = setup();
+    let mut old = ahead("dentist", "2026-12-29T15:00", 1);
+    old["citation"] = "dentist appointment tomorrow at 15:00".into();
+    *s.model.ahead.lock().unwrap() = Some(old);
+    s.send("What's 12 times 12?").await.unwrap();
+    s.until(|s| !s.agent.is_busy()).await;
+    assert!(s.followups.pending().await.is_empty());
+    s.send("I have a dentist appointment tomorrow, at 15:00!").await.unwrap();
+    s.until(|s| !s.agent.is_busy()).await;
+    assert_eq!(s.followups.pending().await.len(), 1);
 }

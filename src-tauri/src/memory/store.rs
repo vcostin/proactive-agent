@@ -143,11 +143,15 @@ impl MemoryStore {
 
     /// Store a long-term fact. Returns `None` when the same text is already known.
     pub async fn remember(&self, text: &str, category: &str) -> Result<Option<Fact>> {
+        self.remember_at(text, category, Utc::now()).await
+    }
+
+    pub async fn remember_at(&self, text: &str, category: &str, now: DateTime<Utc>) -> Result<Option<Fact>> {
         let fact = Fact {
             id: Uuid::new_v4().to_string(),
             text: text.trim().to_string(),
             category: category.to_string(),
-            created_at: Utc::now(),
+            created_at: now,
         };
         if fact.text.is_empty() {
             return Ok(None);
