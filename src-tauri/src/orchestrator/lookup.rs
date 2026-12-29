@@ -1,0 +1,400 @@
+//! Looking things up on the internet during a reply, and what follows from having done so.
+//!
+//! Two rules are kept here in code, because a model cannot be relied on to keep them:
+//! - It opens only links the user sent or a search returned, so that a page cannot lead it on.
+//! - Once text from the internet is in the conversation, it acts only on what the user's own
+//!   message asks for. That is judged in a separate call which never sees the text.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use url::Url;
+
+use super::adapter::{FunctionCall, Message};
+use super::context::{self, Exchange, Parts};
+use super::prompt::{self, Wishes};
+use super::reply::Reply;
+use super::{lock, tools, Agent};
+use crate::config::InternetConfig;
+use crate::memory::{closing_question, cut_point, Role, StoredTurn};
+use crate::web::{address, Found, Page, StepKind, StepStatus, WebStep};
+
+const MAX_PAGES: usize = 4;
+const MAX_SEARCHES: usize = 3;
+const MAX_QUERY_CHARS: usize = 200;
+/// Tokens of one part of a page, at most.
+const MAX_PART: usize = 8000;
+/// Less than this of a page is not worth showing.
+const MIN_PART: usize = 200;
+/// Beyond this a page is not looked at. Books on one page exist.
+const MAX_PAGE_CHARS: usize = 600_000;
+/// Pages of earlier replies the model is reminded of.
+const MAX_REMINDED: usize = 5;
+
+const NO_ROOM: &str = "There is no room left for it next to the conversation. A larger context size in Settings helps.";
+
+/// What one reply may look up, and what it did.
+pub struct Lookup {
+    cfg: InternetConfig,
+    input: String,
+    /// What the assistant asked just before, which "yes, please" answers.
+    question: Option<String>,
+    /// What may be opened.
+    links: Vec<Url>,
+    opened: Vec<(String, usize)>,
+    pages: usize,
+    searches: usize,
+    /// Text from the internet is or was in the conversation.
+    exposed: bool,
+    wishes: Option<Wishes>,
+}
+
+impl Lookup {
+    pub fn new(cfg: &InternetConfig, input: &str, parts: &Parts, steps: &HashMap<String, Vec<WebStep>>) -> Self {
+        let turns = || parts.history.iter().chain(&parts.recall.turns);
+        let mut links = Vec::new();
+        if cfg.read_links {
+            links.extend(address::mentioned(input));
+            links.extend(turns().filter(|t| t.role == Role::User).flat_map(|t| address::mentioned(&t.content)));
+        }
+        for step in turns().filter_map(|t| steps.get(&t.id)).flatten() {
+            match step.kind {
+                StepKind::Page => links.extend(address::parse(&step.target)),
+                StepKind::Search if cfg.search => {
+                    links.extend(step.results.iter().flatten().filter_map(|f| address::parse(&f.url)))
+                }
+                StepKind::Search => {}
+            }
+        }
+        let last = parts.history.last().filter(|t| t.role != Role::User);
+        Self {
+            cfg: cfg.clone(),
+            input: input.into(),
+            question: last.and_then(|t| closing_question(&t.content)),
+            links,
+            opened: Vec::new(),
+            pages: 0,
+            searches: 0,
+            exposed: turns().any(|t| steps.contains_key(&t.id)),
+            wishes: None,
+        }
+    }
+
+    /// Whether this reply looked something up.
+    pub fn used(&self) -> bool {
+        self.pages + self.searches > 0
+    }
+
+    /// The link the model means. Long addresses do not always survive being copied by a small
+    /// model, so one that is nearly right counts, as long as only one link is.
+    fn find(&self, wanted: &str) -> Option<&Url> {
+        let wanted = address::parse(wanted)?;
+        if let Some(link) = self.links.iter().find(|l| address::same(l, &wanted)) {
+            return Some(link);
+        }
+        let key = address::key(&wanted);
+        let close = |link: &&Url| {
+            let mut link_key = address::key(link);
+            if wanted.query().is_none() {
+                link_key.truncate(link_key.find('?').unwrap_or(link_key.len()));
+            }
+            let shared = link_key.chars().zip(key.chars()).take_while(|(a, b)| a == b).count();
+            link.host() == wanted.host() && shared * 10 >= link_key.chars().count().max(key.chars().count()) * 7
+        };
+        let mut found = self.links.iter().filter(close);
+        found.next().filter(|first| found.all(|other| address::same(first, other)))
+    }
+}
+
+/// Addresses read for these turns, latest last.
+pub fn pages_read(turns: &[StoredTurn], steps: &HashMap<String, Vec<WebStep>>) -> Vec<String> {
+    let mut pages: Vec<String> = Vec::new();
+    for step in turns.iter().filter_map(|t| steps.get(&t.id)).flatten() {
+        if step.kind == StepKind::Page && step.status != StepStatus::Failed {
+            pages.retain(|p| *p != step.target);
+            pages.push(step.target.clone());
+        }
+    }
+    pages.drain(..pages.len().saturating_sub(MAX_REMINDED));
+    pages.iter().map(|p| format!("- {}", prompt::from_web(p))).collect()
+}
+
+#[derive(Default)]
+pub struct RecentPages(Mutex<Vec<(String, Instant, Page)>>);
+
+impl RecentPages {
+    const KEEP: usize = 10;
+    const FOR: Duration = Duration::from_secs(30 * 60);
+
+    fn get(&self, url: &Url) -> Option<Page> {
+        let key = address::key(url);
+        let mut pages = lock(&self.0);
+        pages.retain(|(_, at, _)| at.elapsed() < Self::FOR);
+        pages.iter().find(|(k, _, p)| *k == key || address::key(&p.url) == key).map(|(_, _, p)| p.clone())
+    }
+
+    fn put(&self, url: &Url, page: Page) {
+        let mut pages = lock(&self.0);
+        if pages.len() == Self::KEEP {
+            pages.remove(0);
+        }
+        pages.push((address::key(url), Instant::now(), page));
+    }
+
+    pub fn clear(&self) {
+        lock(&self.0).clear();
+    }
+}
+
+impl Agent {
+    /// Carry out `call` if it is one of the internet tools and that is turned on. Returns what
+    /// the model reads.
+    pub(super) async fn look_up(
+        &self,
+        call: &FunctionCall,
+        lookup: &mut Lookup,
+        exchange: &mut Exchange,
+        reply: &Reply,
+    ) -> Option<String> {
+        let args = tools::parse_args(&call.arguments);
+        let result = match call.name.trim() {
+            tools::READ_PAGE if lookup.cfg.read_links || lookup.cfg.search => match args {
+                Ok(args) => self.read_page(&args, lookup, exchange, reply).await,
+                Err(e) => Err(e),
+            },
+            tools::WEB_SEARCH if lookup.cfg.search => match args {
+                Ok(args) => self.web_search(&args, lookup, exchange, reply).await,
+                Err(e) => Err(e),
+            },
+            _ => return None,
+        };
+        Some(result.unwrap_or_else(|e| tools::ToolResult::error(e).text))
+    }
+
+    async fn read_page(
+        &self,
+        args: &serde_json::Map<String, serde_json::Value>,
+        lookup: &mut Lookup,
+        exchange: &mut Exchange,
+        reply: &Reply,
+    ) -> Result<String, String> {
+        let wanted = tools::text(args, &["url", "link", "address", "page"]).ok_or("url is missing.")?;
+        let part = tools::field(args, &["part"])
+            .and_then(|v| v.as_f64().or_else(|| v.as_str()?.trim().parse().ok()))
+            .map_or(1, |n| n.max(1.0) as usize);
+        let Some(url) = lookup.find(&wanted).cloned() else {
+            let source = match (lookup.cfg.read_links, lookup.cfg.search) {
+                (true, true) => "links the user sent and results of web_search",
+                (true, false) => "links the user sent",
+                (false, _) => "results of web_search",
+            };
+            return Err(format!(
+                "this address was not opened. Only {source} can be. If another page is needed, ask the user to send its link."
+            ));
+        };
+        let seen = (address::key(&url), part);
+        if lookup.opened.contains(&seen) {
+            return Err("you already have this text above. Answer the user now.".into());
+        }
+        if lookup.pages == MAX_PAGES {
+            return Err("that is enough reading for one message. Answer with what you have.".into());
+        }
+        lookup.pages += 1;
+        lookup.opened.push(seen);
+
+        let step = WebStep::new(StepKind::Page, url.as_str());
+        let n = reply.web_begins(step.clone());
+        let page = match self.pages.get(&url) {
+            Some(page) => Ok(page),
+            None => self.web.read(&url).await,
+        };
+        let fail = |reason: &str| {
+            reply.web_ends(n, step.clone().failed(reason));
+            Ok(prompt::page_failed(url.as_str(), reason))
+        };
+        let page = match page {
+            Ok(page) => page,
+            Err(reason) => return fail(&reason),
+        };
+        self.pages.put(&url, page.clone());
+
+        let text: String = page.text.chars().take(MAX_PAGE_CHARS).collect();
+        let size = context::tokens(&*self.server, &text).await;
+        let most = (exchange.window() * 7 / 20).min(MAX_PART);
+        // Always the same cuts, however full the conversation is, so that part 2 follows part 1.
+        let parts = split(&text, size, most);
+        let Some(shown) = parts.get(part - 1) else {
+            reply.web_ends(n, WebStep { status: StepStatus::Done, title: Some(page.title), ..step });
+            return Err(format!("the page has only {} parts.", parts.len()));
+        };
+        let size = context::tokens(&*self.server, shown).await;
+        // The words around the page take some room as well.
+        let space = exchange.make_room(size + 250, &*self.server, &*self.tools.clock).await.saturating_sub(250);
+        if space < size.min(MIN_PART) {
+            return fail(NO_ROOM);
+        }
+        let whole = shown.len();
+        let shown = self.at_most(shown, space).await;
+        let cut = shown.len() < whole;
+
+        lookup.exposed = true;
+        let status = if page.partial { StepStatus::Partial } else { StepStatus::Done };
+        let title = Some(page.title.clone()).filter(|t| !t.is_empty());
+        reply.web_ends(n, WebStep { status, title, target: page.url.to_string(), ..step });
+        lookup.links.push(page.url.clone());
+        Ok(prompt::page_result(&page, &shown, part, parts.len(), cut))
+    }
+
+    /// `split` works with the average of the page. A table of numbers takes more.
+    async fn at_most(&self, text: &str, space: usize) -> String {
+        let mut text = text.to_string();
+        for _ in 0..4 {
+            let size = context::tokens(&*self.server, &text).await;
+            if size <= space {
+                break;
+            }
+            let keep = text.chars().count() * space / size * 9 / 10;
+            text = text.chars().take(keep).collect();
+        }
+        text
+    }
+
+    async fn web_search(
+        &self,
+        args: &serde_json::Map<String, serde_json::Value>,
+        lookup: &mut Lookup,
+        exchange: &mut Exchange,
+        reply: &Reply,
+    ) -> Result<String, String> {
+        let words = tools::text(args, &["query", "q", "words", "search"]).ok_or("query is missing.")?;
+        let words = words.split_whitespace().collect::<Vec<_>>().join(" ");
+        let words: String = words.chars().take(MAX_QUERY_CHARS).collect();
+        if lookup.searches == MAX_SEARCHES {
+            return Err("that is enough searching for one message. Answer with what you have.".into());
+        }
+        lookup.searches += 1;
+
+        let step = WebStep::new(StepKind::Search, &words);
+        let n = reply.web_begins(step.clone());
+        let mut hits = match self.web.search(&words, prompt::language_of(&lookup.input), &lookup.cfg).await {
+            Ok(hits) => hits,
+            Err(reason) => {
+                reply.web_ends(n, step.failed(&reason));
+                return Ok(prompt::search_failed(&words, &reason));
+            }
+        };
+        let mut text = prompt::search_result(&words, &hits);
+        let mut size = context::tokens(&*self.server, &text).await;
+        let space = exchange.make_room(size, &*self.server, &*self.tools.clock).await;
+        while size > space && !hits.is_empty() {
+            hits.pop();
+            if hits.is_empty() {
+                reply.web_ends(n, step.failed(NO_ROOM));
+                return Ok(prompt::search_failed(&words, NO_ROOM));
+            }
+            text = prompt::search_result(&words, &hits);
+            size = context::tokens(&*self.server, &text).await;
+        }
+
+        lookup.exposed |= !hits.is_empty();
+        lookup.links.extend(hits.iter().map(|h| h.url.clone()));
+        let results = hits.into_iter().map(|h| Found { title: h.title, url: h.url.into() }).collect();
+        reply.web_ends(n, WebStep { status: StepStatus::Done, results: Some(results), ..step });
+        Ok(text)
+    }
+
+    /// Why `call` is not carried out, if it may not be the user's wish but that of a page.
+    pub(super) async fn refusal(&self, call: &FunctionCall, lookup: &mut Lookup) -> Option<&'static str> {
+        if !lookup.exposed {
+            return None;
+        }
+        match call.name.trim() {
+            // The user's own words are gone through later anyway, see `memory::distill`.
+            "remember_fact" => Some(prompt::FACTS_LATER),
+            "schedule_followup" => (!self.wishes(lookup).await.remind).then_some(prompt::NOT_ASKED),
+            "cancel_followup" => (!self.wishes(lookup).await.cancel).then_some(prompt::NOT_ASKED),
+            _ => None,
+        }
+    }
+
+    async fn wishes(&self, lookup: &mut Lookup) -> Wishes {
+        if let Some(wishes) = lookup.wishes {
+            return wishes;
+        }
+        let request = prompt::wishes_request(&lookup.input, lookup.question.as_deref());
+        let form = self.fill_in_with(vec![Message::new("user", request)], vec![], prompt::wishes_schema());
+        let wishes = form.await.unwrap_or_else(|e| {
+            eprintln!("[ORCHESTRATOR] could not tell what the user asked for, so nothing is done: {e:#}");
+            Wishes::default()
+        });
+        *lookup.wishes.insert(wishes)
+    }
+}
+
+/// Cut a page of `size` tokens into parts of about `space` tokens, between paragraphs or
+/// sentences where possible.
+fn split(text: &str, size: usize, space: usize) -> Vec<&str> {
+    if size <= space {
+        return vec![text];
+    }
+    let bytes = (text.len() as u128 * space as u128 * 19 / 20 / size as u128) as usize;
+    let (mut parts, mut rest) = (Vec::new(), text);
+    while rest.len() > bytes.max(200) {
+        let cut = cut_point(rest, bytes.max(200));
+        parts.push(rest[..cut].trim());
+        rest = &rest[cut..];
+    }
+    if !rest.trim().is_empty() {
+        parts.push(rest.trim());
+    }
+    parts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lookup(links: &[&str]) -> Lookup {
+        Lookup {
+            cfg: InternetConfig { read_links: true, ..Default::default() },
+            input: String::new(),
+            question: None,
+            links: links.iter().map(|l| l.parse().unwrap()).collect(),
+            opened: vec![],
+            pages: 0,
+            searches: 0,
+            exposed: false,
+            wishes: None,
+        }
+    }
+
+    #[test]
+    fn a_link_is_recognised_when_copied_badly_but_never_replaced_by_another() {
+        let long = "https://www.example.com/news/2026/12/bridge-closed-after-flood-48213?utm_source=x&utm_id=99";
+        let l = lookup(&[long, "https://other.org/a"]);
+        for wanted in [
+            long,
+            "example.com/news/2026/12/bridge-closed-after-flood-48213?utm_source=x&utm_id=99",
+            "https://www.example.com/news/2026/12/bridge-closed-after-flood-48213",
+            "https://www.example.com/news/2026/12/bridge-closed-after-flood-48231",
+        ] {
+            assert_eq!(l.find(wanted).map(Url::as_str), Some(long), "{wanted}");
+        }
+        for wanted in ["https://evil.org/a", "https://www.example.com/", "https://www.example.com/steal?data=1", "https://other.org.evil.com/a", "x"] {
+            assert_eq!(l.find(wanted), None, "{wanted}");
+        }
+        let two = lookup(&["https://a.com/article/100001", "https://a.com/article/100002"]);
+        assert_eq!(two.find("https://a.com/article/100003"), None, "it could be either");
+    }
+
+    #[test]
+    fn a_long_page_is_split_without_losing_anything() {
+        let text = "One sentence that says something about bridges.\n".repeat(500);
+        let parts = split(&text, 5000, 1000);
+        assert!((5..=7).contains(&parts.len()), "{}", parts.len());
+        assert_eq!(parts.join("\n").trim(), text.trim());
+        assert_eq!(split("short", 2, 1000), ["short"]);
+        assert!(!split(&"ăîș".repeat(3000), 9000, 500).is_empty());
+    }
+}

@@ -40,6 +40,7 @@ pub struct AssembledContext {
 }
 
 /// Everything that could go into the prompt, before checking that it fits.
+#[derive(Clone)]
 pub struct Parts {
     pub system: String,
     pub tools: Vec<ToolSpec>,
@@ -48,10 +49,13 @@ pub struct Parts {
     /// Facts that did not match the message. They go in as far as there is room.
     pub other_facts: Vec<Fact>,
     pub followups: Vec<Followup>,
+    /// Addresses of pages read for earlier replies.
+    pub pages: Vec<String>,
     /// The user's message, or the app's request when the agent speaks first.
     pub input: String,
 }
 
+#[derive(Clone, Copy)]
 pub struct Limits {
     /// The model's context size.
     pub window: usize,
@@ -76,7 +80,7 @@ const PER_MESSAGE: usize = 20;
 const MAX_FOLLOWUPS: usize = 8;
 
 pub async fn fit(parts: Parts, limits: Limits, server: &dyn ModelServer, clock: &dyn Clock) -> Result<Prompt> {
-    let Parts { system, tools, mut history, recall, other_facts, mut followups, input } = parts;
+    let Parts { system, tools, mut history, recall, other_facts, mut followups, pages, input } = parts;
     followups.sort_by_key(|f| f.fire_at);
     let mut now = prompt::now_block(clock);
     if let Some(hint) = prompt::day_hint(&input, clock) {
@@ -90,7 +94,7 @@ pub async fn fit(parts: Parts, limits: Limits, server: &dyn ModelServer, clock: 
     let tools_text = tools.iter().map(|t| format!("{} {} {}", t.name, t.description, t.parameters)).collect();
     let turn_texts: Vec<String> = history.iter().map(|t| t.content.clone()).collect();
     let (fixed, input_size, mut fact_sizes, mut recalled_sizes, mut turn_sizes) = tokio::join!(
-        count(server, vec![system.clone(), tools_text, now.clone(), pending.join("\n")]),
+        count(server, vec![system.clone(), tools_text, now.clone(), pending.join("\n"), pages.join("\n")]),
         count(server, vec![input.clone()]),
         count(server, facts.clone()),
         count(server, recalled.clone()),
@@ -144,7 +148,7 @@ pub async fn fit(parts: Parts, limits: Limits, server: &dyn ModelServer, clock: 
     }
 
     let used = sum(&fact_sizes) + sum(&recalled_sizes) + sum(&turn_sizes);
-    let block = prompt::context_block(&now, &facts, &recalled, &pending);
+    let block = prompt::context_block(&now, &facts, &recalled, &pending, &pages);
     let last = format!("{block}\n\n{input}");
     let mut messages = vec![Message::new("system", system.clone())];
     messages.extend(history_messages(&history, clock));
@@ -207,14 +211,76 @@ fn push(out: &mut Vec<Message>, role: &str, content: String) {
     }
 }
 
-async fn count(server: &dyn ModelServer, texts: Vec<String>) -> Vec<usize> {
-    join_all(texts.iter().map(|t| async move {
-        match t.is_empty() {
-            true => 0,
-            false => server.count_tokens(t).await.unwrap_or_else(|| estimate_tokens(t)),
+/// The model calls of one reply: the prompt, followed by tool calls and their results.
+pub struct Exchange {
+    parts: Parts,
+    limits: Limits,
+    prompt: Vec<Message>,
+    rounds: Vec<Message>,
+    /// Tokens the prompt leaves free, and how many of those `rounds` take up.
+    room: usize,
+    used: usize,
+}
+
+impl Exchange {
+    pub async fn new(parts: Parts, limits: Limits, server: &dyn ModelServer, clock: &dyn Clock) -> Result<(Self, Prompt)> {
+        let mut prompt = fit(parts.clone(), limits, server, clock).await?;
+        let messages = std::mem::take(&mut prompt.messages);
+        Ok((Self { parts, limits, prompt: messages, rounds: Vec::new(), room: prompt.room, used: 0 }, prompt))
+    }
+
+    pub fn messages(&self) -> Vec<Message> {
+        self.prompt.iter().chain(&self.rounds).cloned().collect()
+    }
+
+    /// Without tool calls and results.
+    pub fn prompt(self) -> Vec<Message> {
+        self.prompt
+    }
+
+    /// Tokens left for what the model writes next.
+    pub fn room(&self) -> usize {
+        self.room.saturating_sub(self.used)
+    }
+
+    pub fn window(&self) -> usize {
+        self.limits.window
+    }
+
+    pub async fn push(&mut self, message: Message, server: &dyn ModelServer) {
+        let calls: String = message.tool_calls.iter().map(|c| format!("{} {}", c.function.name, c.function.arguments)).collect();
+        self.used += tokens(server, &format!("{}{calls}", message.content)).await + PER_MESSAGE;
+        self.rounds.push(message);
+    }
+
+    /// Make room for a tool result of `wanted` tokens, giving up older messages and memories if
+    /// need be. Returns how many tokens there are, which can be fewer.
+    pub async fn make_room(&mut self, wanted: usize, server: &dyn ModelServer, clock: &dyn Clock) -> usize {
+        let kept = self.used + self.limits.reserve + PER_MESSAGE;
+        for wanted in [wanted, wanted / 2, wanted / 4] {
+            if self.room >= kept + wanted {
+                break;
+            }
+            let limits = Limits { reserve: kept + wanted, ..self.limits };
+            if let Ok(smaller) = fit(self.parts.clone(), limits, server, clock).await {
+                self.prompt = smaller.messages;
+                self.room = smaller.room;
+                break;
+            }
         }
-    }))
-    .await
+        self.room.saturating_sub(kept).min(wanted)
+    }
+}
+
+pub async fn tokens(server: &dyn ModelServer, text: &str) -> usize {
+    match text.is_empty() {
+        true => 0,
+        false => server.count_tokens(text).await.unwrap_or_else(|| estimate_tokens(text)),
+    }
+}
+
+async fn count(server: &dyn ModelServer, texts: Vec<String>) -> Vec<usize> {
+    join_all(texts.iter().map(|t| tokens(server, t))).await
 }
 
 /// Token estimate for when the server cannot be asked. Errs on the high side: counting

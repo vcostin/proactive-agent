@@ -1,6 +1,15 @@
 # Idea: read links and search the web
 
-Status: **not started.** Written on 29 December 2026, to pick up later.
+Status: **built**, on 29 December 2026: reading links and searching the web, following the
+rules below. How it works is in [ARCHITECTURE.md](../../ARCHITECTURE.md), and why in
+[ADR 0004](../adr/0004-internet-only-when-turned-on.md). The rest of this page is the idea as
+it was written before.
+
+The open questions were answered like this: the user chooses the search service (Wikipedia,
+SearXNG or Tavily); the model opens a link when the user asks about it, without asking first;
+pages are not remembered, only their address and title with the answer.
+
+Still open: PDF files, the text of videos, and remembering articles that were discussed.
 
 ## The idea
 

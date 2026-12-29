@@ -52,6 +52,11 @@ section.card > button { align-self: flex-start; }
 .field > :first-child { flex: 1 1 14rem; }
 /* A legend cannot be a flex item. */
 fieldset.field legend { float: left; }
+.field > .text-field { flex: 1 1 14rem; }
+.choices { border: none; display: flex; flex-direction: column; gap: 0.5rem; }
+.choices legend { margin-bottom: 0.4rem; }
+.found-titles { padding-left: 1.4rem; }
+.found-titles li { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .inline { display: flex; align-items: center; gap: 0.5rem; }
 .inline input[type='number'], .field > input[type='number'] { width: 6rem; }
 .inline input:not([type]) { flex: 1; }

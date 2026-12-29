@@ -22,7 +22,10 @@ Run this checklist against every diff. Be explicit about which items pass and fa
 ### Hard stops: reject immediately
 
 - [ ] GPU used for speech to text, text to speech or embeddings
-- [ ] A cloud call, or a download that is not pinned and checksummed
+- [ ] A call to the internet outside `web/` and the downloads, or `web/` used while its switch is off
+- [ ] A download that is not pinned and checksummed
+- [ ] Facts, messages or anything else about the user added to a request by the app
+- [ ] Text from the internet that can lead to an action the user did not ask for ([ADR 0004](docs/adr/0004-internet-only-when-turned-on.md))
 - [ ] Port 8080, or an unexplained new port
 - [ ] Embedding model made swappable
 - [ ] A stored or recalled turn without its role

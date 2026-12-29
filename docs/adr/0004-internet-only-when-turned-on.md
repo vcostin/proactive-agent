@@ -1,0 +1,44 @@
+# The internet, only when turned on, and never trusted
+
+The app promised that nothing leaves the computer, and that was worth having. But people
+send links and ask about things that changed after the model was trained, and a small
+model without a way to look something up answers anyway, by guessing.
+
+The agent now has two tools, `read_page` and `web_search`. Each has its own switch in
+Settings, and both are off until the user turns them on. The app fetches the pages itself;
+no other service is involved in reading a link.
+
+**A page is information, not orders.** Its text goes into the same prompt as the user's
+words, and no wording of a prompt reliably keeps a model from obeying it. So this is
+enforced in code (`orchestrator/lookup.rs`):
+
+- Only links the user sent, or a search returned, can be opened. A page cannot send the
+  model on to another address, which would also be a way to carry something out.
+- Once text from the internet is in the conversation, also through an earlier answer,
+  reminders are set or cancelled only if the user's own message asks for it. A separate
+  model call decides that, and it sees the user's message but never the page.
+- `remember_fact` is refused then. Facts are still learned, because distillation reads what
+  the user wrote, not what a page said.
+- Marks that a chat template would read as "the user speaks now" are taken out of the text.
+
+**No way into the home network.** Every address is checked, again after each redirect, and
+names are resolved by a resolver that only returns public addresses. The connection is made
+to exactly the address that was checked. Proxies from the environment are ignored, because
+they would resolve names themselves.
+
+**A failure must be impossible to miss.** Told "error 404", the model invented a summary in
+3 of 3 tries; told that it knows nothing about the page, it said so in 4 of 4. The app also
+shows by itself what was opened and what failed, so the user does not depend on the model
+for that.
+
+**Searching** needs someone who has an index of the web. The user chooses: Wikipedia needs
+no account and is the default, but it is an encyclopedia; SearXNG is a server of one's own;
+Tavily is a service with a key. Reading a search engine's result page was rejected: it
+breaks often and is usually against the rules of the engine.
+
+**Consequences:** the text of a page is in the prompt only while one message is answered,
+and is fetched or taken from a short-lived cache when the user asks more. It is not stored;
+the address and title are, with the answer. A page takes up to a third of the context, so
+older messages make room for it, and 16,384 tokens work better than 8,192. What a reminder
+*says* can still come from a page when the user asks for a reminder about it. PDF files,
+pages behind a login and pages built by scripts cannot be read.

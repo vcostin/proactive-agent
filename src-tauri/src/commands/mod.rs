@@ -2,6 +2,7 @@
 
 pub mod chat;
 pub mod debug;
+pub mod internet;
 pub mod memory;
 pub mod models;
 pub mod proactivity;

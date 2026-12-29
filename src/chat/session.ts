@@ -121,6 +121,7 @@ export function createChatSession({ speakEnabled, onVoiceError }: SessionOptions
       disconnect = connect({
         chat_delta: delta => dispatch({ type: 'delta', delta }),
         chat_state: ({ state: phase }) => dispatch({ type: 'phase', phase }),
+        chat_web: steps => dispatch({ type: 'web', steps }),
         proactive_message: turn => {
           const isNew = !state.turns.some(t => t.id === turn.id);
           dispatch({ type: 'proactive', turn });

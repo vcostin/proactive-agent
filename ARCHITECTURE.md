@@ -9,6 +9,7 @@ React UI ──invoke / events── Rust back end ──HTTP──► llama-ser
                                   │       ──HTTP──► llama-server :18081  embeddings, CPU
                                   │       ──spawn─► piper                speech out, CPU
                                   │       ──ort───► Parakeet             speech in, CPU
+                                  │       ──HTTPS─► web pages, search    only if turned on
                                   └── SQLite (chat history, facts, embeddings)
 ```
 
@@ -17,8 +18,11 @@ React UI ──invoke / events── Rust back end ──HTTP──► llama-ser
 - **The GPU is for the chat model only.** Embeddings, speech to text and text to
   speech run on the CPU, so the whole of the graphics memory is available to the
   largest model that fits.
-- **Local only.** No cloud calls. The network is used for downloads of pinned,
-  checksummed files.
+- **Local by default.** The network is used for downloads of pinned, checksummed files,
+  and by `web/` once the user has turned that on. Nothing else makes calls, and nothing
+  about the user is ever added to one
+  ([ADR 0004](docs/adr/0004-internet-only-when-turned-on.md)).
+- **Text from the internet is never trusted.** It cannot make the agent act.
 - **The model is not trusted to be well-formed.** It states what it wants through
   tool calls; Rust validates the arguments and does all date arithmetic
   ([ADR 0003](docs/adr/0003-tool-calls-instead-of-defer-text.md)).
@@ -33,6 +37,7 @@ React UI ──invoke / events── Rust back end ──HTTP──► llama-ser
 | `sidecars.rs` | Starts, restarts and stops the two llama.cpp servers (chat and embeddings). Only stops processes it started. |
 | `memory/` | `MemoryStore`: turns and facts in SQLite, with exact cosine search over embeddings. |
 | `proactivity/` | Follow-ups: `FollowupBook` stores them, `SpeakUp` writes the message when one is due. |
+| `web/` | Reads pages and searches: which addresses are allowed, fetching with limits, finding the article, search services. |
 | `audio/` | Microphone capture, speech to text, Piper, voices. |
 | `platform/` | Per-OS catalog of downloadable artifacts; `pins.rs` holds every version and checksum. |
 | `setup/` | Readiness, downloads, installs, chat model list, system checks. |
@@ -63,6 +68,30 @@ Two kinds of follow-up: **reminders**, which the user asked for and which fire o
 time, and **check-ins**, the agent's own idea, which respect quiet hours and a
 daily limit. A proactive message becomes part of the history, so a reply to it
 makes sense to the model.
+
+## The internet
+
+`orchestrator/lookup.rs` decides what may be looked up and what follows from it; `web/` does
+the work and knows nothing about the conversation. [ADR
+0004](docs/adr/0004-internet-only-when-turned-on.md) has the reasons.
+
+1. The model calls `read_page` or `web_search`. The tools are only offered when their switch
+   is on. A link is matched against those the user sent or a search found; anything else is
+   refused.
+2. The page is fetched (at most 20 s, 5 MB, 5 redirects, public addresses only) and reduced
+   to its article with a port of Mozilla's Readability. If that finds next to nothing, all
+   visible text is used; if there is none, the description of the page.
+3. A long page is cut into parts of at most 7/20 of the context. `Exchange::make_room` gives
+   up older messages and memories for as long as this reply lasts.
+4. The steps are sent to the UI (`chat_web`) while they happen, and stored with the turn in
+   `meta` as `web:<turn id>`. The text is not stored. Pages are kept in memory for 30
+   minutes, so that a second question does not fetch them again.
+5. A turn with such steps marks the conversation as exposed for as long as it is in the
+   prompt. While it is, `Agent::refusal` guards the tools that change something.
+
+Check-ins are planned from the user's words, without the page and the answer about it.
+
+`cargo run --example web_probe -- ADDRESS` shows what the app gets to see of a page.
 
 ## Voice
 

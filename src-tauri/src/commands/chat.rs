@@ -5,7 +5,7 @@ use crate::orchestrator::{ChatEvent, ChatTurn, EventSink};
 /// 32 KB is generous for any real message.
 const MAX_MESSAGE_BYTES: usize = 32 * 1024;
 
-/// Answer a message. Progress arrives as `chat_state` and `chat_delta` events; the returned
+/// Answer a message. Progress arrives as `chat_state`, `chat_delta` and `chat_web` events; the returned
 /// turn is the final text. Waits for a loading model and for a reply already in progress.
 #[tauri::command]
 pub async fn send_message(
@@ -19,6 +19,7 @@ pub async fn send_message(
     let on_event: EventSink = Arc::new(move |event| {
         let _ = match event {
             ChatEvent::State(state) => app_handle.emit("chat_state", serde_json::json!({ "state": state })),
+            ChatEvent::Web(steps) => app_handle.emit("chat_web", steps),
             ChatEvent::Delta(delta) => {
                 let (kind, text) = match delta {
                     Delta::Reasoning(text) => ("reasoning", text),

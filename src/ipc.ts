@@ -8,13 +8,15 @@ import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { open as shellOpen } from '@tauri-apps/plugin-shell';
 import type {
   AssembledContext, ChatDelta, ChatPhase, ChatTurn, CuratedPiperVoice, DebugEvent,
-  DownloadProgress, Fact, Followup, GenSettings, ModelInfo, ProactivityConfig,
-  SetupStatus, SidecarHealthEvent, SystemStatus,
+  DownloadProgress, Fact, Followup, GenSettings, InternetConfig, ModelInfo, ProactivityConfig,
+  SetupStatus, SidecarHealthEvent, SystemStatus, WebStep,
 } from './types.ts';
 
 export interface BackendEvents {
   chat_delta: ChatDelta;
   chat_state: { state: ChatPhase };
+  /** All steps of the reply in progress so far; replaces the previous list. */
+  chat_web: WebStep[];
   proactive_message: ChatTurn;
   followups_changed: null;
   voice_transcript: string;
@@ -119,6 +121,12 @@ export const api = {
     call<void>('set_proactivity_settings', { settings }),
   proactivityReady: () => call<void>('proactivity_ready'),
   quitApp: () => call<void>('quit_app'),
+
+  // Internet
+  getInternetSettings: () => call<InternetConfig>('get_internet_settings'),
+  setInternetSettings: (settings: InternetConfig) =>
+    call<void>('set_internet_settings', { settings }),
+  testSearch: (settings: InternetConfig) => call<string[]>('test_search', { settings }),
 
   // Voice
   speak: (text: string) => call<void>('speak_text', { text }),

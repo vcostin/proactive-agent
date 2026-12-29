@@ -3,14 +3,16 @@
  * be worked on and photographed without Rust or a model.
  *
  * Say something containing "fail" for an error, "slow" for a model that is
- * still loading. `window.fake` triggers events by hand. `?scenario=empty` starts
+ * still loading. A link plays reading a page (with "broken" in it, a failed
+ * one), "search" plays a search. `window.fake` triggers events by hand. `?scenario=empty` starts
  * with no data; `?proactive=off` stops the automatic proactive message.
  */
 import { emit } from '@tauri-apps/api/event';
 import { mockIPC, mockWindows } from '@tauri-apps/api/mocks';
 import type {
-  ChatTurn, Fact, Followup, GenSettings, ProactivityConfig,
+  ChatTurn, Fact, Followup, GenSettings, InternetConfig, ProactivityConfig, WebStep,
 } from '../types.ts';
+import { searchUnfinished } from '../lib/web.ts';
 
 const params = new URLSearchParams(location.search);
 const empty = params.get('scenario') === 'empty';
@@ -54,6 +56,14 @@ function solve(input: string[]) {}
 \`\`\`
 
 The [STAR method](https://en.wikipedia.org/wiki/Situation,_task,_action,_result) helps for the other questions.`, at(-1, 18, 6)),
+  turn('user', 'What is this about? https://en.wikipedia.org/wiki/Job_interview', at(-1, 18, 9)),
+  {
+    ...turn('assistant', 'It is an overview of job interviews: the common kinds, and how to prepare for them.', at(-1, 18, 9)),
+    web: [{
+      kind: 'page', target: 'https://en.wikipedia.org/wiki/Job_interview', status: 'done',
+      title: 'Job interview - Wikipedia',
+    }],
+  },
   turn('proactive', 'Good morning! How did the preparation go? You have one more day.', ago(47)),
   turn('user', 'Pretty well. Remind me to call Ana at 17:30.', ago(45)),
   turn('assistant', 'Done. I will remind you at 17:30 to call Ana.', ago(45)),
@@ -76,6 +86,9 @@ let proactivity: ProactivityConfig = {
   check_ins: true, max_check_ins_per_day: 3, quiet_start: '22:00', quiet_end: '08:00',
   desktop_notifications: true, keep_running_in_background: true,
 };
+let internet: InternetConfig = {
+  read_links: false, search: false, search_service: 'wikipedia', searxng_url: '', tavily_key: '',
+};
 let voiceId = 'en_US-lessac-medium';
 const voices = [
   { id: 'en_US-lessac-medium', label: 'Lessac', locale: 'en-US', installed: true },
@@ -84,6 +97,35 @@ const voices = [
 let modelFile = '/home/you/models/Qwen3-8B-Q5_K_M.gguf';
 
 let stopRequested = false;
+
+/** Plays what a message would look up, and says what to answer with. */
+async function lookUp(message: string): Promise<{ steps: WebStep[]; text?: string }> {
+  const link = message.match(/https?:\/\/\S+/)?.[0] ?? (/http/i.test(message) ? 'https://example.com/' : null);
+  if (!link && !/search/i.test(message)) return { steps: [] };
+  const step: WebStep = link
+    ? { kind: 'page', target: link, status: 'running' }
+    : { kind: 'search', target: 'rust newest version', status: 'running' };
+  await emit('chat_web', [{ ...step }]);
+  await sleep(1500);
+  let text: string;
+  if (link && /broken/i.test(link)) {
+    Object.assign(step, { status: 'failed', error: 'The site did not answer.' });
+    text = 'I could not open that page, so I do not know what it says. Could you paste the text here?';
+  } else if (link) {
+    Object.assign(step, { status: 'done', title: 'An example page about planning a calm week' });
+    text = 'The page is about planning a calm week: a few fixed points, and room around them.';
+  } else {
+    step.status = 'done';
+    step.results = [
+      { title: 'Announcing the newest Rust release | Rust Blog', url: 'https://blog.rust-lang.org/' },
+      { title: 'Releases · rust-lang/rust', url: 'https://github.com/rust-lang/rust/releases' },
+      { title: 'Rust (programming language) - Wikipedia', url: 'https://en.wikipedia.org/wiki/Rust_(programming_language)' },
+    ];
+    text = 'According to the Rust blog, the newest release is listed at the top of its front page.';
+  }
+  await emit('chat_web', [{ ...step }]);
+  return { steps: [step], text };
+}
 
 async function reply(message: string): Promise<ChatTurn> {
   stopRequested = false;
@@ -102,6 +144,7 @@ async function reply(message: string): Promise<ChatTurn> {
     await sleep(3500);
   }
   await state('thinking');
+  const web = await lookUp(message);
   let content = '';
   for (const word of 'The user wrote to me. I should answer briefly, mention the reminder if it matters, and ask one question.'.split(' ')) {
     if (stopRequested) break;
@@ -109,7 +152,7 @@ async function reply(message: string): Promise<ChatTurn> {
     await emit('chat_delta', { kind: 'reasoning', text: `${word} ` });
   }
   await state('writing');
-  const text = `Sure. Here is what I suggest about “${message.slice(0, 40)}”:\n\n- take it **one step** at a time\n- tell me when it is done\n\nWould you like me to remind you later?`;
+  const text = web.text ?? `Sure. Here is what I suggest about “${message.slice(0, 40)}”:\n\n- take it **one step** at a time\n- tell me when it is done\n\nWould you like me to remind you later?`;
   for (const piece of text.match(/\S+\s*/g) ?? []) {
     if (stopRequested) break;
     await sleep(140);
@@ -117,6 +160,7 @@ async function reply(message: string): Promise<ChatTurn> {
     await emit('chat_delta', { kind: 'content', text: piece });
   }
   const answer = turn('assistant', content, new Date().toISOString(), stopRequested || undefined);
+  if (web.steps.length) answer.web = web.steps;
   history.push(answer);
   await state('idle');
   return answer;
@@ -171,6 +215,20 @@ function handle(cmd: string, args: Record<string, unknown>): unknown {
       readySeen = true;
       return null;
     case 'quit_app': throw 'The fake backend cannot quit. Close the browser tab.';
+
+    case 'get_internet_settings': return { ...internet };
+    case 'set_internet_settings': {
+      const next = args.settings as InternetConfig;
+      const problem = searchUnfinished(next);
+      if (problem) throw `Please ${problem}`;
+      internet = next;
+      return null;
+    }
+    case 'test_search': {
+      const tried = args.settings as InternetConfig;
+      if (/broken/i.test(tried.searxng_url)) throw 'The search server did not answer.';
+      return ['Rust (programming language) - Wikipedia', 'Rust Programming Language', 'Rust Blog'];
+    }
 
     case 'stop_speaking': return null;
     case 'speak_text': console.info('[fake] speak:', args.text); return null;

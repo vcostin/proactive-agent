@@ -4,6 +4,7 @@ import { clockTime, dayLabel, sameDay } from '../../lib/time.ts';
 import type { ChatTurn } from '../../types.ts';
 import { Icon } from '../common/Icon.tsx';
 import { Markdown } from './Markdown.tsx';
+import { WebSteps } from './WebSteps.tsx';
 
 interface Props {
   state: ChatState;
@@ -138,6 +139,7 @@ const Turn = memo(function Turn({ turn }: { turn: ChatTurn }) {
       {turn.role === 'proactive'
         ? <div className="message-label"><Icon name="bell" /> Your assistant, on its own</div>
         : <span className="sr-only">{turn.role === 'user' ? 'You said:' : 'Assistant said:'}</span>}
+      <WebSteps steps={turn.web} />
       {!turn.content
         ? <p className="muted">No reply.</p>
         : turn.role === 'user' ? <p className="plain">{turn.content}</p> : <Markdown text={turn.content} />}
@@ -204,6 +206,7 @@ function Reply({ reply }: { reply: LiveReply }) {
           <div className="reasoning-text" ref={thoughts}>{reply.reasoning}</div>
         </details>
       )}
+      <WebSteps steps={reply.web} />
       {reply.content && <Markdown text={reply.content} />}
     </article>
   );

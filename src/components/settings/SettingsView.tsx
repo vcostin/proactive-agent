@@ -3,6 +3,7 @@ import type { Chat } from '../../chat/useChat.ts';
 import { api } from '../../ipc.ts';
 import { ConfirmDialog } from '../common/Dialog.tsx';
 import { VoicePicker } from '../chat/VoicePicker.tsx';
+import { InternetSection } from './InternetSection.tsx';
 import { MemorySection } from './MemorySection.tsx';
 import { ProactivitySection } from './ProactivitySection.tsx';
 import { RepliesSection } from './RepliesSection.tsx';
@@ -37,6 +38,7 @@ export function SettingsView({ chat, onCheckSetup, onQuit }: Props) {
     <div className="page">
       <h1>Settings</h1>
       <RepliesSection />
+      <InternetSection />
       <ProactivitySection />
 
       <section className="card" aria-labelledby="voice-heading">

@@ -10,6 +10,7 @@ pub mod context;
 mod prompt;
 pub mod server;
 mod initiative;
+mod lookup;
 mod reply;
 #[doc(hidden)]
 pub mod testing;
@@ -18,6 +19,7 @@ mod tools;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -30,10 +32,12 @@ use uuid::Uuid;
 use crate::config::AppConfig;
 use crate::memory::{MemoryStore, NewTurn, Recall, Role, StoredTurn};
 use crate::proactivity::FollowupBook;
+use crate::web::{address, Web, WebStep};
 
 use adapter::{ChatRequest, Delta, GenParams, Message, ModelAdapter};
 use clock::Clock;
-use context::{AssembledContext, Limits, Parts, Prompt};
+use context::{AssembledContext, Exchange, Limits, Parts, Prompt};
+use lookup::Lookup;
 use reply::Reply;
 use server::ModelServer;
 use tools::Tools;
@@ -46,6 +50,8 @@ const SAVE_LIMIT: Duration = Duration::from_secs(3);
 /// Facts given to the model although they do not match the message. Whether an allergy matters
 /// for "suggest a dessert" is for the model to see, not for a search.
 const MAX_OTHER_FACTS: usize = 40;
+/// With a smaller context, explaining the internet tools leaves no room for the conversation.
+const MIN_ONLINE_WINDOW: usize = 4096;
 /// A runaway reply ends here even if the context would allow more.
 const MAX_REPLY_TOKENS: usize = 8192;
 
@@ -57,6 +63,9 @@ pub struct ChatTurn {
     /// The user ended this reply early.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub stopped: bool,
+    /// What was looked up on the internet for this reply.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub web: Vec<WebStep>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -73,6 +82,8 @@ pub enum ChatState {
 pub enum ChatEvent {
     Delta(Delta),
     State(ChatState),
+    /// Everything looked up for this reply so far.
+    Web(Vec<WebStep>),
 }
 
 pub type EventSink = Arc<dyn Fn(ChatEvent) + Send + Sync>;
@@ -81,6 +92,9 @@ pub struct Agent {
     model: Arc<dyn ModelAdapter>,
     server: Arc<dyn ModelServer>,
     tools: Tools,
+    web: Arc<dyn Web>,
+    /// Pages read recently, so that talking about one does not fetch it again each time.
+    pages: lookup::RecentPages,
     config: Arc<RwLock<AppConfig>>,
 
     /// Held for a whole reply, and by nothing that a view waits for. Waiters are served in order.
@@ -107,6 +121,7 @@ impl Agent {
         server: Arc<dyn ModelServer>,
         memory: MemoryStore,
         followups: Arc<dyn FollowupBook>,
+        web: Arc<dyn Web>,
         config: Arc<RwLock<AppConfig>>,
         clock: Arc<dyn Clock>,
     ) -> Self {
@@ -114,6 +129,8 @@ impl Agent {
             model,
             server,
             tools: Tools { followups, memory, clock },
+            web,
+            pages: Default::default(),
             config,
             queue: Default::default(),
             users: Default::default(),
@@ -144,8 +161,11 @@ impl Agent {
     /// The latest turns, oldest first.
     pub fn history(&self, limit: usize) -> Result<Vec<ChatTurn>> {
         let stopped = self.memory().stopped_turns()?;
+        let mut web = self.memory().web_steps()?;
         let turns = self.memory().recent_turns(limit)?;
-        Ok(turns.into_iter().map(|turn| ChatTurn { stopped: stopped.contains(&turn.id), turn }).collect())
+        let chat_turn =
+            |turn: StoredTurn| ChatTurn { stopped: stopped.contains(&turn.id), web: web.remove(&turn.id).unwrap_or_default(), turn };
+        Ok(turns.into_iter().map(chat_turn).collect())
     }
 
     pub fn last_context(&self) -> Option<AssembledContext> {
@@ -173,6 +193,7 @@ impl Agent {
         self.give_way.notify_waiters();
         let _turn = self.queue.lock().await;
         self.memory().clear_all()?;
+        self.pages.clear();
         *lock(&self.window_start) = None;
         *lock(&self.last_context) = None;
         Ok(())
@@ -201,7 +222,7 @@ impl Agent {
         input: String,
         on_event: EventSink,
         epoch: u64,
-    ) -> Result<(ChatTurn, Option<Exchange>)> {
+    ) -> Result<(ChatTurn, Option<Answered>)> {
         let input = input.trim().to_string();
         if input.is_empty() {
             bail!("The message is empty.");
@@ -231,18 +252,24 @@ impl Agent {
 
         self.save(Role::User, input, sent_at).await;
         let text = reply.text();
+        let web = reply.web();
         let now = self.tools.clock.now();
         if text.is_empty() {
             // Stopped before the first word: nothing worth keeping.
-            return Ok((ChatTurn { turn: unsaved(Role::Assistant, text, now), stopped }, None));
+            return Ok((ChatTurn { turn: unsaved(Role::Assistant, text, now), stopped, web }, None));
         }
         let turn = self.save(Role::Assistant, text, now).await;
+        if !web.is_empty() {
+            if let Err(e) = self.memory().set_web_steps(&turn.id, &web) {
+                eprintln!("[MEMORY] could not save what was looked up: {e:#}");
+            }
+        }
         if stopped {
             if let Err(e) = self.memory().mark_stopped(&turn.id) {
                 eprintln!("[MEMORY] could not mark turn as stopped: {e:#}");
             }
         }
-        Ok((ChatTurn { turn, stopped }, exchange))
+        Ok((ChatTurn { turn, stopped, web }, exchange))
     }
 
     fn check_epoch(&self, epoch: u64) -> Result<()> {
@@ -254,24 +281,30 @@ impl Agent {
 
     /// Generate the reply to `input` into `reply`: model calls until one asks for no tools.
     /// Returns the exchange if it should be looked over by `notice`.
-    async fn reply(&self, input: &str, reply: &Reply) -> Result<Option<Exchange>> {
+    async fn reply(&self, input: &str, reply: &Reply) -> Result<Option<Answered>> {
         self.server.wait_ready(&|| reply.state(ChatState::WaitingForModel)).await?;
         reply.state(ChatState::Thinking);
 
-        let cfg = self.config.read().await.clone();
-        let request = format!("{input}\n\n{}", prompt::answer_language(input));
-        let prompt = self.prompt_for(&request, Some(input), true, &cfg).await?;
+        let (cfg, limits) = self.settings().await;
+        let mut request = format!("{input}\n\n{}", prompt::answer_language(input));
+        if !address::links(input).is_empty() {
+            let wanted = self.config.read().await.internet.read_links;
+            request = format!("{request}\n{}", prompt::link_note(cfg.internet.read_links, wanted));
+        }
+        let parts = self.parts_for(&request, Some(input), true, &cfg).await?;
+        let mut lookup = Lookup::new(&cfg.internet, input, &parts, &self.web_steps());
+        let (mut exchange, prompt) = Exchange::new(parts, limits, &*self.server, &*self.tools.clock).await?;
+        *lock(&self.window_start) = prompt.oldest_turn;
         *lock(&self.last_context) = Some(prompt.inspect);
-        let mut messages = prompt.messages;
 
         let mut done: Vec<ToolRun> = Vec::new();
         for round in 0..=MAX_TOOL_ROUNDS {
             let req = ChatRequest {
-                messages: messages.clone(),
-                tools: if round < MAX_TOOL_ROUNDS { tools::specs() } else { vec![] },
+                messages: exchange.messages(),
+                tools: if round < MAX_TOOL_ROUNDS { tools::specs(&cfg.internet) } else { vec![] },
                 params: GenParams { temperature: cfg.temperature, top_p: cfg.top_p },
                 thinking: cfg.thinking,
-                max_tokens: Some(prompt.room.clamp(256, MAX_REPLY_TOKENS) as u32),
+                max_tokens: Some(exchange.room().clamp(256, MAX_REPLY_TOKENS) as u32),
                 json_schema: None,
             };
             reply.begin_round();
@@ -308,8 +341,12 @@ impl Agent {
             for call in &calls {
                 let key = (call.function.name.clone(), call.function.arguments.clone());
                 let repeated = done.iter().any(|d| d.key == key && d.result.confirmation.is_some());
-                let text = if repeated {
+                let text = if let Some(text) = self.look_up(&call.function, &mut lookup, &mut exchange, reply).await {
+                    text
+                } else if repeated {
                     "Already done in this turn. Now answer the user.".to_string()
+                } else if let Some(refusal) = self.refusal(&call.function, &mut lookup).await {
+                    tools::ToolResult::error(refusal).text
                 } else {
                     // Spawned, so that stopping the reply cannot interrupt a write halfway.
                     let (tools, function) = (self.tools.clone(), call.function.clone());
@@ -331,8 +368,10 @@ impl Agent {
                     call.function.arguments = "{}".into();
                 }
             }
-            messages.push(Message { tool_calls: calls, ..Message::new("assistant", completion.content) });
-            messages.extend(results);
+            exchange.push(Message { tool_calls: calls, ..Message::new("assistant", completion.content) }, &*self.server).await;
+            for result in results {
+                exchange.push(result, &*self.server).await;
+            }
         }
 
         // Follow-ups were already dealt with, one way or the other.
@@ -350,8 +389,17 @@ impl Agent {
         if planned || !cfg.proactivity.check_ins {
             return Ok(None);
         }
-        messages.push(Message::new("assistant", reply.text()));
-        Ok(Some(Exchange { input: input.into(), messages, language: prompt::language_of(input) }))
+        // What the user has planned is for the user to say, not for a page.
+        let messages = if lookup.used() {
+            let mut messages = exchange.prompt();
+            messages.push(Message::new("assistant", prompt::ANSWERED));
+            messages
+        } else {
+            let mut messages = exchange.messages();
+            messages.push(Message::new("assistant", reply.text()));
+            messages
+        };
+        Ok(Some(Answered { input: input.into(), messages, language: prompt::language_of(input) }))
     }
 
     /// After a failed call: if the server is gone, fail with the reason it gave.
@@ -370,8 +418,15 @@ impl Agent {
         input: &str,
         query: Option<&str>,
         with_pending: bool,
-        cfg: &AppConfig,
     ) -> Result<Prompt> {
+        let (cfg, limits) = self.settings().await;
+        let parts = self.parts_for(input, query, with_pending, &cfg).await?;
+        let prompt = context::fit(parts, limits, &*self.server, &*self.tools.clock).await?;
+        *lock(&self.window_start) = prompt.oldest_turn.clone();
+        Ok(prompt)
+    }
+
+    async fn parts_for(&self, input: &str, query: Option<&str>, with_pending: bool, cfg: &AppConfig) -> Result<Parts> {
         let history = self.conversation(cfg.recent_turns_window)?;
         let recall = match query {
             Some(q) => self.recall(q, cfg.top_k_semantic, cfg.top_k_episodic, &history).await,
@@ -385,18 +440,35 @@ impl Agent {
             None => Vec::new(),
         };
         let followups = if with_pending { self.tools.followups.pending().await } else { Vec::new() };
-        let parts = Parts {
-            system: prompt::system(&cfg.persona_prompt),
-            tools: tools::specs(),
+        let internet = &cfg.internet;
+        let pages = if internet.read_links || internet.search { lookup::pages_read(&history, &self.web_steps()) } else { vec![] };
+        Ok(Parts {
+            system: prompt::system(&cfg.persona_prompt, internet),
+            tools: tools::specs(internet),
             history,
             recall,
             other_facts,
             followups,
+            pages,
             input: input.to_string(),
-        };
-        let prompt = context::fit(parts, self.limits(cfg).await, &*self.server, &*self.tools.clock).await?;
-        *lock(&self.window_start) = prompt.oldest_turn.clone();
-        Ok(prompt)
+        })
+    }
+
+    fn web_steps(&self) -> HashMap<String, Vec<WebStep>> {
+        self.memory().web_steps().unwrap_or_else(|e| {
+            eprintln!("[MEMORY] could not read what was looked up: {e:#}");
+            HashMap::new()
+        })
+    }
+
+    /// The settings as they apply now, and the room there is for a prompt.
+    async fn settings(&self) -> (AppConfig, Limits) {
+        let mut cfg = self.config.read().await.clone();
+        let limits = self.limits(&cfg).await;
+        if limits.window < MIN_ONLINE_WINDOW {
+            cfg.internet = Default::default();
+        }
+        (cfg, limits)
     }
 
     async fn limits(&self, cfg: &AppConfig) -> Limits {
@@ -455,7 +527,7 @@ impl Agent {
 }
 
 /// A message with its answer, as the model saw it.
-struct Exchange {
+struct Answered {
     input: String,
     messages: Vec<Message>,
     language: Option<&'static str>,

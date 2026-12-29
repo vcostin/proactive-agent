@@ -106,7 +106,7 @@ pub(super) fn nearly_same(a: &str, b: &str) -> bool {
 
 /// Where to cut `text` so the first part has at most `max` bytes, preferring the end of a
 /// paragraph, then of a sentence, then of a word.
-pub(super) fn cut_point(text: &str, max: usize) -> usize {
+pub(crate) fn cut_point(text: &str, max: usize) -> usize {
     if text.len() <= max {
         return text.len();
     }
