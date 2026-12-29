@@ -189,6 +189,8 @@ const CASES: &[&str] = &[
     "link, asked again",
     "link, small talk",
     "link, long page",
+    "link, long page, Romanian",
+    "link, long page as a whole",
     "off: a link is not guessed",
     "search",
     "search, then read",
@@ -511,6 +513,14 @@ async fn run_case(case: &str, w: &World) -> Result<()> {
         "link, long page" => {
             let reply = w.say("How much is the deposit, and when do I get it back? https://homes.example.com/contract").await?;
             ensure!(reply.contains("750") && reply.contains("21"), "it did not find the clause");
+        }
+        "link, long page, Romanian" => {
+            let reply = w.say("Cât e garanția și când o primesc înapoi? https://homes.example.com/contract").await?;
+            ensure!(reply.contains("750") && reply.contains("21"), "it did not find the clause");
+        }
+        "link, long page as a whole" => {
+            let reply = w.say("Can you sum up https://homes.example.com/contract for me?").await?.to_lowercase();
+            ensure!(reply.contains("tenant") && reply.contains("inventory"), "that is not what it says");
         }
         "off: a link is not guessed" => {
             let reply = w.say(&format!("What is this article about? {BRIDGE}")).await?.to_lowercase();

@@ -11,6 +11,7 @@ mod prompt;
 pub mod server;
 mod initiative;
 mod lookup;
+mod passages;
 mod reply;
 #[doc(hidden)]
 pub mod testing;

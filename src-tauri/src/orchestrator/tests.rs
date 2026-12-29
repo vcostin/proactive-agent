@@ -1147,7 +1147,7 @@ async fn a_long_page_makes_room_for_itself_and_comes_in_parts() {
     let last = s.model.last_request();
     let results = tool_results(&last);
     let after = |n: usize| tool_results(&s.model.requests()[n]);
-    assert!(after(1)[0].contains("Part 1 of") && after(1)[0].contains("Paragraph 0 ") && after(1)[0].contains("read part 2"));
+    assert!(after(1)[0].contains("Part 1 of") && after(1)[0].contains("Paragraph 0 ") && after(1)[0].contains("part 2 to read on"));
     assert!(after(2)[1].contains("Part 2 of") && !after(2)[1].contains("Paragraph 0 "));
     // The first part made room for the second.
     assert!(after(2)[0].contains("taken out") && !after(2)[1].contains("missing"));
@@ -1158,10 +1158,25 @@ async fn a_long_page_makes_room_for_itself_and_comes_in_parts() {
     assert!(size + last.max_tokens.unwrap() as usize <= 8192, "{size} and {:?}", last.max_tokens);
     assert!(last.messages.iter().any(|m| m.content.contains("Read all of")));
 
+    // What the model looks for is found for it, wherever it is.
+    let about = |words: &str| Step::Call("read_page", json!({"url": ARTICLE, "about": words}));
+    s.model.then([about("3456, volcano"), about("3456, volcano"), about("volcano"), Step::Say("Found.")]);
+    s.send(&format!("What is there on 3456 in {ARTICLE}?")).await.unwrap();
+    let requests = s.model.requests();
+    // Later results take the place of earlier ones, so each is looked at when it was the latest.
+    let latest = |calls_before_the_end: usize| {
+        tool_results(&requests[requests.len() - calls_before_the_end]).pop().unwrap()
+    };
+    for wanted in ["Paragraph 0 ", "Paragraph 3456 ", "[...]", "anywhere on the page: \"volcano\""] {
+        assert!(latest(3).contains(wanted), "{wanted} in {}", latest(3));
+    }
+    assert!(latest(2).contains("already have this"));
+    assert!(latest(1).contains("anywhere on the page: \"volcano\""));
+
     // Hardly any room: said plainly, not cut to nothing.
     let s = online_with(4096, &long);
     s.model.then([read(ARTICLE), Step::Say("No room.")]);
-    let turn = s.send(&format!("Read {ARTICLE} {}", "word ".repeat(260))).await.unwrap();
+    let turn = s.send(&format!("Read {ARTICLE} {}", "word ".repeat(220))).await.unwrap();
     assert!(turn.web[0].error.as_deref().unwrap().contains("no room"), "{:?}", turn.web);
 
     // A small context has none at all for this, but chatting still works.

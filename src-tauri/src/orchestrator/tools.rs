@@ -34,9 +34,13 @@ pub fn specs(internet: &InternetConfig) -> Vec<ToolSpec> {
                             (false, _) => "The address, copied exactly from the results of web_search.",
                         }
                     },
+                    "about": {
+                        "type": "string",
+                        "description": "What to look for: a few words in the language of the page, with synonyms, such as \"railway, rail, train\". Leave out if the user wants the whole page."
+                    },
                     "part": {
                         "type": "integer",
-                        "description": "Only for a long page that was given in parts: which part to read. The first is 1."
+                        "description": "Only to read a long page in order. The first is 1."
                     }
                 },
                 "required": ["url"]

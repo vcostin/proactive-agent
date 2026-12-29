@@ -15,7 +15,8 @@ use url::Url;
 use super::adapter::{FunctionCall, Message};
 use super::clock::LocalTime;
 use super::context::{self, Exchange, Parts};
-use super::prompt::{self, Wishes};
+use super::passages::excerpt;
+use super::prompt::{self, View, Wishes};
 use super::reply::Reply;
 use super::{lock, tools, Agent};
 use crate::config::InternetConfig;
@@ -44,7 +45,8 @@ pub struct Lookup {
     question: Option<String>,
     /// What may be opened.
     links: Vec<Url>,
-    opened: Vec<(String, usize)>,
+    /// Address, part, and what was looked for in it.
+    opened: Vec<(String, Option<usize>, String)>,
     pages: usize,
     searches: usize,
     /// The model was asked whether it means the old year in its search words.
@@ -214,7 +216,8 @@ impl Agent {
         let wanted = tools::text(args, &["url", "link", "address", "page"]).ok_or("url is missing.")?;
         let part = tools::field(args, &["part"])
             .and_then(|v| v.as_f64().or_else(|| v.as_str()?.trim().parse().ok()))
-            .map_or(1, |n| n.max(1.0) as usize);
+            .map(|n| n.max(1.0) as usize);
+        let about = tools::text(args, &["about", "query"]).unwrap_or_default();
         let Some(url) = lookup.find(&wanted).cloned() else {
             let source = match (lookup.cfg.read_links, lookup.cfg.search) {
                 (true, true) => "links the user sent and results of web_search",
@@ -228,7 +231,7 @@ impl Agent {
                 "this address was not opened. Only {source} can be.{known} If another page is needed, ask the user to send its link."
             ));
         };
-        let seen = (address::key(&url), part);
+        let seen = (address::key(&url), part, about.to_lowercase());
         if lookup.opened.contains(&seen) {
             return Err("you already have this text above. Answer the user now.".into());
         }
@@ -260,27 +263,47 @@ impl Agent {
         let most = (exchange.window() * 7 / 20).min(MAX_PART);
         // Always the same cuts, however full the conversation is, so that part 2 follows part 1.
         let parts = split(&text, size, most);
-        let Some(shown) = parts.get(part - 1) else {
+        let pick = |n: usize, missing| parts.get(n - 1).map(|p| (p.to_string(), View::Part { n, of: parts.len(), missing }));
+        let view = match part {
+            Some(n) => pick(n, vec![]),
+            None if parts.len() == 1 => pick(1, vec![]),
+            None => {
+                let room = text.len() * most / size;
+                let mut found = excerpt(&text, &about, room);
+                let missing = std::mem::take(&mut found.missing);
+                if found.text.is_empty() {
+                    // Better the user's own words than none.
+                    let links = address::links(&lookup.input);
+                    let words = lookup.input.split_whitespace().filter(|w| links.is_empty() || !w.contains(['/', '.']));
+                    let words: Vec<&str> = words.filter(|w| w.chars().count() >= 5).collect();
+                    found = excerpt(&text, &words.join(" "), room);
+                }
+                match found.text.is_empty() {
+                    true => pick(1, missing),
+                    false => Some((found.text, View::Passages { found: found.found, missing })),
+                }
+            }
+        };
+        let Some((shown, view)) = view else {
             let count = if parts.len() == 1 { "1 part".into() } else { format!("{} parts", parts.len()) };
             reply.web_ends(n, step.clone().failed(&format!("The page has only {count}.")));
             return Err(format!("the page has only {count}."));
         };
-        let size = context::tokens(&*self.server, shown).await;
+        let size = context::tokens(&*self.server, &shown).await;
         // The words around the page take some room as well.
         let space = exchange.make_room(size + 250, &*self.server, &*self.tools.clock).await.saturating_sub(250);
         if space < size.min(MIN_PART) {
             return fail(NO_ROOM);
         }
         let whole = shown.len();
-        let shown = self.at_most(shown, space).await;
+        let shown = self.at_most(&shown, space).await;
         let cut = shown.len() < whole;
 
         let status = if page.partial { StepStatus::Partial } else { StepStatus::Done };
         let title = Some(page.title.clone()).filter(|t| !t.is_empty());
         reply.web_ends(n, WebStep { status, title, target: page.url.to_string(), ..step });
         lookup.links.push(page.url.clone());
-        let elsewhere = if parts.len() > 1 { mentions(&lookup.input, &parts, part - 1) } else { None };
-        Ok(prompt::page_result(&page, &shown, part, parts.len(), cut, elsewhere))
+        Ok(prompt::page_result(&page, &shown, &view, cut))
     }
 
     /// `split` works with the average of the page. A table of numbers takes more.
@@ -383,27 +406,6 @@ fn old_year(words: &str, said: &str, this_year: i32) -> Option<i32> {
     years.iter().max().copied().filter(|y| *y < this_year)
 }
 
-/// Another part of the page where words of the user's message appear, and those words. Reading
-/// a long page from the start until the answer turns up takes more room than there is.
-fn mentions(message: &str, parts: &[&str], current: usize) -> Option<(usize, Vec<String>)> {
-    let links = address::links(message);
-    let asked = message.split_whitespace().filter(|w| links.is_empty() || !w.contains("://") && !w.starts_with("www."));
-    let mut words: Vec<String> = asked
-        .flat_map(|w| w.split(|c: char| !c.is_alphanumeric()))
-        .filter(|w| w.chars().count() >= 4)
-        // Without its end, "deposits" is found as "deposit", and "chiriei" as "chirie".
-        .map(|w| w.to_lowercase().chars().take(6).collect())
-        .collect();
-    words.sort();
-    words.dedup();
-    let texts: Vec<String> = parts.iter().map(|p| p.to_lowercase()).collect();
-    // A word that is everywhere says nothing about where to look.
-    words.retain(|w| (1..=parts.len().div_ceil(3)).contains(&texts.iter().filter(|t| t.contains(w.as_str())).count()));
-    let found = |text: &String| words.iter().filter(|w| text.contains(w.as_str())).cloned().collect::<Vec<_>>();
-    let (best, words) = texts.iter().map(found).enumerate().rev().max_by_key(|(_, words)| words.len())?;
-    (best != current && !words.is_empty()).then_some((best + 1, words))
-}
-
 /// Cut a page of `size` tokens into parts of about `space` tokens, between paragraphs or
 /// sentences where possible.
 fn split(text: &str, size: usize, space: usize) -> Vec<&str> {
@@ -468,16 +470,6 @@ mod tests {
         }
         let two = lookup(&["https://a.com/article/100001", "https://a.com/article/100002"]);
         assert_eq!(two.find("https://a.com/article/100003"), None, "it could be either");
-    }
-
-    #[test]
-    fn the_part_with_the_words_of_the_question_is_pointed_out() {
-        let parts = ["The tenant keeps the garden.", "The tenant pays rent.", "The deposit is paid back.", "The tenant leaves."];
-        let ask = |text: &str, current| mentions(text, &parts, current).map(|(n, _)| n);
-        assert_eq!(ask("How much are the deposits? https://a.com/garden", 0), Some(3));
-        assert_eq!(ask("How much is the deposit?", 2), None, "it is in this part");
-        assert_eq!(ask("What must the tenant do?", 0), None, "that is everywhere");
-        assert_eq!(ask("Is it any good?", 0), None);
     }
 
     #[test]

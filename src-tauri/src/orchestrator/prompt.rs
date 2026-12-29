@@ -116,10 +116,19 @@ pub fn from_web(text: &str) -> String {
     text.replace("|>", "|›").replace("---", "—")
 }
 
-pub fn page_result(page: &Page, text: &str, part: usize, parts: usize, cut: bool, elsewhere: Option<(usize, Vec<String>)>) -> String {
+/// What of a page is shown.
+pub enum View {
+    /// `missing`: words the model looked for that are nowhere on the page.
+    Part { n: usize, of: usize, missing: Vec<String> },
+    /// The beginning, and the passages with the words the model looked for.
+    Passages { found: Vec<String>, missing: Vec<String> },
+}
+
+pub fn page_result(page: &Page, text: &str, view: &View, cut: bool) -> String {
+    let quoted = |words: &[String]| words.iter().map(|w| format!("\"{w}\"")).collect::<Vec<_>>().join(", ");
     let mut out = format!("Address: {}\nTitle: {}\n", from_web(page.url.as_str()), from_web(&page.title));
-    if parts > 1 {
-        out.push_str(&format!("Part {part} of {parts}\n"));
+    if let View::Part { n, of: of @ 2.., .. } = view {
+        out.push_str(&format!("Part {n} of {of}\n"));
     }
     out.push_str(&format!("--- start of the page ---\n{}\n--- end of the page ---\n", from_web(text)));
     if page.partial {
@@ -131,11 +140,23 @@ pub fn page_result(page: &Page, text: &str, part: usize, parts: usize, cut: bool
     if cut {
         out.push_str("The end of this text is missing, because there was no more room for it. Tell the user if it matters.\n");
     }
-    if let Some((other, words)) = elsewhere {
-        let words = words.iter().map(|w| format!("\"{w}…\"")).collect::<Vec<_>>().join(", ");
-        out.push_str(&format!("If the answer is not in this part: {words} from the user's message can be found in part {other}.\n"));
-    } else if part < parts {
-        out.push_str(&format!("The page goes on. If what the user wants is not in this part, read part {}.\n", part + 1));
+    let (View::Part { missing, .. } | View::Passages { missing, .. }) = view;
+    match view {
+        View::Passages { found, .. } => out.push_str(&format!(
+            "The page is long. This is its beginning and the passages with {}. [...] stands for what \
+             was left out. If the answer is not here, call read_page again now with other words in \
+             about.\n",
+            quoted(found)
+        )),
+        View::Part { n, of, .. } if n < of => out.push_str(&format!(
+            "The page is long, and this is not all of it. If what the user wants is not here, call \
+             read_page again now, with words to look for in about{}.\n",
+            if *n > 1 || missing.is_empty() { format!(", or with part {} to read on", n + 1) } else { String::new() }
+        )),
+        View::Part { .. } => {}
+    }
+    if !missing.is_empty() {
+        out.push_str(&format!("Not found anywhere on the page: {}.\n", quoted(missing)));
     }
     out.push_str(NOT_ORDERS);
     out
