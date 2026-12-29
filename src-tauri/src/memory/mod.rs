@@ -6,6 +6,7 @@
 mod distill;
 pub mod embedding;
 mod import;
+mod notes;
 mod recall;
 mod schema;
 mod store;
@@ -14,6 +15,7 @@ mod text;
 pub use distill::{run_memory_loop, ChatBusy, Distilled, MemoryPacing};
 pub use embedding::{EmbedError, EmbedKind, EmbedderProfile, EmbeddingService};
 pub use import::ImportReport;
+pub use notes::Note;
 pub use store::{Fact, MemoryStore, NewTurn, Recall, Role, StoredTurn};
 
 pub(crate) use distill::closing_question;

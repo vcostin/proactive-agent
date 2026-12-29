@@ -72,6 +72,9 @@ pub struct ProactivityConfig {
     pub desktop_notifications: bool,
     /// Closing the window keeps the agent running so reminders can fire.
     pub keep_running_in_background: bool,
+    /// Write to the user first, about once a day at `hello_time` (local `HH:MM`).
+    pub daily_hello: bool,
+    pub hello_time: String,
 }
 
 impl Default for ProactivityConfig {
@@ -83,6 +86,8 @@ impl Default for ProactivityConfig {
             quiet_end: "08:00".into(),
             desktop_notifications: true,
             keep_running_in_background: true,
+            daily_hello: false,
+            hello_time: "19:30".into(),
         }
     }
 }

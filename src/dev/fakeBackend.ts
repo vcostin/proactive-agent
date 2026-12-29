@@ -85,6 +85,7 @@ let gen: GenSettings = { temperature: 0.7, top_p: 0.95, context_window_tokens: 8
 let proactivity: ProactivityConfig = {
   check_ins: true, max_check_ins_per_day: 3, quiet_start: '22:00', quiet_end: '08:00',
   desktop_notifications: true, keep_running_in_background: true,
+  daily_hello: false, hello_time: '19:30',
 };
 let internet: InternetConfig = {
   read_links: false, search: false, search_service: 'wikipedia', searxng_url: '', tavily_key: '',

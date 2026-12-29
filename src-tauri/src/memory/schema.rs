@@ -8,7 +8,7 @@ use super::text;
 type Migration = fn(&Transaction<'_>) -> Result<()>;
 
 /// Entry `n` upgrades version `n` to `n + 1`. Released entries must never change.
-const MIGRATIONS: &[Migration] = &[initial, searchable_passages];
+const MIGRATIONS: &[Migration] = &[initial, searchable_passages, discussion_notes];
 
 pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
     let version: usize = conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?.try_into()?;
@@ -97,4 +97,20 @@ fn searchable_passages(tx: &Transaction<'_>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn discussion_notes(tx: &Transaction<'_>) -> Result<()> {
+    Ok(tx.execute_batch(
+        "CREATE TABLE notes (
+            seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+            id         TEXT NOT NULL UNIQUE,
+            started_at TEXT NOT NULL,
+            ended_at   TEXT NOT NULL,
+            topic      TEXT NOT NULL,
+            summary    TEXT NOT NULL,
+            open       TEXT,
+            raised     INTEGER NOT NULL DEFAULT 0,
+            raised_at  TEXT
+        );",
+    )?)
 }

@@ -140,6 +140,9 @@ export interface ProactivityConfig {
   quiet_end: string;
   desktop_notifications: boolean;
   keep_running_in_background: boolean;
+  /** Write first, about once a day at `hello_time` (HH:MM). */
+  daily_hello: boolean;
+  hello_time: string;
 }
 
 export interface InternetConfig {

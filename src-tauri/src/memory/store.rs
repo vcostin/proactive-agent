@@ -255,7 +255,7 @@ impl MemoryStore {
     pub fn clear_all(&self) -> Result<()> {
         self.with_tx(|db| {
             db.execute_batch(
-                "DELETE FROM turns; DELETE FROM facts; DELETE FROM forgotten;
+                "DELETE FROM turns; DELETE FROM facts; DELETE FROM notes; DELETE FROM forgotten;
                  DELETE FROM meta WHERE key <> 'revision';
                  INSERT INTO passages_fts(passages_fts) VALUES ('rebuild');",
             )?;
@@ -446,7 +446,7 @@ pub(super) fn row_to_fact(r: &rusqlite::Row<'_>) -> rusqlite::Result<Fact> {
     })
 }
 
-fn parse_ts(s: &str) -> DateTime<Utc> {
+pub(super) fn parse_ts(s: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(s).map(|t| t.with_timezone(&Utc)).unwrap_or_default()
 }
 
