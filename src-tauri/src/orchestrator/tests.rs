@@ -1138,6 +1138,7 @@ async fn a_long_page_makes_room_for_itself_and_comes_in_parts() {
     }
     s.model.then([
         read(ARTICLE),
+        Step::Json(json!({"whole": true, "words": ["terms"]})),
         Step::Call("read_page", json!({"url": ARTICLE, "part": "2"})),
         read(ARTICLE),
         Step::Call("read_page", json!({"url": ARTICLE, "part": 9999})),
@@ -1146,7 +1147,8 @@ async fn a_long_page_makes_room_for_itself_and_comes_in_parts() {
     let turn = s.send(&format!("Read all of {ARTICLE}")).await.unwrap();
     let last = s.model.last_request();
     let results = tool_results(&last);
-    let after = |n: usize| tool_results(&s.model.requests()[n]);
+    // The second request asked what to look for.
+    let after = |n: usize| tool_results(&s.model.requests()[n + 1]);
     assert!(after(1)[0].contains("Part 1 of") && after(1)[0].contains("Paragraph 0 ") && after(1)[0].contains("part 2 to read on"));
     assert!(after(2)[1].contains("Part 2 of") && !after(2)[1].contains("Paragraph 0 "));
     // The first part made room for the second.
@@ -1160,7 +1162,7 @@ async fn a_long_page_makes_room_for_itself_and_comes_in_parts() {
 
     // What the model looks for is found for it, wherever it is.
     let about = |words: &str| Step::Call("read_page", json!({"url": ARTICLE, "about": words}));
-    s.model.then([about("3456, volcano"), about("3456, volcano"), about("volcano"), Step::Say("Found.")]);
+    s.model.then([about("3456, volcano"), about("3456, volcano"), about("volcano"), Step::Json(json!({"whole": false, "words": ["3789"]})), Step::Say("Found.")]);
     s.send(&format!("What is there on 3456 in {ARTICLE}?")).await.unwrap();
     let requests = s.model.requests();
     // Later results take the place of earlier ones, so each is looked at when it was the latest.
@@ -1168,14 +1170,15 @@ async fn a_long_page_makes_room_for_itself_and_comes_in_parts() {
         tool_results(&requests[requests.len() - calls_before_the_end]).pop().unwrap()
     };
     for wanted in ["Paragraph 0 ", "Paragraph 3456 ", "[...]", "anywhere on the page: \"volcano\""] {
-        assert!(latest(3).contains(wanted), "{wanted} in {}", latest(3));
+        assert!(latest(4).contains(wanted), "{wanted} in {}", latest(4));
     }
-    assert!(latest(2).contains("already have this"));
-    assert!(latest(1).contains("anywhere on the page: \"volcano\""));
+    assert!(latest(3).contains("already have this"));
+    // Its words are not there, so it was asked for better ones.
+    assert!(latest(1).contains("Paragraph 3789 ") && latest(1).contains("anywhere on the page: \"volcano\""));
 
     // Hardly any room: said plainly, not cut to nothing.
     let s = online_with(4096, &long);
-    s.model.then([read(ARTICLE), Step::Say("No room.")]);
+    s.model.then([read(ARTICLE), Step::Json(json!({"whole": true, "words": ["terms"]})), Step::Say("No room.")]);
     let turn = s.send(&format!("Read {ARTICLE} {}", "word ".repeat(220))).await.unwrap();
     assert!(turn.web[0].error.as_deref().unwrap().contains("no room"), "{:?}", turn.web);
 

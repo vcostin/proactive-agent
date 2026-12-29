@@ -40,7 +40,9 @@ breaks often and is usually against the rules of the engine.
 answered about half of eight questions about the middle of it, with three or four calls
 each; it gave up early, or said that something was not there. Now it says what it looks for,
 and gets the beginning and the passages with those words. That answered all eight, with one
-call each. A search with a past year that the user did not name is sent back once, because the
+call each. Before it has opened a page the model cannot know its language, so a Romanian
+question about an English contract failed 7 of 7; a second look, with the start of the page,
+made it 6 of 6. A search with a past year that the user did not name is sent back once, because the
 model looked for the latest news of the year its training ended in.
 
 **Consequences:** the text of a page is in the prompt only while one message is answered,

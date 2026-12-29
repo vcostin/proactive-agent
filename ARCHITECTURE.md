@@ -82,8 +82,9 @@ the work and knows nothing about the conversation. [ADR
    to its article with a port of Mozilla's Readability. If that finds next to nothing, all
    visible text is used; if there is none, the description of the page.
 3. A page takes at most 7/20 of the context. Of a longer one the model gets the beginning and
-   the passages with the words it asked for in `about` (`passages.rs`), or, without such
-   words, the first part. `Exchange::make_room` gives up older messages and memories for as
+   the passages with the words it asked for in `about` (`passages.rs`). If there are none, a
+   separate call sees the message and the start of the page and gives words in the language
+   of the page. For a page as a whole it is the first part. `Exchange::make_room` gives up older messages and memories for as
    long as this reply lasts, and then earlier results of the same reply.
 4. The steps are sent to the UI (`chat_web`) while they happen, and stored with the turn in
    `meta` as `web:<turn id>`. The text is not stored. Pages are kept in memory for 30

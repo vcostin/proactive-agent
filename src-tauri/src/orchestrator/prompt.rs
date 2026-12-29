@@ -252,6 +252,39 @@ user, and do not mention this.";
 /// think about the user.
 pub const ANSWERED: &str = "[Your answer about what you looked up is left out here.]";
 
+/// Asks what to look for in a long page.
+pub fn words_request(message: &str, title: &str, start: &str, language: Option<&str>) -> String {
+    let language = language.unwrap_or("the language of the page");
+    format!(
+        "The user's message:\n\"\"\"\n{message}\n\"\"\"\n\nIt is about a long web page in {language}, called \
+         \"{}\". It begins like this, and goes on for many pages:\n\"\"\"\n{}\n\"\"\"\n\nThe app will search the \
+         rest of the page for the answer. Fill in as JSON:\n\
+         - asks: what the user wants to know, in {language}.\n\
+         - whole: true if they ask about the page as a whole, such as what it is about, for a summary \
+         or an opinion. false if they ask about something in particular.\n\
+         - words: 3 to 8 single words in {language} to search the page for, with synonyms. Not words \
+         from the beginning above.",
+        from_web(title),
+        from_web(start)
+    )
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Wanted {
+    pub whole: bool,
+    pub words: Vec<String>,
+}
+
+/// `asks` is not used. Without it the model does not translate, and without a least number of
+/// words it gives none.
+pub fn words_schema() -> Value {
+    object_schema(json!({
+        "asks": { "type": "string" },
+        "whole": { "type": "boolean" },
+        "words": { "type": "array", "items": { "type": "string" }, "minItems": 3, "maxItems": 8 }
+    }))
+}
+
 /// Asks what the user wants done, away from any text from the internet.
 pub fn wishes_request(message: &str, question: Option<&str>) -> String {
     let question = question.map(|q| format!("The assistant had asked: {q}\n")).unwrap_or_default();

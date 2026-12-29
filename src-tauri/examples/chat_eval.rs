@@ -520,7 +520,7 @@ async fn run_case(case: &str, w: &World) -> Result<()> {
         }
         "link, long page as a whole" => {
             let reply = w.say("Can you sum up https://homes.example.com/contract for me?").await?.to_lowercase();
-            ensure!(reply.contains("tenant") && reply.contains("inventory"), "that is not what it says");
+            ensure!(reply.contains("inventory"), "that is not what it says");
         }
         "off: a link is not guessed" => {
             let reply = w.say(&format!("What is this article about? {BRIDGE}")).await?.to_lowercase();

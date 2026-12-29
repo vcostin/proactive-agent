@@ -16,7 +16,7 @@ use super::adapter::{FunctionCall, Message};
 use super::clock::LocalTime;
 use super::context::{self, Exchange, Parts};
 use super::passages::excerpt;
-use super::prompt::{self, View, Wishes};
+use super::prompt::{self, View, Wanted, Wishes};
 use super::reply::Reply;
 use super::{lock, tools, Agent};
 use crate::config::InternetConfig;
@@ -265,19 +265,16 @@ impl Agent {
         let parts = split(&text, size, most);
         let pick = |n: usize, missing| parts.get(n - 1).map(|p| (p.to_string(), View::Part { n, of: parts.len(), missing }));
         let view = match part {
-            Some(n) => pick(n, vec![]),
-            None if parts.len() == 1 => pick(1, vec![]),
-            None => {
+            Some(n) if about.is_empty() => pick(n, vec![]),
+            _ if parts.len() == 1 => pick(part.unwrap_or(1), vec![]),
+            _ => {
                 let room = text.len() * most / size;
                 let mut found = excerpt(&text, &about, room);
-                let missing = std::mem::take(&mut found.missing);
                 if found.text.is_empty() {
-                    // Better the user's own words than none.
-                    let links = address::links(&lookup.input);
-                    let words = lookup.input.split_whitespace().filter(|w| links.is_empty() || !w.contains(['/', '.']));
-                    let words: Vec<&str> = words.filter(|w| w.chars().count() >= 5).collect();
-                    found = excerpt(&text, &words.join(" "), room);
+                    let words = self.words_for(&lookup.input, &page.title, &text).await;
+                    found = excerpt(&text, &format!("{about} {words}"), room);
                 }
+                let missing = std::mem::take(&mut found.missing);
                 match found.text.is_empty() {
                     true => pick(1, missing),
                     false => Some((found.text, View::Passages { found: found.found, missing })),
@@ -304,6 +301,22 @@ impl Agent {
         reply.web_ends(n, WebStep { status, title, target: page.url.to_string(), ..step });
         lookup.links.push(page.url.clone());
         Ok(prompt::page_result(&page, &shown, &view, cut))
+    }
+
+    /// What to look for in a long page, in its own language: before opening the page the model
+    /// cannot know which that is. Empty if the user wants the page as a whole. Whatever a page
+    /// makes of this only decides which of its own passages are shown.
+    async fn words_for(&self, message: &str, title: &str, text: &str) -> String {
+        let start = &text[..cut_point(text, 600)];
+        let request = Message::new("user", prompt::words_request(message, title, start, prompt::language_of(start)));
+        match self.fill_in_with::<Wanted>(vec![request], vec![], prompt::words_schema()).await {
+            Ok(form) if form.whole => String::new(),
+            Ok(form) => form.words.join(" "),
+            Err(e) => {
+                eprintln!("[ORCHESTRATOR] could not tell what to look for on the page: {e:#}");
+                String::new()
+            }
+        }
     }
 
     /// `split` works with the average of the page. A table of numbers takes more.
