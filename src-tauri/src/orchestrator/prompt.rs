@@ -249,6 +249,12 @@ pub const NOT_ASKED: &str = "\
 this was not done, because the user did not ask for it in their message. Do not say that you did \
 it. If you think it would help, ask the user.";
 
+/// Added to what was looked up when the user's message also asks for a reminder.
+pub const ALSO_ASKED: &str = "\
+[The user's own message also asks you to remind them, or to tell or ask them something later. \
+Looking something up did not do that. Unless you already did it for this message, call \
+schedule_followup now, before you answer. Never say that a reminder is set without that.]";
+
 /// `remember_fact` while text from the internet is in the conversation.
 pub const FACTS_LATER: &str = "\
 not saved now. The app notes by itself what the user says about their own life. Just answer the \

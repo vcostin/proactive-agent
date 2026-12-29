@@ -209,7 +209,13 @@ impl Agent {
             },
             _ => return None,
         };
-        Some(result.unwrap_or_else(|e| tools::ToolResult::error(e).text))
+        let mut text = result.unwrap_or_else(|e| tools::ToolResult::error(e).text);
+        // With a page to talk about, the model forgets the other half of "read this and remind
+        // me", and says that it did it.
+        if lookup.used() && self.wishes(lookup).await.remind {
+            text = format!("{text}\n{}", prompt::ALSO_ASKED);
+        }
+        Some(text)
     }
 
     async fn read_page(
