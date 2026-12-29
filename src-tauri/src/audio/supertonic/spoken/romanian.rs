@@ -346,6 +346,7 @@ impl Reader for Romanian {
             };
             Some(format!("{}{to} {month}{year}", day(valid(&found[1])?)))
         });
+        let text = rewrite(&text, pattern!(r"\b[Ss]ec\. ?((?:al )?[IVXLC]+\b)"), |found, _| Some(format!("secolul {}", &found[1])));
         // "al 3-lea", "a 2-a", "clasa a V-a", "secolul al XXI-lea"
         let text = rewrite(&text, pattern!(r"(?:\b(al|a|Al|A) )?(\d{1,4}|[IVXLC]+)-(lea|a)\b"), |found, _| {
             let n = found[2].parse().ok().or_else(|| roman(&found[2]))?;

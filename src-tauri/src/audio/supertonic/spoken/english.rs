@@ -266,6 +266,14 @@ impl Reader for English {
             let stop = if found[0].ends_with('.') && around.at_end() { "." } else { "" };
             Some(format!("{} {half}M{stop}", clock(hour, minute)))
         });
+        // "221 Baker St.", but "St. John"
+        let text = rewrite(&text, pattern!(r"(\d+ )?((?:[A-Z][A-Za-z'’-]+ )+)St\."), |found, around| {
+            let next = around.after.trim_start().chars().next();
+            let sentence_ends = next.is_none_or(char::is_uppercase);
+            let street = found.get(1).is_some() || next.is_none_or(|c| !c.is_uppercase());
+            let number = found.get(1).map_or("", |n| n.as_str());
+            street.then(|| format!("{number}{}Street{}", &found[2], if sentence_ends { "." } else { "" }))
+        });
         rewrite(&text, pattern!(r"\b(?:No|no|Nos|nos)\. ?"), |_, around| {
             around.after.starts_with(|c: char| c.is_ascii_digit()).then(|| "number ".into())
         })

@@ -102,6 +102,9 @@ fn english() {
         ("a score of 3-1", "a score of three to one"),
         ("1,2,3", "one,two,three"),
         // Abbreviations
+        ("I live at 221 Baker St. Call me.", "I live at two hundred and twenty-one Baker Street. Call me."),
+        ("On Baker St., near St. John.", "On Baker Street, near Saint John."),
+        ("Visit St. Paul.", "Visit Saint Paul."),
         ("Dr. Smith vs. Mr. Lee", "Doctor Smith versus Mister Lee"),
         ("Fruit, e.g. apples, i.e. food.", "Fruit, for example apples, that is food."),
         ("Apples, pears, etc.", "Apples, pears, et cetera."),
@@ -185,6 +188,8 @@ fn romanian() {
         ("a 4-a, a 5-a, a 8-a, a 9-a, a 12-a, a 20-a", "a patra, a cincea, a opta, a noua, a douăsprezecea, a douăzecea"),
         ("al 4-lea, al 8-lea, al 9-lea, al 100-lea", "al patrulea, al optulea, al nouălea, al o sutălea"),
         ("secolul al XXI-lea", "secolul al douăzeci și unulea"),
+        ("în sec. XX", "în secolul douăzeci"),
+        ("sec. al XIX-lea", "secolul al nouăsprezecelea"),
         ("clasa a V-a", "clasa a cincea"),
         // Digits
         ("Sună la 0722 123 456.", "Sună la zero șapte doi doi, unu doi trei, patru cinci șase."),
