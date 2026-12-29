@@ -10,6 +10,7 @@ pub mod platform;
 pub mod proactivity;
 pub mod setup;
 pub mod sidecars;
+pub mod web;
 
 /// Re-export for ergonomic use across all sibling modules.
 pub use constants::SIDECAR_HOST;
@@ -169,6 +170,9 @@ pub fn run() {
             commands::proactivity::set_proactivity_settings,
             commands::proactivity::proactivity_ready,
             commands::proactivity::quit_app,
+            commands::internet::get_internet_settings,
+            commands::internet::set_internet_settings,
+            commands::internet::test_search,
             commands::models::list_models,
             commands::debug::get_debug_events,
             commands::models::get_gen_settings,
@@ -211,6 +215,7 @@ fn build_agent(config: &SharedConfig, sidecars: &Sidecars, followups: SharedProa
         Arc::new(LlamaServer::managed(cfg.llama_port, sidecars.chat_state())),
         memory,
         followups,
+        Arc::new(web::Internet::new()),
         config.clone(),
         Arc::new(SystemClock),
     )))

@@ -5,6 +5,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use super::adapter::Delta;
 use super::{lock, ChatEvent, ChatState, EventSink};
+use crate::web::{StepStatus, WebStep};
 
 /// Passes a reply on to the UI and keeps what was shown, so that a stopped reply is not lost.
 ///
@@ -14,6 +15,8 @@ use super::{lock, ChatEvent, ChatState, EventSink};
 pub struct Reply {
     on_event: EventSink,
     text: Mutex<Text>,
+    /// What was looked up on the internet.
+    web: Mutex<Vec<WebStep>>,
 }
 
 #[derive(Default)]
@@ -27,7 +30,7 @@ struct Text {
 
 impl Reply {
     pub fn new(on_event: EventSink) -> Self {
-        Self { on_event, text: Mutex::default() }
+        Self { on_event, text: Mutex::default(), web: Mutex::default() }
     }
 
     /// Reports `Idle` when dropped, however the reply ends.
@@ -52,6 +55,26 @@ impl Reply {
 
     pub fn is_blank(&self) -> bool {
         self.text().is_empty()
+    }
+
+    /// Show that something is being looked up. Report the outcome with the returned number.
+    pub fn web_begins(&self, step: WebStep) -> usize {
+        let mut web = lock(&self.web);
+        web.push(step);
+        (self.on_event)(ChatEvent::Web(web.clone()));
+        web.len() - 1
+    }
+
+    pub fn web_ends(&self, n: usize, step: WebStep) {
+        let mut web = lock(&self.web);
+        web[n] = step;
+        (self.on_event)(ChatEvent::Web(web.clone()));
+    }
+
+    /// Everything looked up so far. What was still under way has been stopped.
+    pub fn web(&self) -> Vec<WebStep> {
+        let steps = lock(&self.web).clone();
+        steps.into_iter().map(|s| if s.status == StepStatus::Running { s.failed("Stopped.") } else { s }).collect()
     }
 
     pub fn begin_round(&self) {

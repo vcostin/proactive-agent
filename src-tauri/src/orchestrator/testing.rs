@@ -5,13 +5,16 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Context};
 use async_trait::async_trait;
 use chrono::{DateTime, FixedOffset, MappedLocalTime, NaiveDateTime, TimeZone, Utc};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use url::Url;
 use uuid::Uuid;
 
 use super::clock::{Clock, LocalTime};
+use crate::config::InternetConfig;
+use crate::web::{Hit, Page, Web};
 use crate::proactivity::{Followup, FollowupBook, NewFollowup, When};
 
 /// Always the same moment, in a fixed time zone.
@@ -46,7 +49,7 @@ impl InMemoryFollowups {
 
 #[async_trait]
 impl FollowupBook for InMemoryFollowups {
-    async fn schedule(&self, new: NewFollowup) -> Result<Followup> {
+    async fn schedule(&self, new: NewFollowup) -> anyhow::Result<Followup> {
         let now = self.clock.now_local();
         let fire_at = match &new.when {
             When::AfterMinutes(m) => now.to_utc() + chrono::Duration::seconds((m * 60.0) as i64),
@@ -74,11 +77,44 @@ impl FollowupBook for InMemoryFollowups {
         self.items.lock().unwrap().clone()
     }
 
-    async fn cancel(&self, id: &str) -> Result<bool> {
+    async fn cancel(&self, id: &str) -> anyhow::Result<bool> {
         let mut items = self.items.lock().unwrap();
         let before = items.len();
         items.retain(|f| f.id != id);
         Ok(items.len() < before)
+    }
+}
+
+/// An internet of a few pages. Everything else does not exist.
+#[derive(Default)]
+pub struct FakeWeb {
+    /// Address, title and text.
+    pub pages: Vec<(&'static str, &'static str, String)>,
+    pub hits: Vec<Hit>,
+    /// Why no page and no search works, if so.
+    pub broken: Option<String>,
+    /// What was asked for, in order.
+    pub visits: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl Web for FakeWeb {
+    async fn read(&self, url: &Url) -> Result<Page, String> {
+        self.visits.lock().unwrap().push(url.to_string());
+        if let Some(reason) = &self.broken {
+            return Err(reason.clone());
+        }
+        let page = self.pages.iter().find(|(address, ..)| *address == url.as_str());
+        let (_, title, text) = page.ok_or("There is no page at this address (error 404).")?;
+        Ok(Page { url: url.clone(), title: title.to_string(), text: text.clone(), partial: false })
+    }
+
+    async fn search(&self, words: &str, _: Option<&str>, _: &InternetConfig) -> Result<Vec<Hit>, String> {
+        self.visits.lock().unwrap().push(words.to_string());
+        match &self.broken {
+            Some(reason) => Err(reason.clone()),
+            None => Ok(self.hits.clone()),
+        }
     }
 }
 
@@ -103,7 +139,7 @@ pub struct HttpStub {
 }
 
 /// Serve on a free local port until the runtime ends. `handler` gets path and body.
-pub async fn serve<F, Fut>(handler: F) -> Result<HttpStub>
+pub async fn serve<F, Fut>(handler: F) -> anyhow::Result<HttpStub>
 where
     F: Fn(String, String) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Response> + Send,
@@ -166,7 +202,7 @@ where
 
 /// An embedding server for texts that share words. Not a language model, but enough for
 /// memory to store and find things.
-pub async fn serve_embeddings() -> Result<HttpStub> {
+pub async fn serve_embeddings() -> anyhow::Result<HttpStub> {
     serve(|_, body| async move {
         let input = serde_json::from_str::<serde_json::Value>(&body)
             .ok()

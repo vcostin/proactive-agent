@@ -3,7 +3,8 @@
 A desktop assistant that runs entirely on your computer. You type or talk to it,
 it remembers what you told it, and it comes back to you later: with a reminder you
 asked for, or to ask how your interview went. No account, no API key, no cloud. The
-internet is only used to download its parts.
+internet is only used to download its parts, and, if you turn it on, to read the links you
+send and to search the web.
 
 Built with Tauri 2, Rust, React, llama.cpp, Parakeet (speech to text) and Piper
 (text to speech).
@@ -18,6 +19,8 @@ Built with Tauri 2, Rust, React, llama.cpp, Parakeet (speech to text) and Piper
   limit, and can be turned off.
 - **Remembers.** Short facts about you are learned from the conversation while you
   pause. You can read them in Settings, make it forget one, or erase everything.
+- **Looks things up**, if you turn it on. Send a link and talk about the page, or ask about
+  something recent. The chat shows every page it opened and every search it made.
 - **Listens and speaks**, if you want. Speech runs on the processor, so the graphics
   card is free for the model. The voices are English.
 - **Repairs itself.** "Check setup" finds missing or outdated parts and downloads them
@@ -62,6 +65,34 @@ SHA-256.
 **Coming from a version before December 2026?** Run `deno task setup` again: the
 runtimes were replaced. Memory moved from LanceDB to SQLite and does not come over by
 itself; the old folders are left as they are. Your settings are kept.
+
+## Reading links and searching the web
+
+Both are off. Turn them on in **Settings → Internet**:
+
+- **Read links I paste.** The app fetches the page, like a browser would, and nobody else is
+  involved. PDF files, pages that need a login and pages built by scripts cannot be read;
+  copy the text into the chat instead.
+- **Search the web.** The assistant writes the search words, and they go to the service you
+  choose. The app then opens the first two pages found, to answer from what they say. "Try
+  the search" checks that it works.
+
+  | Service | Needs | |
+  |--|--|--|
+  | Wikipedia | Nothing | Facts about the world, not news |
+  | [SearXNG](https://docs.searxng.org/) | A server of your own | Asks many search engines. Its `settings.yml` must list `json` under `search: formats:` |
+  | [Tavily](https://www.tavily.com/) | A key from an account there | Sees every search. The key is kept in the settings file on your computer |
+
+What you should know:
+
+- The app never puts your facts or messages into a search, and tells the model not to. The
+  model still writes the words, so look at them: they are shown in the chat.
+- Pages can contain text meant to trick an assistant. The app does not let a page set or
+  cancel reminders or save facts. An answer can still repeat something wrong that a page
+  says.
+- Addresses in your own network, such as your router, are never opened.
+- Pages need room. If answers about long articles are poor, set the context size to 16,384
+  tokens under **Settings → Replies**.
 
 ## Good to know
 

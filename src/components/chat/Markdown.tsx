@@ -1,20 +1,7 @@
 import { memo } from 'react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { openExternal } from '../../ipc.ts';
-
-/** Links open outside the app; the window itself must never navigate. */
-function ExternalLink({ href, children }: { href?: string; children?: React.ReactNode }) {
-  const open = (e: React.MouseEvent) => {
-    e.preventDefault();
-    if (href) openExternal(href).catch(err => console.error('could not open link:', err));
-  };
-  return (
-    <a href={href} title={href} draggable={false} onClick={open} onAuxClick={open}>
-      {children}
-    </a>
-  );
-}
+import { ExternalLink } from '../common/ExternalLink.tsx';
 
 const components: Components = {
   a: ({ href, children }) => <ExternalLink href={href}>{children}</ExternalLink>,

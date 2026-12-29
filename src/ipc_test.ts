@@ -61,3 +61,18 @@ Deno.test('listeners are attached before readiness is reported', async () => {
   assertEquals(attached, 1);
   disconnect();
 });
+
+Deno.test('internet commands use the contract names and argument shapes', async () => {
+  const fake = fakeTransport();
+  const settings = {
+    read_links: true, search: false, search_service: 'wikipedia' as const, searxng_url: '', tavily_key: '',
+  };
+  await api.getInternetSettings();
+  await api.setInternetSettings(settings);
+  await api.testSearch(settings);
+  assertEquals(fake.calls, [
+    { command: 'get_internet_settings', args: undefined },
+    { command: 'set_internet_settings', args: { settings } },
+    { command: 'test_search', args: { settings } },
+  ]);
+});

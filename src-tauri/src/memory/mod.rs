@@ -15,3 +15,6 @@ pub use distill::{run_memory_loop, ChatBusy, Distilled, MemoryPacing};
 pub use embedding::{EmbedError, EmbedKind, EmbedderProfile, EmbeddingService};
 pub use import::ImportReport;
 pub use store::{Fact, MemoryStore, NewTurn, Recall, Role, StoredTurn};
+
+pub(crate) use distill::closing_question;
+pub(crate) use text::cut_point;

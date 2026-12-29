@@ -565,7 +565,7 @@ async fn ask<T: serde::de::DeserializeOwned>(
 }
 
 /// The question at the end of an assistant message, if it ends with one.
-fn closing_question(message: &str) -> Option<String> {
+pub(crate) fn closing_question(message: &str) -> Option<String> {
     let body = message.trim().strip_suffix('?')?;
     let start = body
         .char_indices()

@@ -18,10 +18,10 @@ use serde_json::Value;
 use tokio::sync::MutexGuard;
 use tokio::time::Instant;
 
-use super::adapter::{ChatRequest, GenParams, Message};
+use super::adapter::{ChatRequest, GenParams, Message, ToolSpec};
 use super::clock::LocalTime;
 use super::prompt::{self, Ahead, IdleVerdict};
-use super::{tools, Agent, Exchange};
+use super::{tools, Agent, Answered};
 use crate::memory::{Role, StoredTurn};
 use crate::proactivity::{verbatim, Followup, FollowupKind, NewFollowup, Occasion, SpeakUp, When};
 
@@ -71,9 +71,8 @@ impl Agent {
         }
         self.server.wait_ready(&|| {}).await?;
         let request = prompt::due_request(items, self.tools.clock.now(), &*self.tools.clock, self.user_language(items));
-        let cfg = self.config.read().await.clone();
         let about: Vec<&str> = items.iter().map(|f| f.message.as_str()).collect();
-        let prompt = self.prompt_for(&request, Some(&about.join("\n")), false, &cfg).await?;
+        let prompt = self.prompt_for(&request, Some(&about.join("\n")), false).await?;
         let draft: Draft = self.fill_in(prompt.messages, prompt::due_schema()).await?;
         Some(draft.message.trim().to_string()).filter(|m| !m.is_empty()).context("the model wrote nothing")
     }
@@ -93,8 +92,7 @@ impl Agent {
         let verdict = self.unless_needed(async {
             self.server.wait_ready(&|| {}).await?;
             let now = self.tools.clock.now();
-            let cfg = self.config.read().await.clone();
-            let prompt = self.prompt_for(&prompt::idle_request(since, now, self.user_language(&[])), None, true, &cfg).await?;
+            let prompt = self.prompt_for(&prompt::idle_request(since, now, self.user_language(&[])), None, true).await?;
             self.fill_in::<IdleVerdict>(prompt.messages, prompt::idle_schema()).await
         });
         let Some((_turn, verdict)) = verdict.await? else { return Ok(None) };
@@ -111,12 +109,12 @@ impl Agent {
     /// After a reply that used no follow-up tool: if the user mentioned an event ahead of them,
     /// plan to ask how it went. If they turned down such a question, drop it. This is not left
     /// to the tools, because smaller models just answer, or claim to have done it.
-    pub(super) async fn notice(&self, exchange: Exchange, epoch: u64) -> Result<()> {
+    pub(super) async fn notice(&self, exchange: Answered, epoch: u64) -> Result<()> {
         let pending = self.tools.followups.pending().await;
         // Only the agent's own ideas may be dropped here. Losing a reminder over a
         // misunderstanding would be worse than one too many.
         let check_ins: Vec<&Followup> = pending.iter().filter(|f| f.kind == FollowupKind::CheckIn).collect();
-        let Exchange { input, mut messages, language } = exchange;
+        let Answered { input, mut messages, language } = exchange;
         messages.push(Message::new("user", prompt::ahead_request(&check_ins, &*self.tools.clock)));
         let form = self.unless_needed(self.fill_in::<Ahead>(messages, prompt::ahead_schema(&check_ins, &*self.tools.clock, language)));
         let Some((_turn, ahead)) = form.await? else { return Ok(()) };
@@ -173,13 +171,19 @@ impl Agent {
 
     /// One model call answered in the form of `schema`.
     async fn fill_in<T: DeserializeOwned>(&self, messages: Vec<Message>, schema: Value) -> Result<T> {
+        let tools = tools::specs(&self.settings().await.0.internet);
+        self.fill_in_with(messages, tools, schema).await
+    }
+
+    /// The same without the usual prompt and its tools.
+    pub(super) async fn fill_in_with<T: DeserializeOwned>(&self, messages: Vec<Message>, tools: Vec<ToolSpec>, schema: Value) -> Result<T> {
         let (temperature, top_p) = {
             let cfg = self.config.read().await;
             (cfg.temperature, cfg.top_p)
         };
         let req = ChatRequest {
             messages,
-            tools: tools::specs(),
+            tools,
             // Facts, not prose: little variation wanted.
             params: GenParams { temperature: temperature.min(0.3), top_p },
             thinking: false,

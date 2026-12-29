@@ -1,6 +1,6 @@
 # Proactive Agent
 
-Fully local, voice-enabled desktop assistant with persistent memory and proactive follow-ups. No cloud required for the core path.
+Local, voice-enabled desktop assistant with persistent memory and proactive follow-ups. No cloud required for the core path; it uses the internet only for downloads and for what the user turned on.
 
 ## Language
 
@@ -49,6 +49,28 @@ _Avoid_: Setup Wizard, installer
 **Shipped app**:
 The standalone Tauri binary and the services/sidecars it runs for end users. It must not require Deno or a Rust toolchain on the user’s machine.
 _Avoid_: development build, deno task
+
+### Internet
+
+**Internet access**:
+Reading links and searching the web, each with its own switch, both off until the user turns them on. Not required for anything else to work.
+_Avoid_: online mode, browsing, cloud
+
+**Read links**:
+The user sends a link and the app fetches that page itself. Only links the user sent, or that a web search returned, are opened.
+_Avoid_: crawling, scraping, browsing
+
+**Web search**:
+The model writes search words and the app sends them to the **search service** the user chose (Wikipedia, their own SearXNG server, or Tavily).
+_Avoid_: "googling", a built-in default that sends words anywhere without the user's choice
+
+**Web step**:
+One page opened or one search made for a reply, with its outcome. Shown in the chat and stored with the turn. The text of the page is not stored.
+_Avoid_: citation (it says what was opened, not what supports which sentence), log entry
+
+**Exposed conversation**:
+A conversation whose prompt contains text from the internet, directly or through an earlier answer. The agent then acts only on what the user's own message asks for.
+_Avoid_: tainted, infected, unsafe mode
 
 ### Voice
 

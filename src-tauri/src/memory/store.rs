@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{schema, text, EmbedError, EmbedKind, EmbedderProfile, EmbeddingService};
+use crate::web::WebStep;
 
 /// Who said a turn. Never drop this: unlabeled memories made the model swap roles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -285,6 +286,28 @@ impl MemoryStore {
             let mut stmt = db.prepare("SELECT substr(key, 9) FROM meta WHERE key LIKE 'stopped:%'")?;
             let ids = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
             Ok(ids)
+        })
+    }
+}
+
+/// What was looked up on the internet for a reply. Kept in `meta` as well.
+impl MemoryStore {
+    pub fn set_web_steps(&self, turn_id: &str, steps: &[WebStep]) -> Result<()> {
+        let json = serde_json::to_string(steps)?;
+        self.with_db(|db| {
+            db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('web:' || ?1, ?2)", [turn_id, &json])?;
+            Ok(())
+        })
+    }
+
+    /// By turn id.
+    pub fn web_steps(&self) -> Result<std::collections::HashMap<String, Vec<WebStep>>> {
+        self.with_db(|db| {
+            let mut stmt = db.prepare("SELECT substr(key, 5), value FROM meta WHERE key LIKE 'web:%'")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            // An entry that cannot be read must not take the history with it, but the turn
+            // still counts as one that saw the internet.
+            Ok(rows.map(|r| r.map(|(id, json)| (id, serde_json::from_str(&json).unwrap_or_default()))).collect::<rusqlite::Result<_>>()?)
         })
     }
 }

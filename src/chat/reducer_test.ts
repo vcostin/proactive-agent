@@ -47,7 +47,7 @@ Deno.test('deltas and phase build the live reply; idle does not end it', () => {
     { type: 'phase', phase: 'writing' },
     { type: 'phase', phase: 'idle' },
   ], ready);
-  assertEquals(state.reply, { phase: 'writing', reasoning: 'hm ', content: 'Hello', stopping: false });
+  assertEquals(state.reply, { phase: 'writing', reasoning: 'hm ', content: 'Hello', web: [], stopping: false });
 });
 
 Deno.test('deltas outside a reply are ignored', () => {
@@ -134,4 +134,15 @@ Deno.test('rows: history and failures by time, then sending, then queued', () =>
   const { settled, queued } = chatItems(state);
   assertEquals(settled.map(name), ['old', 'failed', 'ping', 'sending']);
   assertEquals(queued.map(name), ['queued']);
+});
+
+Deno.test('web steps replace the previous list, only while a reply is in progress', () => {
+  const reading: ChatAction = { type: 'web', steps: [{ kind: 'page', target: 'https://a.example', status: 'running' }] };
+  assertEquals(run([reading], ready), ready);
+
+  const state = run([
+    enqueue('a', 'q'), { type: 'start', key: 'a' }, reading,
+    { type: 'web', steps: [{ kind: 'page', target: 'https://a.example', status: 'done', title: 'A' }] },
+  ], ready);
+  assertEquals(state.reply?.web.map(s => s.status), ['done']);
 });

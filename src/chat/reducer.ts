@@ -1,5 +1,5 @@
 /** Chat state. Pure: no IPC, clocks or ids of its own. */
-import type { ChatDelta, ChatPhase, ChatTurn } from '../types.ts';
+import type { ChatDelta, ChatPhase, ChatTurn, WebStep } from '../types.ts';
 
 export type Source = 'typed' | 'voice';
 
@@ -18,6 +18,7 @@ export interface LiveReply {
   phase: ChatPhase;
   reasoning: string;
   content: string;
+  web: WebStep[];
   stopping: boolean;
 }
 
@@ -50,6 +51,7 @@ export type ChatAction =
   | { type: 'start'; key: string }
   | { type: 'delta'; delta: ChatDelta }
   | { type: 'phase'; phase: ChatPhase }
+  | { type: 'web'; steps: WebStep[] }
   | { type: 'stopping' }
   /** `history` is the backend's view after the reply, if it could be read. */
   | { type: 'replied'; key: string; turn: ChatTurn; history?: ChatTurn[]; older?: boolean }
@@ -119,7 +121,7 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
       return {
         ...state,
         outbox: state.outbox.map(m => m.key === action.key ? { ...m, status: 'sending' } : m),
-        reply: { phase: 'thinking', reasoning: '', content: '', stopping: false },
+        reply: { phase: 'thinking', reasoning: '', content: '', web: [], stopping: false },
       };
     }
 
@@ -133,6 +135,9 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
       // 'idle' is ignored: the reply ends when send_message settles.
       if (!state.reply || action.phase === 'idle') return state;
       return { ...state, reply: { ...state.reply, phase: action.phase } };
+
+    case 'web':
+      return state.reply ? { ...state, reply: { ...state.reply, web: action.steps } } : state;
 
     case 'stopping':
       return state.reply ? { ...state, reply: { ...state.reply, stopping: true } } : state;

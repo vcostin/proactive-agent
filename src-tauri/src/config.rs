@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::io::Write;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,6 +50,9 @@ pub struct AppConfig {
     #[serde(default)]
     pub proactivity: ProactivityConfig,
 
+    #[serde(default)]
+    pub internet: InternetConfig,
+
     /// The saved settings could not be read at this start.
     #[serde(skip)]
     pub settings_unreadable: bool,
@@ -79,6 +83,54 @@ impl Default for ProactivityConfig {
             quiet_end: "08:00".into(),
             desktop_notifications: true,
             keep_running_in_background: true,
+        }
+    }
+}
+
+/// What the agent may do on the internet. Everything is off until the user turns it on.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InternetConfig {
+    /// Open links the user sends.
+    pub read_links: bool,
+    /// Search the web, and open what was found.
+    pub search: bool,
+    pub search_service: SearchService,
+    /// Address of the user's own SearXNG server.
+    pub searxng_url: String,
+    pub tavily_key: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchService {
+    /// Needs no account and no set-up, but is an encyclopedia.
+    #[default]
+    Wikipedia,
+    Searxng,
+    Tavily,
+}
+
+impl InternetConfig {
+    /// Whether searching can work at all. The error is for the user.
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.search {
+            return Ok(());
+        }
+        match self.search_service {
+            SearchService::Wikipedia => Ok(()),
+            SearchService::Searxng => {
+                let url = url::Url::parse(self.searxng_url.trim()).ok();
+                match url.is_some_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host()) {
+                    true => Ok(()),
+                    false => Err("Enter the address of your SearXNG server, such as http://localhost:8888.".into()),
+                }
+            }
+            SearchService::Tavily if self.tavily_key.trim().is_empty() => Err("Enter your Tavily key.".into()),
+            SearchService::Tavily if !self.tavily_key.trim().bytes().all(|b| b.is_ascii_graphic()) => {
+                Err("This is not a Tavily key.".into())
+            }
+            SearchService::Tavily => Ok(()),
         }
     }
 }
@@ -146,6 +198,7 @@ impl AppConfig {
             thinking: false,
             gpu_layers: None,
             proactivity: ProactivityConfig::default(),
+            internet: InternetConfig::default(),
             settings_unreadable: false,
         }
     }
@@ -190,7 +243,18 @@ impl AppConfig {
         if let Some(parent) = config_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(config_path, serde_json::to_string_pretty(self)?)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        // It can hold the key of a search service.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            options.mode(0o600);
+            if config_path.exists() {
+                std::fs::set_permissions(config_path, std::fs::Permissions::from_mode(0o600))?;
+            }
+        }
+        options.open(config_path)?.write_all(serde_json::to_string_pretty(self)?.as_bytes())?;
         Ok(())
     }
 
@@ -296,6 +360,27 @@ mod tests {
 
         let loaded = AppConfig::load(&path, PathBuf::from("/tmp/pa-data"));
         assert_eq!(loaded.tts_voice_id, "en_US-joe-medium");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_internet_is_off_until_turned_on_and_settings_are_private() {
+        let path = temp_config_path("internet");
+        std::fs::write(&path, r#"{"proactivity": {}, "temperature": 0.3}"#).unwrap();
+        let mut cfg = AppConfig::load(&path, PathBuf::from("/tmp/pa-data"));
+        assert_eq!(cfg.internet, InternetConfig::default());
+        assert!(!cfg.internet.read_links && !cfg.internet.search);
+        cfg.internet = InternetConfig { search: true, search_service: SearchService::Tavily, ..Default::default() };
+        assert!(cfg.internet.validate().is_err());
+        cfg.internet.tavily_key = "tvly-1".into();
+        assert!(cfg.internet.validate().is_ok());
+        cfg.save(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        assert_eq!(AppConfig::load(&path, PathBuf::from("/tmp/pa-data")).internet, cfg.internet);
         let _ = std::fs::remove_file(&path);
     }
 

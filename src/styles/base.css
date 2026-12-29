@@ -86,7 +86,7 @@ button.danger-fill:hover:not(:disabled) { background: var(--error); filter: brig
 button.quiet { border-color: transparent; background: transparent; color: var(--text-muted); }
 button.quiet[aria-pressed='true'] { color: var(--text); background: var(--accent-dim); border-color: transparent; }
 
-input:not([type='checkbox'], [type='range']), select, textarea {
+input:not([type='checkbox'], [type='radio'], [type='range']), select, textarea {
   min-height: 2.25rem;
   min-width: 0;
   padding: 0.35rem 0.6rem;
@@ -95,7 +95,7 @@ input:not([type='checkbox'], [type='range']), select, textarea {
   border-radius: var(--radius);
 }
 ::placeholder { color: var(--text-muted); opacity: 1; }
-input[type='checkbox'] { width: 1.1rem; height: 1.1rem; flex: none; accent-color: var(--accent); }
+input[type='checkbox'], input[type='radio'] { width: 1.1rem; height: 1.1rem; flex: none; accent-color: var(--accent); }
 input[type='range'] { accent-color: var(--accent); min-width: 0; }
 
 :focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }

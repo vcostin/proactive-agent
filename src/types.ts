@@ -83,6 +83,22 @@ export interface ChatTurn {
   content: string;
   created_at: string;
   stopped?: boolean;
+  /** Absent when nothing was looked up. */
+  web?: WebStep[];
+}
+
+/** Something the assistant did on the internet for a reply. */
+export interface WebStep {
+  kind: 'page' | 'search';
+  /** The address of the page, or the search words. */
+  target: string;
+  /** partial: only the title and description of the page could be read. */
+  status: 'running' | 'done' | 'partial' | 'failed';
+  title?: string;
+  /** What a search found; may be empty. */
+  results?: { title: string; url: string }[];
+  /** Why it failed, worded for the user, a full sentence. */
+  error?: string;
 }
 
 export type ChatPhase = 'waiting_for_model' | 'thinking' | 'writing' | 'idle';
@@ -124,6 +140,14 @@ export interface ProactivityConfig {
   quiet_end: string;
   desktop_notifications: boolean;
   keep_running_in_background: boolean;
+}
+
+export interface InternetConfig {
+  read_links: boolean;
+  search: boolean;
+  search_service: 'wikipedia' | 'searxng' | 'tavily';
+  searxng_url: string;
+  tavily_key: string;
 }
 
 // ── Debug / monitor types ─────────────────────────────────────────────────────

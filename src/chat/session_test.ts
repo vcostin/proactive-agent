@@ -235,3 +235,19 @@ Deno.test('older messages can be shown on request', async () => {
   assertEquals(view(), ['t0', false]);
   session.stop();
 });
+
+Deno.test('web steps show during the reply and stay on the finished turn', async () => {
+  const fake = backend();
+  const session = await started(true);
+  session.send('what is this? https://a.example');
+  await settle();
+  const step = { kind: 'page' as const, target: 'https://a.example', status: 'done' as const, title: 'A title' };
+  fake.emit('chat_web', [step]);
+  assertEquals(session.getState().reply?.web, [step]);
+
+  fake.pending[0].reply('A summary.', { web: [step] });
+  await settle();
+  assertEquals(session.getState().turns.at(-1)?.web, [step]);
+  assertEquals(fake.called('speak_text').map(c => c.args?.text), ['A summary.']);
+  session.stop();
+});

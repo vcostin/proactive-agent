@@ -51,6 +51,18 @@
   margin-top: 0.35rem; padding-left: 0.75rem; border-left: 3px solid var(--border);
 }
 
+.web-steps {
+  list-style: none; margin-bottom: 0.5rem; font-size: 0.85rem; color: var(--text-muted);
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.35rem;
+}
+.web-steps li { min-width: 0; overflow-wrap: anywhere; }
+.web-steps li.failed, .web-steps li.partial { padding-left: 0.6rem; border-left: 3px solid var(--warning); }
+.web-steps li.failed .web-what { color: var(--warning); font-weight: 600; }
+.web-line { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 0.4rem; }
+.web-cut { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.web-steps summary { cursor: pointer; }
+.web-results { padding-left: 1.4rem; margin-top: 0.25rem; }
+
 .markdown > * + * { margin-top: 0.55rem; }
 .markdown h1, .markdown h2, .markdown h3, .markdown h4 { font-size: 1.05rem; line-height: 1.35; }
 .markdown h1 { font-size: 1.2rem; }

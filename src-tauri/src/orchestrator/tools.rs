@@ -11,12 +11,65 @@ use serde_json::{json, Map, Value};
 use super::adapter::{FunctionCall, ToolSpec};
 use super::clock::{Clock, LocalTime};
 use super::prompt::{followup_line, long_time, short_id, span};
+use crate::config::InternetConfig;
 use crate::memory::MemoryStore;
 use crate::proactivity::{Followup, FollowupBook, FollowupKind, NewFollowup, When};
 
 const LOCAL_FORMAT: &str = "%Y-%m-%dT%H:%M";
 
-pub fn specs() -> Vec<ToolSpec> {
+pub fn specs(internet: &InternetConfig) -> Vec<ToolSpec> {
+    let mut specs = own_specs();
+    if internet.read_links || internet.search {
+        specs.push(ToolSpec {
+            name: READ_PAGE,
+            description: "Open a web page and read its text.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "url": {
+                        "type": "string",
+                        "description": match (internet.read_links, internet.search) {
+                            (true, true) => "The address, copied exactly from the user's message or from the results of web_search.",
+                            (true, false) => "The address, copied exactly from the user's message.",
+                            (false, _) => "The address, copied exactly from the results of web_search.",
+                        }
+                    },
+                    "about": {
+                        "type": "string",
+                        "description": "What to look for: a few words in the language of the page, with synonyms, such as \"railway, rail, train\". Leave out if the user wants the whole page."
+                    },
+                    "part": {
+                        "type": "integer",
+                        "description": "Only to read a long page in order. The first is 1."
+                    }
+                },
+                "required": ["url"]
+            }),
+        });
+    }
+    if internet.search {
+        specs.push(ToolSpec {
+            name: WEB_SEARCH,
+            description: "Search the web.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "A few search words. Nothing personal about the user."
+                    }
+                },
+                "required": ["query"]
+            }),
+        });
+    }
+    specs
+}
+
+pub const READ_PAGE: &str = "read_page";
+pub const WEB_SEARCH: &str = "web_search";
+
+fn own_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "schedule_followup",
@@ -93,6 +146,11 @@ pub struct ToolResult {
 }
 
 impl ToolResult {
+    /// Something went wrong or was refused. The model reads why.
+    pub fn error(e: impl std::fmt::Display) -> Self {
+        Self { text: format!("Error: {e}"), confirmation: None }
+    }
+
     fn done(text: impl Into<String>, confirmation: impl Into<String>) -> Self {
         Self { text: text.into(), confirmation: Some(confirmation.into()) }
     }
@@ -116,11 +174,11 @@ impl Tools {
                 "remember_fact" => self.remember(&args).await,
                 other => Err(format!(
                     "there is no tool named {other:?}. Available: {}.",
-                    specs().iter().map(|s| s.name).collect::<Vec<_>>().join(", ")
+                    own_specs().iter().map(|s| s.name).collect::<Vec<_>>().join(", ")
                 )),
             },
         };
-        result.unwrap_or_else(|e| ToolResult { text: format!("Error: {e}"), confirmation: None })
+        result.unwrap_or_else(ToolResult::error)
     }
 
     async fn schedule(&self, args: &Map<String, Value>) -> Result<ToolResult, String> {
@@ -222,7 +280,7 @@ impl Tools {
     }
 }
 
-fn parse_args(raw: &str) -> Result<Map<String, Value>, String> {
+pub fn parse_args(raw: &str) -> Result<Map<String, Value>, String> {
     let raw = raw.trim();
     if raw.is_empty() {
         return Ok(Map::new());
@@ -237,7 +295,7 @@ fn parse_args(raw: &str) -> Result<Map<String, Value>, String> {
 }
 
 /// First field present under one of `names`, ignoring null and blank values.
-fn field<'a>(args: &'a Map<String, Value>, names: &[&str]) -> Option<&'a Value> {
+pub fn field<'a>(args: &'a Map<String, Value>, names: &[&str]) -> Option<&'a Value> {
     names.iter().filter_map(|n| args.get(*n)).find(|v| match v {
         Value::Null => false,
         Value::String(s) => !matches!(s.trim().to_lowercase().as_str(), "" | "null" | "none"),
@@ -245,7 +303,7 @@ fn field<'a>(args: &'a Map<String, Value>, names: &[&str]) -> Option<&'a Value> 
     })
 }
 
-fn text(args: &Map<String, Value>, names: &[&str]) -> Option<String> {
+pub fn text(args: &Map<String, Value>, names: &[&str]) -> Option<String> {
     field(args, names).and_then(|v| match v {
         Value::String(s) => Some(s.trim().to_string()),
         Value::Number(n) => Some(n.to_string()),
