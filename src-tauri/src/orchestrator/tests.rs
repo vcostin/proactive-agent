@@ -1185,6 +1185,25 @@ async fn a_page_cannot_forge_the_marks_of_the_chat_template() {
     assert_eq!(result.matches("--- end of the page ---").count(), 1);
 }
 
+#[tokio::test]
+async fn the_latest_is_not_looked_for_in_an_old_year() {
+    let s = online("The bridge is closed.");
+    let search = |words: &str| Step::Call("web_search", json!({ "query": words }));
+    s.model.then([search("bridge news 2025"), search("bridge news 2026"), Step::Say("Closed.")]);
+    let turn = s.send("Any news about the bridge?").await.unwrap();
+    assert_eq!((s.visits(), turn.web.len()), (vec!["bridge news 2026".to_string()], 1));
+    let results = tool_results(&s.model.last_request());
+    assert!(results[0].contains("not searched yet") && results[0].contains("December 2026"), "{}", results[0]);
+    // Asked once. If it insists, it may have a reason, such as "last year".
+    s.model.then([search("bridge news 2025"), search("bridge news 2025"), Step::Say("Open.")]);
+    s.send("And last year?").await.unwrap();
+    assert_eq!(s.visits().last().unwrap(), "bridge news 2025");
+    // The user's own year goes straight through.
+    s.model.then([search("bridge 2019"), Step::Say("Open.")]);
+    s.send("Was it open in 2019?").await.unwrap();
+    assert_eq!(s.visits().len(), 3);
+}
+
 /// What a server says about a failure is a stranger's text as well.
 #[tokio::test]
 async fn a_failure_cannot_make_the_agent_act_either() {

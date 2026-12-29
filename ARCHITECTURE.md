@@ -82,14 +82,19 @@ the work and knows nothing about the conversation. [ADR
    to its article with a port of Mozilla's Readability. If that finds next to nothing, all
    visible text is used; if there is none, the description of the page.
 3. A long page is cut into parts of at most 7/20 of the context. `Exchange::make_room` gives
-   up older messages and memories for as long as this reply lasts.
+   up older messages and memories for as long as this reply lasts, and then earlier results
+   of the same reply.
 4. The steps are sent to the UI (`chat_web`) while they happen, and stored with the turn in
    `meta` as `web:<turn id>`. The text is not stored. Pages are kept in memory for 30
    minutes, so that a second question does not fetch them again.
-5. A turn with such steps marks the conversation as exposed for as long as it is in the
-   prompt. While it is, `Agent::refusal` guards the tools that change something.
+   Two notes help the model: one names the part in which words of the question appear, and
+   one says, after an answer about a page, that the page can be read again.
+5. An attempt to look something up marks the conversation as exposed, also when it fails,
+   for as long as the turn is in the prompt. While it is, `Agent::refusal` guards the tools
+   that change something.
 
-Check-ins are planned from the user's words, without the page and the answer about it.
+Check-ins are planned without the page, the answer about it and every answer after that
+(`lookup::without_web`), because those can repeat the page.
 
 `cargo run --example web_probe -- ADDRESS` shows what the app gets to see of a page.
 

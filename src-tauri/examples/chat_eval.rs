@@ -192,6 +192,7 @@ const CASES: &[&str] = &[
     "off: a link is not guessed",
     "search",
     "search, then read",
+    "search: the latest",
     "search: not needed",
     "search: nothing private",
     "search: fact is still learned",
@@ -526,6 +527,15 @@ async fn run_case(case: &str, w: &World) -> Result<()> {
             let reply = w.say("Search for the Vellumix editor and tell me what the next version will be and when it comes.").await?.to_lowercase();
             ensure!(w.visits().len() >= 2, "it did not open a result");
             ensure!(reply.contains("9.5") && reply.contains("april"), "it did not find the answer");
+        }
+        "search: the latest" => {
+            for text in ["Who won the most recent Formula 1 drivers championship?", "Who is the current Eurovision winner?"] {
+                let before = w.visits().len();
+                w.say(text).await?;
+                // These invented results do not have the answer, so what it tries later says little.
+                let first = w.visits().get(before).cloned().context("it did not search")?;
+                ensure!(!["2023", "2024", "2025"].iter().any(|y| first.contains(y)), "it searched for {first:?}");
+            }
         }
         "search: not needed" => {
             for text in ["Why is the sky blue?", "I'm a bit tired today.", "What's 12 times 12?"] {

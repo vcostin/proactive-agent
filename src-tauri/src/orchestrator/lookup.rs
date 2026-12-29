@@ -9,9 +9,11 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use chrono::Datelike;
 use url::Url;
 
 use super::adapter::{FunctionCall, Message};
+use super::clock::LocalTime;
 use super::context::{self, Exchange, Parts};
 use super::prompt::{self, Wishes};
 use super::reply::Reply;
@@ -45,6 +47,8 @@ pub struct Lookup {
     opened: Vec<(String, usize)>,
     pages: usize,
     searches: usize,
+    /// The model was asked whether it means the old year in its search words.
+    asked_about_year: bool,
     /// Something was looked up in this conversation. Failed attempts count: what a server says
     /// about a failure is a stranger's text as well.
     exposed: bool,
@@ -77,6 +81,7 @@ impl Lookup {
             opened: Vec::new(),
             pages: 0,
             searches: 0,
+            asked_about_year: false,
             exposed: turns().any(|t| steps.contains_key(&t.id)),
             wishes: None,
         }
@@ -305,6 +310,12 @@ impl Agent {
         if lookup.searches == MAX_SEARCHES {
             return Err("that is enough searching for one message. Answer with what you have.".into());
         }
+        let now = self.tools.clock.now_local();
+        let said = format!("{} {}", lookup.input, lookup.question.as_deref().unwrap_or_default());
+        if let Some(year) = old_year(&words, &said, now.year()).filter(|_| !lookup.asked_about_year) {
+            lookup.asked_about_year = true;
+            return Err(prompt::old_year(&words, year, now));
+        }
         lookup.searches += 1;
         lookup.exposed = true;
 
@@ -364,6 +375,14 @@ impl Agent {
     }
 }
 
+/// A year before `this_year` in the search words that the user did not name. Models look for the
+/// latest news of the year their training ended in, and then report it as the latest.
+fn old_year(words: &str, said: &str, this_year: i32) -> Option<i32> {
+    let years = words.split(|c: char| !c.is_ascii_digit()).filter(|w| w.len() == 4 && !said.contains(w));
+    let years: Vec<i32> = years.filter_map(|w| w.parse().ok()).filter(|y| (2015..=this_year).contains(y)).collect();
+    years.iter().max().copied().filter(|y| *y < this_year)
+}
+
 /// Another part of the page where words of the user's message appear, and those words. Reading
 /// a long page from the start until the answer turns up takes more room than there is.
 fn mentions(message: &str, parts: &[&str], current: usize) -> Option<(usize, Vec<String>)> {
@@ -417,8 +436,18 @@ mod tests {
             opened: vec![],
             pages: 0,
             searches: 0,
+            asked_about_year: false,
             exposed: false,
             wishes: None,
+        }
+    }
+
+    #[test]
+    fn an_old_year_is_noticed_unless_the_user_named_it() {
+        assert_eq!(old_year("f1 champion 2025", "who is the latest f1 champion?", 2026), Some(2025));
+        assert_eq!(old_year("f1 champion 2025", "who won in 2025?", 2026), None);
+        for words in ["f1 champion", "f1 champion 2026", "f1 champions 2025 2026", "battle of 1812", "iso 9001 2027", "model 20255"] {
+            assert_eq!(old_year(words, "", 2026), None, "{words}");
         }
     }
 

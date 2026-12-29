@@ -189,6 +189,18 @@ pub fn search_result(words: &str, hits: &[Hit]) -> String {
     )
 }
 
+/// The answer to a search for a past year that the user did not name.
+pub fn old_year(words: &str, year: i32, now: DateTime<FixedOffset>) -> String {
+    format!(
+        "not searched yet. Your words \"{}\" name {year}, but today is {}, and the user did not name \
+         that year. If they want the latest, search now with {} or without a year. If they do mean \
+         {year}, send the same search again.",
+        from_web(words),
+        now.format("%A %-d %B %Y"),
+        now.format("%Y")
+    )
+}
+
 pub fn search_failed(words: &str, reason: &str) -> String {
     let (words, reason) = (from_web(words), from_web(reason));
     format!(
