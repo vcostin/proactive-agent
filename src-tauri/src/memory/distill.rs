@@ -13,9 +13,9 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::store::{
-    cosine, facts, from_blob, insert_fact, revision, row_to_turn, update_fact, write_vector, Position,
+    cosine, facts, forgotten_since, from_blob, insert_fact, revision, row_to_turn, update_fact, write_vector, Position,
 };
-use super::{text, EmbedKind, Fact, MemoryStore, Role};
+use super::{text, EmbedKind, Fact, MemoryStore, Noted, Role};
 use crate::orchestrator::adapter::{ChatRequest, GenParams, Message, ModelAdapter};
 
 /// Tells whether a chat reply is being generated, which always goes first.
@@ -240,10 +240,7 @@ impl MemoryStore {
             if to == from {
                 return Ok(None);
             }
-            let forgotten = db
-                .prepare("SELECT text, through_seq FROM forgotten")?
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<rusqlite::Result<_>>()?;
+            let forgotten = forgotten_since(db, from.seq)?;
             let people = facts(db)?
                 .into_iter()
                 .filter(|(_, f)| f.category == PEOPLE)
@@ -535,7 +532,7 @@ fn reconcile_schema(known: usize) -> Value {
 
 /// One schema-constrained model call. `None` when a chat reply needed the model: dropping
 /// the call stops generation on the server.
-async fn ask<T: serde::de::DeserializeOwned>(
+pub(super) async fn ask<T: serde::de::DeserializeOwned>(
     model: &dyn ModelAdapter,
     busy: &ChatBusy,
     system: &str,
@@ -578,7 +575,7 @@ pub(crate) fn closing_question(message: &str) -> Option<String> {
 
 /// The days around `today`, so that "next Tuesday" is looked up and not calculated: small
 /// models get date arithmetic wrong.
-fn calendar(today: NaiveDate) -> String {
+pub(super) fn calendar(today: NaiveDate) -> String {
     let date = |n: i64| (today + TimeDelta::days(n)).format("%A %-d %B %Y").to_string();
     let later: Vec<_> = (3..=14).map(date).collect();
     format!(
@@ -594,7 +591,7 @@ fn calendar(today: NaiveDate) -> String {
 
 /// Models sometimes keep "last week" in spite of the instructions. Saying when it was said
 /// keeps such a fact true for as long as it is remembered.
-fn anchor_relative_time(fact: &str, said: DateTime<Utc>) -> String {
+pub(super) fn anchor_relative_time(fact: &str, said: DateTime<Utc>) -> String {
     const RELATIVE: [&str; 12] = [
         "today", "tonight", "tomorrow", "yesterday", "recently", "last week", "next week", "this week", "last month",
         "next month", "last year", "next year",
@@ -606,11 +603,11 @@ fn anchor_relative_time(fact: &str, said: DateTime<Utc>) -> String {
     format!("{} (said on {}).", fact.trim_end_matches('.'), local_date(said).format("%-d %B %Y"))
 }
 
-fn local_date(at: DateTime<Utc>) -> NaiveDate {
+pub(super) fn local_date(at: DateTime<Utc>) -> NaiveDate {
     at.with_timezone(&Local).date_naive()
 }
 
-fn day(at: DateTime<Utc>) -> String {
+pub(super) fn day(at: DateTime<Utc>) -> String {
     local_date(at).format("%-d %B %Y").to_string()
 }
 
@@ -631,12 +628,15 @@ impl Default for MemoryPacing {
     }
 }
 
-/// Keep memory in order while the app runs: compute missing vectors, and distill turns once
-/// the user has paused. Never returns; everything is retried and nothing is fatal.
+/// Keep memory in order while the app runs: compute missing vectors, distill turns once the
+/// user has paused, and write notes about discussions that are over. Never returns; everything
+/// is retried and nothing is fatal.
 pub async fn run_memory_loop(store: MemoryStore, model: Arc<dyn ModelAdapter>, busy: ChatBusy, pacing: MemoryPacing) {
     let mut embed_at = Instant::now();
     let mut distill_at = Instant::now();
+    let mut note_at = Instant::now();
     let mut last_error = String::new();
+    let mut last_note_error = String::new();
     loop {
         tokio::time::sleep(pacing.tick).await;
         if !busy() && Instant::now() >= embed_at {
@@ -654,6 +654,20 @@ pub async fn run_memory_loop(store: MemoryStore, model: Arc<dyn ModelAdapter>, b
                     if e != last_error {
                         eprintln!("[MEMORY] distillation will be retried: {e}");
                         last_error = e;
+                    }
+                }
+            }
+        }
+        while !busy() && Instant::now() >= note_at && store.is_quiet(pacing.pause) {
+            match store.note_next(model.as_ref(), &busy, Utc::now()).await {
+                Ok(Noted::Handled { .. }) => last_note_error.clear(),
+                Ok(_) => break,
+                Err(e) => {
+                    note_at = Instant::now() + pacing.retry;
+                    let e = format!("{e:#}");
+                    if e != last_note_error {
+                        eprintln!("[MEMORY] writing a note will be retried: {e}");
+                        last_note_error = e;
                     }
                 }
             }

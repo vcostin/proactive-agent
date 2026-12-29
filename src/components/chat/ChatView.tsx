@@ -15,7 +15,7 @@ interface Props {
 }
 
 export function ChatView({ chat, voice, modelState, onRestartModel }: Props) {
-  const { state, session, speakReplies, toggleSpeakReplies } = chat;
+  const { state, session, speakReplies, toggleSpeakReplies, speechError, dismissSpeechError } = chat;
   const [draft, setDraft] = useState('');
   const [restartError, setRestartError] = useState<string | null>(null);
   const input = useRef<HTMLTextAreaElement>(null);
@@ -76,6 +76,12 @@ export function ChatView({ chat, voice, modelState, onRestartModel }: Props) {
         <div className="banner warning" role="alert">
           <span>Voice input failed: {voice.error}</span>
           <button type="button" onClick={voice.dismiss}>Dismiss</button>
+        </div>
+      )}
+      {speechError && (
+        <div className="banner warning" role="alert">
+          <span>Could not read aloud: {speechError}</span>
+          <button type="button" onClick={dismissSpeechError}>Dismiss</button>
         </div>
       )}
 

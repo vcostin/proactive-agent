@@ -27,7 +27,8 @@ export function MemorySection() {
       )}
       {data && data.length > 0 && (
         <p className="muted small">
-          Forgetting a fact does not delete the message it came from. To delete messages too, erase the whole chat.
+          Forgetting a fact does not delete the message it came from, nor a note below that mentions it. You can
+          delete notes one by one. To delete messages too, erase the whole chat.
         </p>
       )}
       {data && data.length === 0 && <p className="muted">Nothing yet. Facts appear here as we talk.</p>}

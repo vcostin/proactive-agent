@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 
 use super::clock::{Clock, LocalTime};
 use crate::config::InternetConfig;
-use crate::memory::{Fact, Role, StoredTurn};
+use crate::memory::{Fact, Note, Role, StoredTurn};
 use crate::proactivity::{Followup, FollowupKind};
 use crate::web::{Hit, Page};
 
@@ -440,6 +440,25 @@ pub fn recalled_line(t: &StoredTurn, clock: &dyn Clock) -> String {
     format!("- {}, {who}: {}", day(clock.local(t.created_at)), cut.replace('\n', " "))
 }
 
+/// Notes speak of "the agent". Read back like that, the model takes it for somebody else.
+pub fn note_line(n: &Note, clock: &dyn Clock) -> String {
+    static AGENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b([Tt])he agent('s| was| is| has)?\b").expect("static regex"));
+    let open = n.open.as_ref().map(|o| format!(" Still open then: {o}.")).unwrap_or_default();
+    let text = format!("{}: {}{open}", n.topic, n.summary);
+    let text = AGENT.replace_all(&text, |c: &Captures| {
+        let you = if &c[1] == "T" { "You" } else { "you" };
+        let rest = match c.get(2).map(|m| m.as_str()) {
+            Some("'s") => "r",
+            Some(" was") => " were",
+            Some(" is") => " are",
+            Some(" has") => " have",
+            _ => "",
+        };
+        format!("{you}{rest}")
+    });
+    format!("- {}, {text}", day(clock.local(n.started_at)))
+}
+
 /// Ids are shortened because small models garble UUIDs. `cancel_followup` accepts prefixes.
 pub fn short_id(id: &str) -> &str {
     id.get(..8).unwrap_or(id)
@@ -455,10 +474,11 @@ pub fn followup_line(f: &Followup, clock: &dyn Clock) -> String {
 
 /// The changing part of the prompt. It goes into the last message, so that everything
 /// before it stays identical between turns and llama.cpp can reuse its prompt cache.
-pub fn context_block(now: &str, facts: &[String], recalled: &[String], followups: &[String], pages: &[String]) -> String {
+pub fn context_block(now: &str, facts: &[String], notes: &[String], recalled: &[String], followups: &[String], pages: &[String]) -> String {
     let mut out = format!("<context>\n{now}");
     for (title, lines) in [
         ("What you know about the user:", facts),
+        ("What you talked about before, in short. Come back to it only if the user does:", notes),
         ("From earlier conversations:", recalled),
         ("Your pending follow-ups:", followups),
         ("Pages you read earlier in this conversation. You no longer see their text; read_page opens them again:", pages),

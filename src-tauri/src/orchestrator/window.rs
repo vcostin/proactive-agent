@@ -9,10 +9,10 @@
 use anyhow::Result;
 
 use super::adapter::{ChatRequest, ToolSpec};
-use super::context::{self, Limits, Parts, PER_MESSAGE};
+use super::context::{self, Limits, PER_MESSAGE};
 use super::server::ModelServer;
 use super::{lock, prompt, tools, Agent, MAX_REPLY_TOKENS};
-use crate::memory::{Recall, Role, StoredTurn};
+use crate::memory::{Role, StoredTurn};
 
 /// One part in this many of the context is left to facts, past messages, follow-ups and notes,
 /// so that a long conversation does not push them out.
@@ -98,19 +98,9 @@ impl Agent {
             if !stretch.moved || stretch.turns.is_empty() {
                 return Ok(());
             }
-            let parts = Parts {
-                system,
-                tools: tools.clone(),
-                history: stretch.turns,
-                recall: Recall::default(),
-                other_facts: Vec::new(),
-                followups: Vec::new(),
-                pages: Vec::new(),
-                input: "…".into(),
-            };
-            let prompt = context::fit(parts, limits, &*self.server, &*self.tools.clock).await?;
+            *lock(&self.window_start) = stretch.turns.first().map(|t| t.id.clone());
+            let prompt = self.prompt_for("…", None, true).await?;
             self.check_epoch(epoch)?;
-            *lock(&self.window_start) = prompt.oldest_turn;
             let request = ChatRequest {
                 messages: prompt.messages,
                 tools,

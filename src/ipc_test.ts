@@ -7,18 +7,20 @@ Deno.test('commands use the contract names and argument shapes', async () => {
   await api.sendMessage('hi');
   await api.getHistory(50);
   await api.forgetFact('m1');
+  await api.forgetNote('n1');
   await api.cancelFollowup('f1');
   await api.quitApp();
   await api.setGenSettings({ temperature: 1, top_p: 1, context_window_tokens: 4096, thinking: true, gpu_layers: null });
 
-  assertEquals(fake.calls.slice(0, 5), [
+  assertEquals(fake.calls.slice(0, 6), [
     { command: 'send_message', args: { message: 'hi' } },
     { command: 'get_history', args: { limit: 50 } },
     { command: 'forget_fact', args: { id: 'm1' } },
+    { command: 'forget_note', args: { id: 'n1' } },
     { command: 'cancel_followup', args: { id: 'f1' } },
     { command: 'quit_app', args: undefined },
   ]);
-  assertEquals(Object.keys(fake.calls[5].args!), ['settings']);
+  assertEquals(Object.keys(fake.calls[6].args!), ['settings']);
 });
 
 Deno.test('a closed subscription hears nothing, even if closed before attaching', async () => {

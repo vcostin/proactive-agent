@@ -1,8 +1,10 @@
-//! Persistent memory: conversation turns and long-term facts in one SQLite file.
+//! Persistent memory: conversation turns, long-term facts and notes about discussions in one
+//! SQLite file.
 //!
 //! `MemoryStore` is cheap to clone and internally synchronised, so callers never
 //! need to hold the orchestrator lock to read or write memory.
 
+mod discussions;
 mod distill;
 pub mod embedding;
 mod import;
@@ -12,6 +14,7 @@ mod schema;
 mod store;
 mod text;
 
+pub use discussions::Noted;
 pub use distill::{run_memory_loop, ChatBusy, Distilled, MemoryPacing};
 pub use embedding::{EmbedError, EmbedKind, EmbedderProfile, EmbeddingService};
 pub use import::ImportReport;

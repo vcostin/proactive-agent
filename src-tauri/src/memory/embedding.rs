@@ -26,6 +26,9 @@ pub struct EmbedderProfile {
     pub document_prefix: &'static str,
     /// Lowest score (similarity plus keyword bonus) that counts as relevant.
     pub cutoff: f32,
+    /// The same for notes about discussions. They speak of several things in English, so a
+    /// message about one of them, in any language, is less similar to the whole.
+    pub note_cutoff: f32,
     /// Facts at least this similar may be about the same thing.
     pub related: f32,
 }
@@ -34,22 +37,23 @@ impl EmbedderProfile {
     /// Profile for a GGUF file name, as found in `AppConfig::embed_model_file`.
     pub fn for_model_file(file: &str) -> Self {
         let id = file.trim_end_matches(".gguf").to_lowercase();
-        let (query_prefix, document_prefix, cutoff, related) = if id.contains("nomic-embed-text-v1.5") {
-            ("search_query: ", "search_document: ", 0.74, 0.66)
+        let (query_prefix, document_prefix, cutoff, note_cutoff, related) = if id.contains("nomic-embed-text-v1.5") {
+            ("search_query: ", "search_document: ", 0.74, 0.74, 0.66)
         } else if id.contains("embeddinggemma") {
-            ("task: search result | query: ", "title: none | text: ", 0.42, 0.50)
+            ("task: search result | query: ", "title: none | text: ", 0.42, 0.38, 0.50)
         } else if id.contains("qwen3-embedding") {
             (
                 "Instruct: Given a message from the user, retrieve earlier statements and facts that help answer it\nQuery:",
                 "",
                 0.50,
                 0.50,
+                0.50,
             )
         } else {
             // Unmeasured model: prefer silence over unrelated memories.
-            ("", "", 0.70, 0.60)
+            ("", "", 0.70, 0.70, 0.60)
         };
-        Self { id, query_prefix, document_prefix, cutoff, related }
+        Self { id, query_prefix, document_prefix, cutoff, note_cutoff, related }
     }
 }
 

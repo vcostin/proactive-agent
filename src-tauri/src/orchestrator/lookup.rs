@@ -40,6 +40,9 @@ const MAX_PAGE_CHARS: usize = 600_000;
 /// Pages of earlier replies the model is reminded of.
 const MAX_REMINDED: usize = 5;
 
+/// Turns after which a look-up no longer counts, see `settle`.
+const SETTLED: usize = 20;
+
 const NO_ROOM: &str = "There is no room left for it next to the conversation. A larger context size in Settings helps.";
 
 /// What one reply may look up, and what it did.
@@ -63,7 +66,7 @@ pub struct Lookup {
 }
 
 impl Lookup {
-    pub fn new(cfg: &InternetConfig, input: &str, parts: &Parts, steps: &HashMap<String, Vec<WebStep>>) -> Self {
+    pub fn new(cfg: &InternetConfig, input: &str, parts: &Parts, steps: &HashMap<String, Vec<WebStep>>, exposed: bool) -> Self {
         let turns = || parts.history.iter().chain(&parts.recall.turns);
         let mut links = Vec::new();
         if cfg.read_links {
@@ -89,7 +92,7 @@ impl Lookup {
             pages: 0,
             searches: 0,
             asked_about_year: false,
-            exposed: turns().any(|t| steps.contains_key(&t.id)),
+            exposed,
             wishes: None,
         }
     }
@@ -122,6 +125,37 @@ impl Lookup {
         let mut found = self.links.iter().filter(close);
         found.next().filter(|first| found.all(|other| address::same(first, other)))
     }
+}
+
+/// Take what may repeat the internet out of the conversation once a look-up lies `SETTLED` turns
+/// back. Returns whether one that is more recent remains.
+///
+/// The prompt can hold hundreds of turns. Without this, one page would keep the agent from saving
+/// facts, and its answers out of the notes, for as long as weeks. The user's own messages stay,
+/// and the page can be read again. All answers after a look-up go at the same time, because each
+/// change makes the model read the prompt again from there.
+///
+/// `marked` tells whether an answer was written while text from the internet was in view.
+pub fn settle(turns: &mut [StoredTurn], steps: &HashMap<String, Vec<WebStep>>, marked: impl Fn(&str) -> bool) -> bool {
+    let count = turns.len();
+    let looked: Vec<usize> = (0..count).filter(|i| steps.contains_key(&turns[*i].id)).collect();
+    // Look-ups close to each other settle together, with the last of them.
+    let last_of_group = |k: &usize| looked.get(k + 1).copied().unwrap_or(count) - looked[*k] > SETTLED;
+    let settled: Vec<usize> = (0..looked.len()).filter(last_of_group).map(|k| looked[k]).collect();
+    // The first look-up after the last settled one.
+    let open = looked.iter().copied().find(|i| settled.last().is_none_or(|s| i > s));
+    for (i, turn) in turns.iter_mut().enumerate().filter(|(_, t)| t.role != Role::User) {
+        // The reply to the message that found the look-up still open comes two turns later.
+        let over = match settled.iter().find(|s| i <= **s + SETTLED + 1) {
+            Some(_) => open.is_none_or(|o| i < o),
+            // Its look-up is not in the prompt. Only the latest answer stays, for "tell me more".
+            None => open.is_none_or(|o| i < o) && i + 2 < count,
+        };
+        if over && (steps.contains_key(&turn.id) || marked(&turn.id)) {
+            turn.content = prompt::ANSWERED.into();
+        }
+    }
+    open.is_some()
 }
 
 /// Whether the latest reply read a page, so that this message may be about it.

@@ -95,7 +95,7 @@ fn vector(text: &str) -> Option<Vec<f32>> {
 
 /// Thresholds that suit word-count vectors.
 pub fn profile(id: &str) -> EmbedderProfile {
-    EmbedderProfile { id: id.into(), query_prefix: "", document_prefix: "", cutoff: 0.4, related: 0.4 }
+    EmbedderProfile { id: id.into(), query_prefix: "", document_prefix: "", cutoff: 0.4, note_cutoff: 0.4, related: 0.4 }
 }
 
 pub struct TempDir(pub PathBuf);

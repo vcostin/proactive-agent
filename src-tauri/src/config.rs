@@ -43,7 +43,7 @@ pub struct AppConfig {
     pub temperature: f32,
     pub top_p: f32,
 
-    /// Stable Piper voice id for speak (e.g. `en_US-lessac-medium`).
+    /// The voice that speaks (e.g. `en_US-lessac-medium`). It decides which engine is used.
     #[serde(default = "default_tts_voice_id")]
     pub tts_voice_id: String,
 
