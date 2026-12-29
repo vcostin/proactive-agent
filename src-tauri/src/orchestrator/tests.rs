@@ -800,6 +800,8 @@ async fn with_hello() -> Setup {
     s.agent.config.write().await.proactivity.daily_hello = true;
     s.record(Role::User, "I got the old weather station running again", "2026-12-27T20:00:00+02:00").await;
     s.record(Role::Assistant, "Does it still feel like yours?", "2026-12-27T20:00:05+02:00").await;
+    // Handled already, and too short for a note.
+    s.agent.memory().note_next(&*s.model, &(Arc::new(|| false) as _), clock().now()).await.unwrap();
     s
 }
 
@@ -851,8 +853,8 @@ async fn the_daily_message_comes_back_to_an_open_topic_and_notes_that_it_did() {
     assert_eq!(said.as_deref(), Some("Did you paint the shed?"));
 
     let request = asked(&s.model.last_request());
-    assert!(request.contains("1. yesterday, 27 Dec 2026: topic station. summary station. Still open: question station"), "{request}");
-    assert!(request.contains("2. 2 days ago, 26 Dec 2026: topic shed."), "{request}");
+    assert!(request.contains("1. yesterday, 27 Dec 2026, topic station: summary station. Still open then: question station"), "{request}");
+    assert!(request.contains("2. 2 days ago, 26 Dec 2026, topic shed:"), "{request}");
     assert!(request.contains("leave them alone now: topic lately; topic twice."), "{request}");
     assert!(!request.contains("just now") && !request.contains("ages ago") && !request.contains("question twice"), "{request}");
     let once = [("ages ago", 0), ("just now", 0), ("lately", 1), ("shed", 1), ("station", 1), ("twice", 2)];
@@ -862,7 +864,7 @@ async fn the_daily_message_comes_back_to_an_open_topic_and_notes_that_it_did() {
     // It rests now, and the model sees what it wrote.
     s.hello(draft(0, &[], "How was your day?")).await.unwrap().unwrap();
     let request = asked(&s.model.last_request());
-    assert!(!request.contains("topic shed. ") && request.contains("- 28 Dec 2026: Did you paint the shed?"), "{request}");
+    assert!(!request.contains("topic shed:") && request.contains("- 28 Dec 2026: Did you paint the shed?"), "{request}");
 }
 
 #[tokio::test]
@@ -871,8 +873,31 @@ async fn a_settled_topic_is_not_brought_up() {
     s.open_topic("station", "2026-12-27T20:00:00+02:00", 0, None);
     s.model.then([Step::Json(draft(1, &[1], "Keep the new code?"))]);
     assert_eq!(s.hello(draft(0, &[], "How was your day?")).await.unwrap().as_deref(), Some("How was your day?"));
-    assert!(!asked(&s.model.last_request()).contains("topic station"), "it is not offered again");
+    assert!(!asked(&s.model.last_request()).contains("topic station:"), "it is not offered again");
     assert_eq!(s.raised(), [("station".to_string(), 0)]);
+}
+
+/// The user stopped talking half an hour ago, and the memory loop has not got to it yet.
+#[tokio::test]
+async fn what_was_just_talked_about_is_noted_down_before_the_daily_message() {
+    let s = with_hello().await;
+    s.open_topic("station", "2026-12-27T20:00:00+02:00", 0, None);
+    s.record(Role::User, "I keep the new code for the weather station.", "2026-12-28T13:30:00+02:00").await;
+    s.record(Role::Assistant, "Good.", "2026-12-28T13:30:05+02:00").await;
+    s.model.then([Step::Json(json!({
+        "1": {"answer": "they keep it", "citation": "I keep the new code for the weather station", "state": "settled"}
+    }))]);
+    s.hello(draft(0, &[], "What are you up to?")).await.unwrap().unwrap();
+    assert_eq!(s.agent.memory().list_notes().unwrap()[0].open, None);
+    let request = asked(&s.model.last_request());
+    assert!(!request.contains("topic station") && request.contains("still talking 35 min ago"), "{request}");
+
+    // Without the notes it still writes, and the model sees the conversation itself.
+    let s = with_hello().await;
+    s.open_topic("station", "2026-12-27T20:00:00+02:00", 0, None);
+    s.record(Role::User, "I keep the new code.", "2026-12-28T13:30:00+02:00").await;
+    s.model.then([Step::Fail]);
+    assert!(s.hello(draft(0, &[1], "What are you up to?")).await.unwrap().is_some());
 }
 
 #[tokio::test]
@@ -930,6 +955,8 @@ async fn a_page_has_no_say_in_the_daily_message() {
     };
     s.agent.memory().set_web_steps(&id, &[step]).unwrap();
     s.record(Role::Assistant, "As I said, ZapCola.", "2026-12-28T09:01:05+02:00").await;
+    let id = s.agent.history(1).unwrap()[0].turn.id.clone();
+    s.agent.memory().mark_exposed(&id).unwrap();
     s.hello(draft(0, &[], "How was your day?")).await.unwrap().unwrap();
     let all: String = s.model.last_request().messages.iter().map(|m| m.content.clone()).collect();
     assert!(!all.contains("ZapCola") && all.contains("What does this say?") && all.contains("weather station"), "{all}");

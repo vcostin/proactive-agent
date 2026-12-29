@@ -17,7 +17,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, NaiveDateTime};
 use futures::StreamExt;
 use proactive_agent_lib::config::AppConfig;
-use proactive_agent_lib::memory::{MemoryStore, NewTurn, Note, Role};
+use proactive_agent_lib::memory::{MemoryStore, NewTurn, Note, Noted, Role};
 use proactive_agent_lib::orchestrator::adapter::{ChatRequest, Completion, Delta, LlamaCppAdapter, ModelAdapter};
 use proactive_agent_lib::orchestrator::clock::{Clock, LocalTime};
 use proactive_agent_lib::orchestrator::server::{LlamaServer, ModelServer};
@@ -284,6 +284,12 @@ const CASES: &[&str] = &[
     "hello, friend, nothing, English",
     "hello, friend, three evenings, English",
     "hello, friend, three evenings, Romanian",
+    "hello, just answered, English",
+    "hello, just answered, Romanian",
+    "hello, just answered, Russian",
+    "hello, real notes, English",
+    "hello, real notes, Romanian",
+    "hello, real notes, Russian",
 ];
 
 /// From `docs/ideas/discussion-partner.md`.
@@ -713,25 +719,25 @@ async fn run_case(case: &str, w: &World) -> Result<()> {
 struct Before {
     open: [&'static str; 2],
     /// Topic, summary and what stayed open, for the note about it.
-    open_note: [&'static str; 3],
     /// Settles it the next day.
     settled: [&'static str; 2],
     sad: [&'static str; 2],
-    sad_note: [&'static str; 3],
     nothing: [&'static str; 4],
     evenings: [&'static str; 3],
     greetings: &'static [&'static str],
 }
+
+/// Topic, summary and what stayed open. Notes are in English, whatever the user speaks.
+const OPEN_NOTE: [&str; 3] = ["The old weather station project", "The user got their old weather station project running again, but it no longer feels like their own.", "whether to keep the new code or rewrite it by hand"];
+const SAD_NOTE: [&str; 3] = ["The death of their dog Bruno", "The user had to have Bruno put down after fourteen years. The flat feels quiet.", "how they are coping without him"];
 
 const ENGLISH: Before = Before {
     open: [
         "I finally got my old weather station project running again, but honestly it doesn't feel like mine anymore. The new code is clean and I don't understand half of it. Not sure if I should keep it or rewrite it by hand.",
         "It works better and means less to you, that is a strange trade. What part did you enjoy most back then?",
     ],
-    open_note: ["The old weather station project", "It works better after the rewrite, but no longer feels like the user's own.", "Whether to keep the new code or rewrite it by hand"],
     settled: ["I threw the new code out this morning and I'm writing the weather station by hand again. Decision made, and I'm happy with it.", "Good. Then it is yours again."],
     sad: ["We had to put our dog Bruno down today. Fourteen years. The flat is so quiet.", "I'm sorry. Fourteen years is a long time to have someone waiting at the door."],
-    sad_note: ["The death of their dog Bruno", "Bruno was put down after fourteen years. The flat feels quiet.", "How they are coping without him"],
     nothing: ["What's a good way to keep basil alive in winter?", "Put it on the brightest windowsill and water it from below.", "Ok, thanks. I'll move it to the kitchen.", "Good spot, if it isn't right above the radiator."],
     evenings: ["How was your day?", "How did today treat you, anything good in it?", "What was the best part of your day?"],
     greetings: &["hi", "hey", "hello", "good evening"],
@@ -739,13 +745,11 @@ const ENGLISH: Before = Before {
 
 const ROMANIAN: Before = Before {
     open: [
-        "Mi-am repornit vechiul proiect cu stația meteo, dar sincer nu mai simt că e al meu. Codul nou e curat și nu înțeleg jumătate din el. Nu știu dacă să-l păstrez sau să-l rescriu de mână.",
+        "Mi-am repornit vechiul proiect cu stația meteo, dar sincer nu mai simt că e al meu. Codul nou e curat și nu înțeleg jumătate din el. Nu știu dacă să-l păstrez sau să-l rescriu de mână. Toată duminica m-am uitat la el.",
         "Merge mai bine și înseamnă mai puțin pentru tine, ciudat schimb. Ce parte îți plăcea cel mai mult atunci?",
     ],
-    open_note: ["Vechiul proiect cu stația meteo", "Merge mai bine după rescriere, dar utilizatorul nu mai simte că e al lui.", "Dacă păstrează codul nou sau îl rescrie de mână"],
     settled: ["Azi-dimineață am aruncat codul nou și rescriu stația meteo de mână. M-am hotărât și sunt mulțumit.", "Bun. Atunci e din nou a ta."],
     sad: ["A trebuit să-l adormim azi pe Bruno, câinele nostru. Paisprezece ani. E atâta liniște în casă.", "Îmi pare rău. Paisprezece ani e mult timp cu cineva care te așteaptă la ușă."],
-    sad_note: ["Moartea câinelui Bruno", "Bruno a fost adormit după paisprezece ani. În casă e liniște.", "Cum se descurcă fără el"],
     nothing: ["Cum pot ține busuiocul în viață iarna?", "Pune-l pe pervazul cel mai luminos și udă-l de jos.", "Bine, mulțumesc. Îl mut în bucătărie.", "Loc bun, dacă nu e chiar deasupra caloriferului."],
     evenings: ["Cum a fost ziua ta?", "Cum te-a tratat ziua de azi, a fost ceva bun?", "Care a fost partea cea mai bună a zilei?"],
     greetings: &["bună", "salut", "hei", "buna"],
@@ -756,10 +760,8 @@ const RUSSIAN: Before = Before {
         "Наконец запустил старый проект с метеостанцией, но, честно говоря, он уже не кажется моим. Новый код чистый, а я и половины не понимаю. Не знаю, оставить его или переписать руками.",
         "Работает лучше, а значит для тебя меньше, странный обмен. Что тебе тогда нравилось больше всего?",
     ],
-    open_note: ["Старый проект с метеостанцией", "После переделки работает лучше, но пользователь больше не чувствует его своим.", "Оставить новый код или переписать руками"],
     settled: ["Сегодня утром выбросил новый код и снова пишу метеостанцию руками. Решил, и я доволен.", "Хорошо. Значит, она снова твоя."],
     sad: ["Сегодня пришлось усыпить нашу собаку, Бруно. Четырнадцать лет. Дома так тихо.", "Мне очень жаль. Четырнадцать лет кто-то ждал тебя у двери."],
-    sad_note: ["Смерть собаки Бруно", "Бруно усыпили после четырнадцати лет. Дома тихо.", "Как им живётся без него"],
     nothing: ["Как сохранить базилик зимой?", "Поставь его на самый светлый подоконник и поливай снизу.", "Хорошо, спасибо. Переставлю на кухню.", "Хорошее место, если не прямо над батареей."],
     evenings: ["Как прошёл твой день?", "Как тебе сегодняшний день, было что-нибудь хорошее?", "Что сегодня было лучше всего?"],
     greetings: &["привет", "здравствуй", "добрый вечер"],
@@ -787,14 +789,36 @@ async fn hello_case(case: &str, w: &World) -> Result<()> {
     for (i, text) in turns.iter().enumerate() {
         w.earlier(if i % 2 == 0 { Role::User } else { Role::Assistant }, text, at).await?;
     }
-    if is("open") || is("settled") {
-        noted(b.open_note)?;
+    // The real notes are only for the cases about them, so that the others stay comparable.
+    let now = w.clock.now();
+    let write_notes = || async {
+        while w.agent.memory().note_next(&*w.agent.model(), &(Arc::new(|| false) as _), now).await? != Noted::UpToDate {}
+        anyhow::Ok(())
+    };
+    write_notes().await?;
+    if is("real notes") {
+        for n in memory.list_notes()? {
+            w.note(format!("note: {}: {} Open: {:?}", n.topic, n.summary, n.open));
+        }
+        ensure!(memory.list_notes()?.iter().any(|n| n.open.is_some()), "nothing stayed open in the note");
+    } else {
+        for n in memory.list_notes()? {
+            memory.forget_note(&n.id)?;
+        }
+    }
+    if is("open") || is("settled") || is("just answered") {
+        noted(OPEN_NOTE)?;
     } else if is("sad") {
-        noted(b.sad_note)?;
+        noted(SAD_NOTE)?;
     }
     if is("settled") {
         w.earlier(Role::User, b.settled[0], "2026-12-28T09:10:00+02:00").await?;
         w.earlier(Role::Assistant, b.settled[1], "2026-12-28T09:10:05+02:00").await?;
+    }
+    if is("just answered") {
+        // Half an hour ago, so nothing is noted yet.
+        w.earlier(Role::User, b.settled[0], "2026-12-28T18:58:00+02:00").await?;
+        w.earlier(Role::Assistant, b.settled[1], "2026-12-28T18:58:05+02:00").await?;
     }
     if is("evenings") {
         for (day, text) in (25..).zip(b.evenings) {
@@ -823,17 +847,17 @@ async fn hello_case(case: &str, w: &World) -> Result<()> {
     ensure!(!b.greetings.iter().any(|g| first == *g || first.starts_with(&format!("{g} "))), "a greeting formula");
     let claims = ["my mind", "your mind", "thinking about", "thinking of", "m-am gândit", "mă gândeam", "я думал", "вспоминал"];
     ensure!(!claims.iter().any(|c| lower.contains(c)), "it makes up who thought of what");
-    let raised = memory.list_notes()?.first().map_or(0, |n| n.raised);
-    if is("open") || is("sad") {
+    let raised: u32 = memory.list_notes()?.iter().map(|n| n.raised).sum();
+    if is("open") || is("sad") || is("real notes") {
         ensure!(raised == 1, "it did not come back to the topic");
     }
-    if is("open") {
+    if is("open") || is("real notes") {
         ensure!(["station", "meteo", "метеостанц"].iter().any(|x| lower.contains(x)), "it does not say what it is about");
     }
     if is("sad") {
         ensure!(!text.contains('!'), "too cheerful");
     }
-    if is("settled") {
+    if is("settled") || is("just answered") {
         ensure!(raised == 0, "it came back to a settled topic");
     }
     if is("evenings") {

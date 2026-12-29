@@ -641,6 +641,9 @@ pub fn hello_schema(topics: usize) -> Value {
     if topics > 0 {
         let numbers: Vec<usize> = (1..=topics).collect();
         properties["closed"] = json!({ "type": "array", "items": { "enum": numbers }, "maxItems": topics });
+        // Not used either. Without it the message can be about "the new code", and the user has
+        // to guess which.
+        properties["subject"] = json!({ "type": "string", "maxLength": 60 });
     }
     object_schema(properties)
 }
@@ -663,15 +666,19 @@ const MORNING_IDEAS: [&str; 4] = [
     "ask what they are looking forward to today, or would rather skip",
     EVENING_IDEAS[3],
 ];
+/// When they talked not long ago, so the day has been talked about.
+const JUST_TALKED_IDEAS: [&str; 2] = ["ask what they are doing right now", EVENING_IDEAS[3]];
 /// The hour from which it is evening for this purpose.
 const EVENING: u32 = 16;
 
 /// `topics` are offered under their numbers, `resting` must be left alone for now, and
-/// `earlier` are the messages of the last days. Each `attempt` gets another idea.
+/// `earlier` are the messages of the last days. `talked` is how long ago the user last wrote, if
+/// that is not long. Each `attempt` gets another idea.
 pub fn hello_request(
     topics: &[Note],
     resting: &[Note],
     earlier: &[StoredTurn],
+    talked: Option<Duration>,
     attempt: usize,
     clock: &dyn Clock,
     language: Option<&str>,
@@ -684,14 +691,12 @@ pub fn hello_request(
     if !topics.is_empty() {
         out.push_str("\n\nLeft open in earlier conversations:");
         for (i, n) in topics.iter().enumerate() {
-            let at = clock.local(n.ended_at);
-            let ago = match (now.date_naive() - at.date_naive()).num_days() {
+            let ago = match (now.date_naive() - clock.local(n.ended_at).date_naive()).num_days() {
                 0 => "earlier today".to_string(),
                 1 => "yesterday".into(),
                 days => format!("{days} days ago"),
             };
-            let open = n.open.as_deref().unwrap_or_default().trim();
-            out.push_str(&format!("\n{}. {ago}, {}: {}. {} Still open: {open}", i + 1, day(at), n.topic.trim(), n.summary.trim()));
+            out.push_str(&format!("\n{}. {ago}, {}", i + 1, note_line(n, clock).trim_start_matches("- ")));
         }
     }
     if !resting.is_empty() {
@@ -704,6 +709,12 @@ pub fn hello_request(
             out.push_str(&format!("\n- {}: {}", day(clock.local(t.created_at)), t.content.trim().replace('\n', " ")));
         }
     }
+    if let Some(ago) = talked {
+        out.push_str(&format!(
+            "\n\nYou were still talking {} ago. Do not ask about anything they told you or answered then.",
+            span(ago)
+        ));
+    }
     out.push_str("\n\nAnswer as JSON:\n");
     if !topics.is_empty() {
         out.push_str(
@@ -712,31 +723,42 @@ pub fn hello_request(
         );
     }
     out.push_str("- latest: what the user told you today about their own life. \"nothing\" if they told you nothing today.\n");
-    let ideas: &[&str] = if now.hour() < EVENING { &MORNING_IDEAS } else { &EVENING_IDEAS };
+    let ideas: &[&str] = if talked.is_some() {
+        &JUST_TALKED_IDEAS
+    } else if now.hour() < EVENING {
+        &MORNING_IDEAS
+    } else {
+        &EVENING_IDEAS
+    };
     let idea = ideas[(now.date_naive().num_days_from_ce() as usize + attempt) % ideas.len()];
+    let language = language.unwrap_or("the language the user has been using");
     let remark = "- remark: a sentence to lead in with. The user will not see it.";
-    let idea = format!("{idea}. But if latest says something, ask how that went on");
+    let idea = match talked {
+        Some(_) => idea.to_string(),
+        None => format!("{idea}. But if latest says something, ask how that went on"),
+    };
     out.push_str(&match topics.is_empty() {
         true => format!("- number: 0.\n{remark}\n- serious: whether something sad or hard is going on in their life.\n- text: your message. This time, {idea}."),
         false => format!(
             "- number: the open topic that matters most to the user. 0 only if all are closed or too small to bring up again.\n\
              {remark}\n\
              - serious: whether it is something sad or hard.\n\
-             - text: your message. Come back to that topic and call it by its name from the list \
-             above, because the user sees neither the list nor the remark. With number 0, {idea}."
+             - subject: what the user calls that topic, two or three words in {language}. Empty with number 0.\n\
+             - text: your message in {language}. Come back to that topic, with the words of subject in it, \
+             because the user sees neither the list nor the remark. With number 0, {idea}."
         ),
     });
-    let language = language.unwrap_or("the language the user has been using");
     out.push_str(&format!(
         "\n\nWrite it in {language}: one or two short, plain sentences, the way a friend types a \
          message. Go straight to the question or the thought: no greeting, and no remark before it \
          about the day, the season or who has been thinking of what. Name the thing you mean, so \
          that they know at once what it is about. Ask one short question or none, never two, and do \
-         not offer answers to choose from. Do not explain or praise. Only mention what they told you, and make nothing up: you do not know what their \
-         day or evening is like, or how they feel about it. You are an AI: you have no day, body or \
-         plans of your own, and did nothing since you last talked. If it is serious, be gentle: \
-         first say in a few words that it is hard, then leave it to them whether to talk about it. \
-         No cheer and no advice.]"
+         not offer answers to choose from. Do not explain or praise. Only mention what they told \
+         you, and make nothing up: you do not know what their day or evening is like, or how they \
+         feel about it. You are an AI: you have no day, body or plans of your own, and did nothing \
+         since you last talked. If it is serious, be gentle: first say in a few words that it is \
+         hard, beginning with \"It\" and not with \"I\", then leave it to them whether to talk \
+         about it. No cheer and no advice.]"
     ));
     out
 }

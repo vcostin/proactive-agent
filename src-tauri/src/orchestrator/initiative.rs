@@ -7,6 +7,7 @@
 
 use std::future::Future;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -22,7 +23,7 @@ use super::adapter::{ChatRequest, GenParams, Message, ToolSpec};
 use super::clock::LocalTime;
 use super::prompt::{self, Ahead, HelloDraft, IdleVerdict};
 use super::{context, lookup, tools, Agent, Answered};
-use crate::memory::{Note, Role, StoredTurn};
+use crate::memory::{ChatBusy, Note, Noted, Role, StoredTurn};
 use crate::proactivity::{verbatim, Followup, FollowupKind, NewFollowup, Occasion, SpeakUp, When};
 
 /// A reminder may wait this long for a reply in progress and for the model to word it.
@@ -39,8 +40,11 @@ const SAME_CHECK_IN: chrono::Duration = chrono::Duration::hours(3);
 /// The agent comes back to an open topic this often on its own, and not again within some days.
 const MAX_RAISED: u32 = 2;
 const LET_REST: chrono::Duration = chrono::Duration::days(4);
-/// A topic from just now is still being talked about, and an old one has settled itself.
-const TOPIC_AGE: std::ops::Range<chrono::Duration> = chrono::Duration::hours(3)..chrono::Duration::days(30);
+/// What was said more recently than this is not over yet: its topics are not brought up again,
+/// and the daily message asks nothing that was just answered.
+const JUST_TALKED: chrono::Duration = chrono::Duration::hours(3);
+/// Discussions to note down before the daily message, at most. There is rarely more than one.
+const MAX_CATCH_UP: usize = 4;
 const MAX_TOPICS: usize = 5;
 const HELLO_ATTEMPTS: usize = 3;
 /// Earlier hellos shown to the model, so that it writes something else.
@@ -140,20 +144,25 @@ impl Agent {
     /// The text, and the topic it comes back to.
     async fn compose_hello(&self) -> Result<(String, Option<Note>)> {
         self.server.wait_ready(&|| {}).await?;
+        self.catch_up_on_notes().await;
         let clock = &*self.tools.clock;
         let now = clock.now();
         let open: Vec<Note> = self.memory().list_notes()?.into_iter().filter(|n| n.open.is_some()).collect();
         let (mut topics, resting): (Vec<Note>, Vec<Note>) = open
             .into_iter()
-            .filter(|n| TOPIC_AGE.contains(&(now - n.ended_at)))
+            .filter(|n| now - n.ended_at >= JUST_TALKED)
             .partition(|n| n.raised < MAX_RAISED && n.raised_at.is_none_or(|t| now - t > LET_REST));
         topics.truncate(MAX_TOPICS);
         let earlier = self.memory().hellos(EARLIER_HELLOS)?;
-        let language = self.language_last_used();
+        let mut said = self.memory().recent_turns(60)?;
+        said.retain(|t| t.role == Role::User);
+        let talked = said.last().map(|t| now - t.created_at).filter(|ago| *ago < JUST_TALKED);
+        // Of the latest message that makes it clear.
+        let language = said.iter().rev().find_map(|t| prompt::language_of(&t.content));
 
         // Try again when the model picks a topic that is no longer open, or repeats itself.
         for attempt in 0..HELLO_ATTEMPTS {
-            let request = prompt::hello_request(&topics, &resting, &earlier, attempt, clock, language);
+            let request = prompt::hello_request(&topics, &resting, &earlier, talked, attempt, clock, language);
             let schema = prompt::hello_schema(topics.len());
             let draft: HelloDraft = self.fill_in(self.hello_prompt(&request).await?, schema).await?;
             let chosen = draft.topic(topics.len());
@@ -171,14 +180,30 @@ impl Agent {
     async fn hello_prompt(&self, request: &str) -> Result<Vec<Message>> {
         let (cfg, limits) = self.settings().await;
         let parts = self.parts_for(request, None, true, &cfg).await?;
-        let parts = lookup::without_web(parts, &self.web_steps());
+        // Answers that can repeat a page count like the one that read it, also when that one is
+        // no longer in the prompt.
+        let mut steps = self.web_steps();
+        for turn in &parts.history {
+            if self.memory().is_exposed(&turn.id).unwrap_or(true) {
+                steps.entry(turn.id.clone()).or_default();
+            }
+        }
+        let parts = lookup::without_web(parts, &steps);
         Ok(context::fit(parts, limits, &*self.server, &*self.tools.clock).await?.messages)
     }
 
-    /// The language of the user's latest message that makes it clear.
-    fn language_last_used(&self) -> Option<&'static str> {
-        let recent = self.memory().recent_turns(60).unwrap_or_default();
-        recent.iter().rev().filter(|t| t.role == Role::User).find_map(|t| prompt::language_of(&t.content))
+    /// Write the notes that are due, so that a topic settled in the last conversation is not
+    /// asked about. The memory loop does this too, but only when it gets around to it.
+    async fn catch_up_on_notes(&self) {
+        // Whoever needs the model ends this whole task, see `unless_needed`.
+        let never: ChatBusy = Arc::new(|| false);
+        for _ in 0..MAX_CATCH_UP {
+            match self.memory().note_next(&*self.model, &never, self.tools.clock.now()).await {
+                Ok(Noted::UpToDate) => return,
+                Ok(_) => {}
+                Err(e) => return eprintln!("[MEMORY] writing the daily message without the latest notes: {e:#}"),
+            }
+        }
     }
 
     /// After a reply that used no follow-up tool: if the user mentioned an event ahead of them,
