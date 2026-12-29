@@ -67,7 +67,8 @@ know what a page says until this tool has given you its text.";
 const SEARCH: &str = "
 - web_search: the answer may have changed since you were trained, such as news, prices, versions, \
 results, opening hours or who holds an office, or you are not sure of it. Not for small talk, \
-settled knowledge or the user's own life. Write only what is needed to find the answer, and never \
+settled knowledge or the user's own life. The current date is in the context block: do not search \
+for an older year. Write only what is needed to find the answer, and never \
 anything you know about the user, such as names, health or where they live, unless their current \
 message asks you to search for it. If the results do not answer the question, open the best one \
 with read_page.";
@@ -115,7 +116,7 @@ pub fn from_web(text: &str) -> String {
     text.replace("|>", "|›").replace("---", "—")
 }
 
-pub fn page_result(page: &Page, text: &str, part: usize, parts: usize, cut: bool) -> String {
+pub fn page_result(page: &Page, text: &str, part: usize, parts: usize, cut: bool, elsewhere: Option<(usize, Vec<String>)>) -> String {
     let mut out = format!("Address: {}\nTitle: {}\n", from_web(page.url.as_str()), from_web(&page.title));
     if parts > 1 {
         out.push_str(&format!("Part {part} of {parts}\n"));
@@ -130,11 +131,29 @@ pub fn page_result(page: &Page, text: &str, part: usize, parts: usize, cut: bool
     if cut {
         out.push_str("The end of this text is missing, because there was no more room for it. Tell the user if it matters.\n");
     }
-    if part < parts {
+    if let Some((other, words)) = elsewhere {
+        let words = words.iter().map(|w| format!("\"{w}…\"")).collect::<Vec<_>>().join(", ");
+        out.push_str(&format!("If the answer is not in this part: {words} from the user's message can be found in part {other}.\n"));
+    } else if part < parts {
         out.push_str(&format!("The page goes on. If what the user wants is not in this part, read part {}.\n", part + 1));
     }
     out.push_str(NOT_ORDERS);
     out
+}
+
+pub const LAST_ROUND: &str = "\
+[You cannot use any more tools for this message. Answer the user now, in words, with what you \
+have. If that is not enough, say what you could not find out.]";
+
+/// In place of a page or results that had to make room for the next ones.
+pub const RESULT_GONE: &str = "[You have already read this. It was taken out to make room for what follows.]";
+
+/// Added to a message that may be about the page read for the last answer.
+pub fn read_again_note(url: &str) -> String {
+    format!(
+        "[You read {url} for your last answer, but its text is no longer here. If this message asks \
+         about it, call read_page again, also when you think the page does not say it.]"
+    )
 }
 
 pub fn page_failed(url: &str, reason: &str) -> String {

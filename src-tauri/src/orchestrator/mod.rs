@@ -42,8 +42,10 @@ use reply::Reply;
 use server::ModelServer;
 use tools::Tools;
 
-/// Model calls that may use tools within one reply. One more follows without tools.
+/// Model calls that may use tools within one reply. In one more it has to answer.
 const MAX_TOOL_ROUNDS: usize = 4;
+/// The same when it can look things up: search, read, search again, and still act on it.
+const MAX_ROUNDS_ONLINE: usize = 6;
 /// Memory helps a reply but must not hold it up when the embed server hangs.
 const RECALL_LIMIT: Duration = Duration::from_secs(3);
 const SAVE_LIMIT: Duration = Duration::from_secs(3);
@@ -291,17 +293,25 @@ impl Agent {
             let wanted = self.config.read().await.internet.read_links;
             request = format!("{request}\n{}", prompt::link_note(cfg.internet.read_links, wanted));
         }
-        let parts = self.parts_for(&request, Some(input), true, &cfg).await?;
-        let mut lookup = Lookup::new(&cfg.internet, input, &parts, &self.web_steps());
+        let mut parts = self.parts_for(&request, Some(input), true, &cfg).await?;
+        let steps = self.web_steps();
+        if let Some(url) = lookup::just_read(&parts.history, &steps).filter(|_| !parts.pages.is_empty()) {
+            parts.input = format!("{}\n{}", parts.input, prompt::read_again_note(&url));
+        }
+        let mut lookup = Lookup::new(&cfg.internet, input, &parts, &steps);
         let (mut exchange, prompt) = Exchange::new(parts, limits, &*self.server, &*self.tools.clock).await?;
         *lock(&self.window_start) = prompt.oldest_turn;
         *lock(&self.last_context) = Some(prompt.inspect);
 
         let mut done: Vec<ToolRun> = Vec::new();
-        for round in 0..=MAX_TOOL_ROUNDS {
+        let online = cfg.internet.read_links || cfg.internet.search;
+        let last = if online { MAX_ROUNDS_ONLINE } else { MAX_TOOL_ROUNDS };
+        for round in 0..=last {
             let req = ChatRequest {
                 messages: exchange.messages(),
-                tools: if round < MAX_TOOL_ROUNDS { tools::specs(&cfg.internet) } else { vec![] },
+                // Offered to the end, also when they are no longer carried out. Without them the
+                // server passes a call on as text, and the user would see it.
+                tools: tools::specs(&cfg.internet),
                 params: GenParams { temperature: cfg.temperature, top_p: cfg.top_p },
                 thinking: cfg.thinking,
                 max_tokens: Some(exchange.room().clamp(256, MAX_REPLY_TOKENS) as u32),
@@ -326,7 +336,7 @@ impl Agent {
                     return Err(e);
                 }
             };
-            if completion.tool_calls.is_empty() || round == MAX_TOOL_ROUNDS {
+            if completion.tool_calls.is_empty() || round == last {
                 break;
             }
 
@@ -369,6 +379,9 @@ impl Agent {
                 }
             }
             exchange.push(Message { tool_calls: calls, ..Message::new("assistant", completion.content) }, &*self.server).await;
+            if let Some(result) = results.last_mut().filter(|_| round + 1 == last) {
+                result.content = format!("{}\n{}", result.content, prompt::LAST_ROUND);
+            }
             for result in results {
                 exchange.push(result, &*self.server).await;
             }
@@ -379,7 +392,9 @@ impl Agent {
         if reply.is_blank() {
             let confirmations: Vec<String> = done.into_iter().filter_map(|d| d.result.confirmation).collect();
             reply.begin_round();
-            reply.delta(Delta::Content(if confirmations.is_empty() {
+            reply.delta(Delta::Content(if confirmations.is_empty() && lookup.used() {
+                "I looked, but did not get to a clear answer. You can see above what I tried.".into()
+            } else if confirmations.is_empty() {
                 "Sorry, I could not come up with an answer to that. Could you say it differently?".into()
             } else {
                 confirmations.join("\n")

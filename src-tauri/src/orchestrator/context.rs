@@ -256,6 +256,25 @@ impl Exchange {
     /// Make room for a tool result of `wanted` tokens, giving up older messages and memories if
     /// need be. Returns how many tokens there are, which can be fewer.
     pub async fn make_room(&mut self, wanted: usize, server: &dyn ModelServer, clock: &dyn Clock) -> usize {
+        if self.space(wanted, server, clock).await < wanted {
+            self.drop_old_results(server).await;
+        }
+        self.space(wanted, server, clock).await
+    }
+
+    /// Take out long tool results. The model has seen them, and asked for something else since.
+    async fn drop_old_results(&mut self, server: &dyn ModelServer) {
+        for message in self.rounds.iter_mut().filter(|m| m.role == "tool") {
+            let gone = prompt::RESULT_GONE;
+            let (before, after) = (tokens(server, &message.content).await, tokens(server, gone).await);
+            if before > 300 {
+                message.content = gone.into();
+                self.used = self.used.saturating_sub(before - after);
+            }
+        }
+    }
+
+    async fn space(&mut self, wanted: usize, server: &dyn ModelServer, clock: &dyn Clock) -> usize {
         let kept = self.used + self.limits.reserve + PER_MESSAGE;
         for wanted in [wanted, wanted / 2, wanted / 4] {
             if self.room >= kept + wanted {

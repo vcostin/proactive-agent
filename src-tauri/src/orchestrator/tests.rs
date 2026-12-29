@@ -387,7 +387,9 @@ async fn a_model_that_keeps_calling_tools_is_ended_and_repeats_have_no_effect() 
     assert_eq!(s.followups.pending().await.len(), 1);
     let requests = s.model.requests();
     assert_eq!(requests.len(), super::MAX_TOOL_ROUNDS + 1);
-    assert!(requests.last().unwrap().tools.is_empty());
+    // Without the tools the server would pass a further call on as text for the user to see.
+    assert!(!requests.last().unwrap().tools.is_empty());
+    assert!(tool_results(requests.last().unwrap()).last().unwrap().contains("cannot use any more tools"));
 }
 
 #[tokio::test]
@@ -1141,8 +1143,11 @@ async fn a_long_page_makes_room_for_itself_and_comes_in_parts() {
     let turn = s.send(&format!("Read all of {ARTICLE}")).await.unwrap();
     let last = s.model.last_request();
     let results = tool_results(&last);
-    assert!(results[0].contains("Part 1 of") && results[0].contains("Paragraph 0 ") && results[0].contains("read part 2"));
-    assert!(results[1].contains("Part 2 of") && !results[1].contains("Paragraph 0 "));
+    let after = |n: usize| tool_results(&s.model.requests()[n]);
+    assert!(after(1)[0].contains("Part 1 of") && after(1)[0].contains("Paragraph 0 ") && after(1)[0].contains("read part 2"));
+    assert!(after(2)[1].contains("Part 2 of") && !after(2)[1].contains("Paragraph 0 "));
+    // The first part made room for the second.
+    assert!(after(2)[0].contains("taken out") && !after(2)[1].contains("missing"));
     assert!(results[2].contains("already have this") && results[3].contains("only"));
     assert!(turn.web.iter().all(|w| w.status == StepStatus::Done));
     let size: usize = last.messages.iter().map(|m| context::estimate_tokens(&m.content)).sum();
@@ -1152,7 +1157,7 @@ async fn a_long_page_makes_room_for_itself_and_comes_in_parts() {
     // Hardly any room: said plainly, not cut to nothing.
     let s = online_with(4096, &long);
     s.model.then([read(ARTICLE), Step::Say("No room.")]);
-    let turn = s.send(&format!("Read {ARTICLE} {}", "word ".repeat(300))).await.unwrap();
+    let turn = s.send(&format!("Read {ARTICLE} {}", "word ".repeat(260))).await.unwrap();
     assert!(turn.web[0].error.as_deref().unwrap().contains("no room"), "{:?}", turn.web);
 
     // A small context has none at all for this, but chatting still works.
@@ -1179,9 +1184,10 @@ async fn a_page_cannot_forge_the_marks_of_the_chat_template() {
 #[tokio::test]
 async fn reading_and_searching_have_an_end() {
     let s = online("x");
-    s.model.then((0..4).map(|i| Step::Call("web_search", json!({ "query": format!("bridge {i}") }))));
+    s.model.then((0..20).map(|i| Step::Call("web_search", json!({ "query": format!("bridge {i}") }))));
     let turn = s.send("Is it open?").await.unwrap();
     assert_eq!((s.visits().len(), turn.web.len()), (3, 3));
+    assert!(turn.turn.content.contains("did not get to a clear answer"), "{}", turn.turn.content);
     // Text from a page is never used for planning a check-in.
     s.noticed().await;
 }

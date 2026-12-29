@@ -107,6 +107,13 @@ impl Lookup {
     }
 }
 
+/// Whether the latest reply read a page, so that this message may be about it.
+pub fn just_read(turns: &[StoredTurn], steps: &HashMap<String, Vec<WebStep>>) -> Option<String> {
+    let steps = steps.get(&turns.iter().rfind(|t| t.role != Role::User)?.id)?;
+    let page = steps.iter().rfind(|s| s.kind == StepKind::Page && s.status != StepStatus::Failed)?;
+    Some(prompt::from_web(&page.target))
+}
+
 /// Addresses read for these turns, latest last.
 pub fn pages_read(turns: &[StoredTurn], steps: &HashMap<String, Vec<WebStep>>) -> Vec<String> {
     let mut pages: Vec<String> = Vec::new();
@@ -189,8 +196,11 @@ impl Agent {
                 (true, false) => "links the user sent",
                 (false, _) => "results of web_search",
             };
+            let mut known: Vec<String> = lookup.links.iter().rev().take(8).map(|l| prompt::from_web(l.as_str())).collect();
+            known.dedup();
+            let known = if known.is_empty() { String::new() } else { format!(" You can open: {}.", known.join(" , ")) };
             return Err(format!(
-                "this address was not opened. Only {source} can be. If another page is needed, ask the user to send its link."
+                "this address was not opened. Only {source} can be.{known} If another page is needed, ask the user to send its link."
             ));
         };
         let seen = (address::key(&url), part);
@@ -243,7 +253,8 @@ impl Agent {
         let title = Some(page.title.clone()).filter(|t| !t.is_empty());
         reply.web_ends(n, WebStep { status, title, target: page.url.to_string(), ..step });
         lookup.links.push(page.url.clone());
-        Ok(prompt::page_result(&page, &shown, part, parts.len(), cut))
+        let elsewhere = if parts.len() > 1 { mentions(&lookup.input, &parts, part - 1) } else { None };
+        Ok(prompt::page_result(&page, &shown, part, parts.len(), cut, elsewhere))
     }
 
     /// `split` works with the average of the page. A table of numbers takes more.
@@ -332,6 +343,27 @@ impl Agent {
     }
 }
 
+/// Another part of the page where words of the user's message appear, and those words. Reading
+/// a long page from the start until the answer turns up takes more room than there is.
+fn mentions(message: &str, parts: &[&str], current: usize) -> Option<(usize, Vec<String>)> {
+    let links = address::links(message);
+    let asked = message.split_whitespace().filter(|w| links.is_empty() || !w.contains("://") && !w.starts_with("www."));
+    let mut words: Vec<String> = asked
+        .flat_map(|w| w.split(|c: char| !c.is_alphanumeric()))
+        .filter(|w| w.chars().count() >= 4)
+        // Without its end, "deposits" is found as "deposit", and "chiriei" as "chirie".
+        .map(|w| w.to_lowercase().chars().take(6).collect())
+        .collect();
+    words.sort();
+    words.dedup();
+    let texts: Vec<String> = parts.iter().map(|p| p.to_lowercase()).collect();
+    // A word that is everywhere says nothing about where to look.
+    words.retain(|w| (1..=parts.len().div_ceil(3)).contains(&texts.iter().filter(|t| t.contains(w.as_str())).count()));
+    let found = |text: &String| words.iter().filter(|w| text.contains(w.as_str())).cloned().collect::<Vec<_>>();
+    let (best, words) = texts.iter().map(found).enumerate().rev().max_by_key(|(_, words)| words.len())?;
+    (best != current && !words.is_empty()).then_some((best + 1, words))
+}
+
 /// Cut a page of `size` tokens into parts of about `space` tokens, between paragraphs or
 /// sentences where possible.
 fn split(text: &str, size: usize, space: usize) -> Vec<&str> {
@@ -386,6 +418,16 @@ mod tests {
         }
         let two = lookup(&["https://a.com/article/100001", "https://a.com/article/100002"]);
         assert_eq!(two.find("https://a.com/article/100003"), None, "it could be either");
+    }
+
+    #[test]
+    fn the_part_with_the_words_of_the_question_is_pointed_out() {
+        let parts = ["The tenant keeps the garden.", "The tenant pays rent.", "The deposit is paid back.", "The tenant leaves."];
+        let ask = |text: &str, current| mentions(text, &parts, current).map(|(n, _)| n);
+        assert_eq!(ask("How much are the deposits? https://a.com/garden", 0), Some(3));
+        assert_eq!(ask("How much is the deposit?", 2), None, "it is in this part");
+        assert_eq!(ask("What must the tenant do?", 0), None, "that is everywhere");
+        assert_eq!(ask("Is it any good?", 0), None);
     }
 
     #[test]
