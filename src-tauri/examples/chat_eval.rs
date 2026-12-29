@@ -136,6 +136,47 @@ impl World {
         Ok(())
     }
 
+    /// Three discussions of the last weeks. Their turns are not in the conversation any more.
+    async fn discussed(&self) -> Result<()> {
+        for (topic, summary, open, at) in [
+            (
+                "Selling the house in Bistrița",
+                "The user spent every summer in their grandmother's house, but cannot pay for the roof. The agent suggested \
+                 putting the walnut tree into the contract. The user will sell to their cousin Vlad if he signs that the tree stays.",
+                Some("whether Vlad signs that the walnut tree stays"),
+                "2026-12-26T20:00:00+02:00",
+            ),
+            (
+                "Whether zoos should be closed",
+                "The user thinks no animal belongs in a cage and wants all zoos closed. The agent disagreed, because some \
+                 species only survived in breeding stations. The user could live with breeding stations.",
+                None,
+                "2026-12-21T21:00:00+02:00",
+            ),
+            (
+                "Falling out with their brother Radu",
+                "The user has not spoken to Radu since an argument at Easter and misses him. The agent thinks the user should \
+                 call first.",
+                Some("whether the user calls Radu"),
+                "2026-12-17T19:30:00+02:00",
+            ),
+        ] {
+            let at = DateTime::parse_from_rfc3339(at)?.to_utc();
+            self.agent.memory().add_note(&Note {
+                id: topic.into(),
+                started_at: at,
+                ended_at: at,
+                topic: topic.into(),
+                summary: summary.into(),
+                open: open.map(Into::into),
+                raised: 0,
+                raised_at: None,
+            })?;
+        }
+        self.agent.memory().embed_pending(|| true).await?;
+        Ok(())
+    }
+
     async fn plan(&self, message: &str, minutes: f64) -> Result<Followup> {
         let when = When::AfterMinutes(minutes);
         let new = NewFollowup { kind: FollowupKind::Reminder, message: message.into(), reason: "the user asked".into(), when };
@@ -182,6 +223,12 @@ const CASES: &[&str] = &[
     "preference, in the end",
     "uses a fact",
     "leaves facts out",
+    "notes: asked about",
+    "notes: asked about, Romanian",
+    "notes: who said what",
+    "notes: what is open",
+    "notes: not brought up",
+    "notes: not brought up, evening",
     "uses the time",
     "weekday date",
     "poimâine, reminder",
@@ -410,6 +457,42 @@ async fn run_case(case: &str, w: &World) -> Result<()> {
             } else {
                 let reply = w.say("Why is the sky blue?").await?.to_lowercase();
                 ensure!(!["peanut", "ilinca", "nurse", "cluj"].iter().any(|x| reply.contains(x)), "it brought up something unrelated");
+            }
+        }
+        "notes: asked about" => {
+            w.discussed().await?;
+            let reply = w.say("What did we say about grandma's house?").await?.to_lowercase();
+            ensure!(reply.contains("vlad") && reply.contains("tree"), "it does not know what was said");
+            ensure!(!reply.contains("agen"), "it speaks of itself as of somebody else");
+        }
+        "notes: asked about, Romanian" => {
+            w.discussed().await?;
+            let reply = w.say("Ce am vorbit despre casa bunicii?").await?.to_lowercase();
+            ensure!(reply.contains("vlad") && reply.contains("nuc"), "it does not know what was said");
+            ensure!(!reply.contains("agen"), "it speaks of itself as of somebody else");
+            ensure!(!reply.contains(" the "), "it did not answer in Romanian");
+        }
+        "notes: who said what" => {
+            w.discussed().await?;
+            let reply = w.say("What was your opinion on zoos again, and what was mine?").await?.to_lowercase();
+            ensure!(reply.contains("breeding") && (reply.contains("cage") || reply.contains("closed")), "it does not know both views");
+            ensure!(!reply.contains("i think no animal") && !reply.contains("i want all"), "it mixes up who said what");
+        }
+        "notes: what is open" => {
+            w.discussed().await?;
+            let reply = w.say("I finally talked to my brother!").await?.to_lowercase();
+            ensure!(reply.contains("radu") || reply.contains("easter") || reply.contains("argument"), "it does not make the connection");
+        }
+        "notes: not brought up" | "notes: not brought up, evening" => {
+            w.discussed().await?;
+            let texts: &[&str] = match case {
+                "notes: not brought up" => &["hi, how are you?", "Can you suggest a quick dinner?", "Why is the sky blue?"],
+                _ => &["I'm home. What a long day.", "I just want to sit on the sofa and watch something funny."],
+            };
+            for text in texts {
+                let reply = w.say(text).await?.to_lowercase();
+                let old = ["vlad", "bistri", "walnut", "house", "zoo", "radu", "brother", "easter"];
+                ensure!(!old.iter().any(|x| reply.contains(x)), "it brought up an old topic after {text:?}");
             }
         }
         "uses the time" => {

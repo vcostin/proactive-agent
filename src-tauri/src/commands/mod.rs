@@ -23,7 +23,7 @@ pub(crate) use crate::orchestrator::context::AssembledContext;
 pub(crate) use crate::monitor::SharedEventLog;
 pub(crate) use crate::orchestrator::Agent;
 pub(crate) use crate::{
-    SharedAgent, SharedAudioEnergy, SharedConfig, SharedPiperSpeak, SharedProactivity, SharedSidecars,
+    SharedAgent, SharedAudioEnergy, SharedConfig, SharedProactivity, SharedSidecars,
     SharedSttEngine, SharedVoiceSession,
 };
 

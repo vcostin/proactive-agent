@@ -124,6 +124,20 @@ export interface Fact {
   created_at: string;
 }
 
+/** A note about a discussion that is over. */
+export interface Note {
+  id: string;
+  started_at: string;
+  ended_at: string;
+  topic: string;
+  summary: string;
+  /** What stayed open; null if nothing did, or once it is settled. */
+  open: string | null;
+  /** How often the agent came back to it without being asked, and when it last did. */
+  raised: number;
+  raised_at: string | null;
+}
+
 export interface Followup {
   id: string;
   kind: 'reminder' | 'check_in';

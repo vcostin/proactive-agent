@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use anyhow::Result;
 use rusqlite::{params, Connection};
 
+use super::notes::load_note;
 use super::store::{cosine, from_blob, row_to_turn};
 use super::{text, EmbedKind, Fact, MemoryStore, Recall, StoredTurn};
 
@@ -12,11 +13,14 @@ use super::{text, EmbedKind, Fact, MemoryStore, Recall, StoredTurn};
 const KEYWORD_BONUS: f32 = 0.3;
 /// Share of the query's keywords a passage must contain to be found without a vector.
 const KEYWORDS_ALONE: f32 = 0.6;
+/// A note is a few sentences long, so a handful says a lot already.
+const MAX_NOTES: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Owner {
     Turn(i64),
     Fact(i64),
+    Note(i64),
 }
 
 struct Hit {
@@ -74,6 +78,7 @@ impl MemoryStore {
                             None => out.turns.push(turn),
                         }
                     }
+                    Owner::Note(seq) if out.notes.len() < MAX_NOTES => out.notes.push(load_note(db, seq)?),
                     _ => {}
                 }
             }
@@ -95,29 +100,31 @@ impl MemoryStore {
         Ok(out)
     }
 
-    /// Everything above the relevance cutoff, best first, one passage per turn or fact.
+    /// Everything above the relevance cutoff, best first, one passage per turn, fact or note.
     fn search(&self, db: &Connection, query: &str, vector: Option<&[f32]>) -> Result<Vec<Hit>> {
         let profile = self.embedding.profile();
         let keywords = keyword_scores(db, query)?;
         let mut best: HashMap<Owner, Hit> = HashMap::new();
         let mut stmt = db.prepare_cached(
-            "SELECT id, turn_seq, fact_seq, CASE WHEN embedder = ?1 THEN embedding END FROM passages",
+            "SELECT id, turn_seq, fact_seq, note_seq, CASE WHEN embedder = ?1 THEN embedding END FROM passages",
         )?;
         let mut rows = stmt.query(params![profile.id])?;
         while let Some(row) = rows.next()? {
             let passage: i64 = row.get(0)?;
             let keyword = keywords.get(&passage).copied().unwrap_or(0.0);
-            let score = match (vector, row.get_ref(3)?.as_blob_or_null()?) {
-                (Some(q), Some(blob)) => cosine(&from_blob(blob), q) + KEYWORD_BONUS * keyword,
-                _ => profile.cutoff + KEYWORD_BONUS * (keyword - KEYWORDS_ALONE),
+            let owner = match (row.get(1)?, row.get(2)?) {
+                (Some(seq), _) => Owner::Turn(seq),
+                (_, Some(seq)) => Owner::Fact(seq),
+                _ => Owner::Note(row.get(3)?),
             };
-            if score < profile.cutoff {
+            let cutoff = if matches!(owner, Owner::Note(_)) { profile.note_cutoff } else { profile.cutoff };
+            let score = match (vector, row.get_ref(4)?.as_blob_or_null()?) {
+                (Some(q), Some(blob)) => cosine(&from_blob(blob), q) + KEYWORD_BONUS * keyword,
+                _ => cutoff + KEYWORD_BONUS * (keyword - KEYWORDS_ALONE),
+            };
+            if score < cutoff {
                 continue;
             }
-            let owner = match row.get::<_, Option<i64>>(1)? {
-                Some(seq) => Owner::Turn(seq),
-                None => Owner::Fact(row.get(2)?),
-            };
             if best.get(&owner).is_none_or(|b| b.score < score) {
                 best.insert(owner, Hit { owner, passage, score });
             }

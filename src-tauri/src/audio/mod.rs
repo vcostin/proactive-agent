@@ -1,11 +1,16 @@
 #![allow(dead_code, unused_imports)]
 pub mod capture;
+pub mod kept_loaded;
+pub mod output;
 pub mod piper_catalog;
 pub mod piper_download;
-pub mod piper_speak;
+pub mod piper_engine;
 pub mod piper_voice;
+pub mod playable;
+pub mod speaker;
+pub mod speech_engine;
+pub mod speech_queue;
 pub mod stt;
-pub mod tts;
 pub mod voice_session;
 
 pub use capture::{
@@ -19,14 +24,13 @@ pub use piper_download::{
     curated_voice_download_urls, download_curated_piper_voice, HttpVoiceFileFetcher,
     VoiceDownloadProgress, VoiceFileFetcher, PIPER_VOICES_HF_V1,
 };
-pub use piper_speak::{clean_for_speech, DebugEventSpeakLog, PiperSpeak, SpeakEngine, SpeakLog};
-pub use piper_voice::{
-    piper_voice_pair_present, preview_piper_voice_request, resolve_piper_voice,
-    PiperVoicePreviewRequest, ResolvedPiperVoice, DEFAULT_PIPER_VOICE_ID,
-    PIPER_VOICE_PREVIEW_SAMPLE,
-};
+pub use output::{DefaultOutput, PlaybackGate};
+pub use piper_engine::PiperEngine;
+pub use piper_voice::piper_voice_pair_present;
+pub use speaker::{EventSpeechLog, Speaker, SpeechLog};
+pub use speech_engine::{Pcm, SpeechEngine, Voices};
+pub use speech_queue::{Pause, SpeechPiece};
 pub use stt::SttClient;
-pub use tts::{PlaybackGate, PlaybackToken, PiperPlayEngine};
 pub use voice_session::{
     CaptureBackend, CpalCaptureBackend, DebugEventSessionLog, SessionLog, TranscriptionMode,
     VoiceSession, VoiceSessionStart,

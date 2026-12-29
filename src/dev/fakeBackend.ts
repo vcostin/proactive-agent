@@ -10,7 +10,7 @@
 import { emit } from '@tauri-apps/api/event';
 import { mockIPC, mockWindows } from '@tauri-apps/api/mocks';
 import type {
-  ChatTurn, Fact, Followup, GenSettings, InternetConfig, ProactivityConfig, WebStep,
+  ChatTurn, Fact, Followup, GenSettings, InternetConfig, Note, ProactivityConfig, WebStep,
 } from '../types.ts';
 import { searchUnfinished } from '../lib/web.ts';
 
@@ -81,6 +81,19 @@ let facts: Fact[] = empty ? [] : [
   { id: 'm3', text: 'Prefers short answers in the morning.', category: 'preferences', created_at: ago(40000) },
 ];
 
+let notes: Note[] = empty ? [] : [
+  {
+    id: 'n1', started_at: at(-1, 18, 2), ended_at: at(-1, 18, 9), topic: 'Preparing for the job interview',
+    summary: 'The user is nervous about the technical questions in the interview. The agent suggested a calm evening of going over two projects and practising out loud.',
+    open: 'how the technical questions went', raised: 0, raised_at: null,
+  },
+  {
+    id: 'n2', started_at: at(-6, 20, 15), ended_at: at(-6, 20, 40), topic: 'Whether to get a dog',
+    summary: 'The user would love a dog but is away three days a week. The agent advised waiting until the new job is settled. The user decided to wait until spring.',
+    open: null, raised: 1, raised_at: at(-4, 19, 30),
+  },
+];
+
 let gen: GenSettings = { temperature: 0.7, top_p: 0.95, context_window_tokens: 8192, thinking: false, gpu_layers: null };
 let proactivity: ProactivityConfig = {
   check_ins: true, max_check_ins_per_day: 3, quiet_start: '22:00', quiet_end: '08:00',
@@ -98,6 +111,7 @@ const voices = [
 let modelFile = '/home/you/models/Qwen3-8B-Q5_K_M.gguf';
 
 let stopRequested = false;
+let speechId = 0;
 
 /** Plays what a message would look up, and says what to answer with. */
 async function lookUp(message: string): Promise<{ steps: WebStep[]; text?: string }> {
@@ -185,7 +199,7 @@ function handle(cmd: string, args: Record<string, unknown>): unknown {
       return result;
     }
     case 'stop_generation': stopRequested = true; return null;
-    case 'reset_chat': history = []; facts = []; return null;
+    case 'reset_chat': history = []; facts = []; notes = []; return null;
 
     case 'get_gen_settings': return { ...gen };
     case 'set_gen_settings': gen = args.settings as GenSettings; return null;
@@ -198,6 +212,8 @@ function handle(cmd: string, args: Record<string, unknown>): unknown {
 
     case 'list_facts': return [...facts];
     case 'forget_fact': facts = facts.filter(f => f.id !== args.id); return null;
+    case 'list_notes': return [...notes];
+    case 'forget_note': notes = notes.filter(n => n.id !== args.id); return null;
     case 'get_memories': return facts.map(f => f.text);
 
     case 'list_followups': return [...followups];
@@ -232,7 +248,9 @@ function handle(cmd: string, args: Record<string, unknown>): unknown {
     }
 
     case 'stop_speaking': return null;
-    case 'speak_text': console.info('[fake] speak:', args.text); return null;
+    case 'begin_reply_speech': return ++speechId;
+    case 'add_reply_speech':
+    case 'speak_next': console.info('[fake] speak:', args.pieces); return null;
     case 'start_voice_input':
       setTimeout(() => void emit('voice_transcript', 'What do I have tomorrow?'), 4000);
       return null;
