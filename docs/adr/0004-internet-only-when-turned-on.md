@@ -21,6 +21,12 @@ enforced in code (`orchestrator/lookup.rs`):
   the user wrote, not what a page said.
 - Marks that a chat template would read as "the user speaks now" are taken out of the text.
 
+*Changed in December 2026, when the prompt began to hold hundreds of turns instead of 20:* the
+conversation counts as touched by the internet until 20 turns after the last look-up. Then the
+answers written since the look-up are taken out of the prompt, so that nothing in it can still
+repeat the page. The user's messages stay, and the page can be read again. Such answers
+are also left out of the notes about discussions, for good.
+
 **No way into the home network.** Every address is checked, again after each redirect, and
 names are resolved by a resolver that only returns public addresses. The connection is made
 to exactly the address that was checked. Proxies from the environment are ignored, because

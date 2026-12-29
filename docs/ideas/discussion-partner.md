@@ -1,6 +1,8 @@
 # Idea: a friend to talk with
 
-Status: **not started.** Written on 29 December 2026, to pick up later.
+Status: **built** in December 2026 ([#2](https://github.com/vcostin/proactive-agent/issues/2)).
+What was decided is in `.scratch/friend/spec.md`, how it works in
+[ARCHITECTURE.md](../../ARCHITECTURE.md). Kept as it was written, before the work began.
 
 ## The idea
 

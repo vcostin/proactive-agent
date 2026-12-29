@@ -6,8 +6,8 @@ asked for, or to ask how your interview went. No account, no API key, no cloud. 
 internet is only used to download its parts, and, if you turn it on, to read the links you
 send and to search the web.
 
-Built with Tauri 2, Rust, React, llama.cpp, Parakeet (speech to text) and Piper
-(text to speech).
+Built with Tauri 2, Rust, React, llama.cpp, Parakeet (speech to text), and Supertonic and
+Piper (text to speech).
 
 ## What it does
 
@@ -19,10 +19,14 @@ Built with Tauri 2, Rust, React, llama.cpp, Parakeet (speech to text) and Piper
   limit, and can be turned off.
 - **Remembers.** Short facts about you are learned from the conversation while you
   pause. You can read them in Settings, make it forget one, or erase everything.
+- **Keeps you company**, if you like. Choose "Friend" in Settings and it talks like one, instead
+  of like an assistant. It notes what you talked about and what stayed open, and can write
+  first once a day, at an hour you choose.
 - **Looks things up**, if you turn it on. Send a link and talk about the page, or ask about
   something recent. The chat shows every page it opened and every search it made.
 - **Listens and speaks**, if you want. Speech runs on the processor, so the graphics
-  card is free for the model. The voices are English.
+  card is free for the model. The natural voices speak English, Romanian, Russian and other
+  languages, and begin while the reply is still being written.
 - **Repairs itself.** "Check setup" finds missing or outdated parts and downloads them
   again, without touching your memory.
 
@@ -94,6 +98,24 @@ What you should know:
 - Pages need room. If answers about long articles are poor, set the context size to 16,384
   tokens under **Settings → Replies**.
 
+## A friend to talk with
+
+Everything here is in **Settings**, and nothing of it is on until you choose it, except the notes.
+
+- **Personality.** "Assistant" is the usual one, "Friend" is for talking, and "My own" is a text
+  you write yourself. You can give it a name. Reminders work the same with each.
+- **Speaking up → Write to me first.** It writes first at about the hour you set. It comes back to
+  something that stayed open, or asks how your day was. Never in quiet hours, and less often
+  when you do not answer.
+- **What we talked about.** A short note about each longer talk appears about half an
+  hour after it. You can delete each one.
+- **Voice.** The "Natural" ones sound much more like a person. The first is a download of
+  about 400 MB. Nothing you say leaves the computer.
+
+It is a program, not a person, and a small model at that. It is told to name the emergency number
+and people who can help when someone sounds hopeless or ill, but it can miss the signs. Its
+Romanian is understandable and at times clumsy.
+
 ## Good to know
 
 - Reminders are only delivered while the app runs. Leave "Keep running in the
@@ -112,7 +134,18 @@ cd src-tauri && cargo test         # back end
 `cargo run --example chat_eval` measures how well a chat model handles reminders,
 check-ins, languages and memory. Run it when you change a prompt or a model.
 
+Add `--personality=friend` to try the friend.
+
 - [SETUP.md](SETUP.md): prerequisites, packaging, where files live, troubleshooting
 - [ARCHITECTURE.md](ARCHITECTURE.md): how it works, and why
 - [CONTEXT.md](CONTEXT.md): the vocabulary used in code and docs
 - [CONTRIBUTING.md](CONTRIBUTING.md) and [ROADMAP.md](ROADMAP.md)
+
+## Licence of the natural voices
+
+The natural voices use Supertonic 3, © 2026 Supertone Inc., under the BigScience Open RAIL-M
+license. Its use restrictions (paragraph 5 and Attachment A) bind every user: among others no
+unlawful or harmful use, no impersonation without consent, no medical advice, and shared output
+must be marked as machine-generated. The sample code is MIT, © 2025 Supertone Inc. License and
+notices: [`src-tauri/licenses/supertonic-3/`](src-tauri/licenses/supertonic-3/). Supertone does
+not endorse this app.

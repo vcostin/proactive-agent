@@ -7,8 +7,28 @@ Local, voice-enabled desktop assistant with persistent memory and proactive foll
 ### Product
 
 **Proactive Agent**:
-The local desktop assistant product: chat, memory, mic voice input (STT), and scheduled follow-ups on the user's machine. Spoken output (TTS) is aspirational/WIP.
+The local desktop assistant product: chat, memory, mic voice input (STT), spoken replies (TTS), and scheduled follow-ups on the user's machine.
 _Avoid_: chatbot, copilot, cloud agent
+
+**Personality**:
+Who the agent is in tone: "Assistant" (default), "Friend", or the user's own text, with an optional name. It never changes how reminders, tools or memory work.
+_Avoid_: persona mode, system prompt (that also holds the technical instructions), character
+
+**Discussion**:
+A stretch of conversation that ends with half an hour without a message.
+_Avoid_: session, thread, chat (the app has one conversation)
+
+**Note**:
+What the agent wrote down about one discussion: topic, summary, and what stayed open. Different from a **fact**, which is a short lasting statement about the user.
+_Avoid_: summary, journal, log
+
+**Open topic**:
+What a note says was left undecided or unfinished. Closed when a later discussion settles it, or after three weeks.
+_Avoid_: task, todo, follow-up
+
+**Daily hello**:
+The message the agent writes first, at about the hour the user chose. Off by default. In Settings it is called "Write to me first, once a day". Neither a reminder nor a check-in.
+_Avoid_: notification, ping, idle check-in
 
 ### Platforms
 
@@ -91,5 +111,5 @@ The product’s primary capability: local chat, memory, and proactive follow-ups
 _Avoid_: voice app, STT-first product
 
 **Voice**:
-Speech capabilities around the Core agent. On the Host OS, **STT** (mic → text) is part of the out-of-box completion bar when that path is already proven. **TTS** (spoken replies) is future/WIP — not required for this iteration’s wizard or Host “done” bar; its architecture may still change. Voice workloads stay on CPU so GPU/VRAM remain for the chat model. On a Guest OS, missing Voice must degrade gracefully — never take down the Core agent.
-_Avoid_: TTV, requiring GPU for STT/TTS, treating TTS as done
+Speech capabilities around the Core agent. On the Host OS, **STT** (mic → text) is part of the out-of-box completion bar when that path is already proven. **TTS** (spoken replies) has two engines: **natural voices** (Supertonic 3, in process) and **simple voices** (Piper, a separate program). Voice workloads stay on CPU so GPU/VRAM remain for the chat model. On a Guest OS, missing Voice must degrade gracefully — never take down the Core agent.
+_Avoid_: TTV, requiring GPU for STT/TTS
