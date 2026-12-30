@@ -5,6 +5,7 @@ pub mod debug;
 pub mod internet;
 pub mod memory;
 pub mod models;
+pub mod personality;
 pub mod proactivity;
 pub mod setup;
 pub mod voice;
@@ -23,7 +24,7 @@ pub(crate) use crate::orchestrator::context::AssembledContext;
 pub(crate) use crate::monitor::SharedEventLog;
 pub(crate) use crate::orchestrator::Agent;
 pub(crate) use crate::{
-    SharedAgent, SharedAudioEnergy, SharedConfig, SharedPiperSpeak, SharedProactivity, SharedSidecars,
+    SharedAgent, SharedAudioEnergy, SharedConfig, SharedProactivity, SharedSidecars,
     SharedSttEngine, SharedVoiceSession,
 };
 

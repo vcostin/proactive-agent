@@ -85,6 +85,21 @@ async fn a_long_turn_is_found_by_any_part_and_returned_as_an_excerpt() {
 }
 
 #[tokio::test]
+async fn the_latest_turns_are_read_up_to_a_size() {
+    let (dir, e) = (TempDir::new(), FakeEmbedder::start().await);
+    e.set_up(false);
+    let m = dir.store(&e);
+    assert!(m.latest_turns(100).unwrap().is_empty());
+    for (i, text) in ["one 45678", "two 45678", "three 678"].into_iter().enumerate() {
+        say(&m, Role::User, text, i as u32).await;
+    }
+    let latest = |bytes| m.latest_turns(bytes).unwrap().into_iter().map(|t| t.content).collect::<Vec<_>>();
+    assert_eq!(latest(100), ["one 45678", "two 45678", "three 678"]);
+    assert_eq!(latest(20), ["two 45678", "three 678"]);
+    assert_eq!(latest(1), ["three 678"], "the latest one is always there");
+}
+
+#[tokio::test]
 async fn turns_saved_while_the_server_was_down_are_embedded_later() {
     let (dir, e) = (TempDir::new(), FakeEmbedder::start().await);
     let m = dir.store(&e);

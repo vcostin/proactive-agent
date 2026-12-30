@@ -1,11 +1,13 @@
 //! Chat model client. Knows the wire protocol, nothing about Tauri or the UI,
 //! so the whole conversation loop can be tested against a fake model.
 
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use futures::StreamExt;
+use regex::Regex;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -160,7 +162,35 @@ impl LlamaCppAdapter {
         }
         body
     }
+
+    /// The tokens with which this server's model begins to think. Asked each time, because
+    /// another model can be behind the same address, and it takes about a millisecond.
+    async fn thought_openers(&self) -> Vec<u64> {
+        let token = |text: &'static str| async move {
+            let ask = self
+                .client
+                .post(format!("{}/tokenize", self.base_url))
+                .timeout(Duration::from_secs(2))
+                .json(&json!({ "content": text, "parse_special": true }));
+            let answer: Value = ask.send().await.ok()?.json().await.ok()?;
+            // Several tokens mean that it is ordinary text to this model.
+            match answer["tokens"].as_array()?.as_slice() {
+                [only] => only.as_u64(),
+                _ => None,
+            }
+        };
+        futures::future::join_all(THOUGHT_OPENERS.map(token)).await.into_iter().flatten().collect()
+    }
 }
+
+/// What opens a thought in Gemma 4 and in Qwen. With thinking off, the prompt for an answer to the
+/// user ends in an empty thought. Gemma then often opens another one, and another, for thousands of tokens that nobody
+/// sees. Without these tokens it also calls the tool for a reminder far more often (16 of 16
+/// tries instead of 7).
+const THOUGHT_OPENERS: [&str; 2] = ["<|channel>", "<think>"];
+/// Of 36 tries at requests that had failed, 33 called the right tool with this. Without it 11 did and
+/// 13 never ended, and with the token forbidden 20 did and 7 wrote nothing or nonsense.
+const AFTER_TOOL_BIAS: f64 = -6.0;
 
 #[async_trait]
 impl ModelAdapter for LlamaCppAdapter {
@@ -169,10 +199,21 @@ impl ModelAdapter for LlamaCppAdapter {
         req: ChatRequest,
         on_delta: &mut (dyn FnMut(Delta) + Send),
     ) -> Result<Completion> {
+        let mut body = Self::body(&req);
+        if !req.thinking {
+            // After a tool result the prompt ends without a thought, and the model opens the empty
+            // one itself. There it must be able to, or it writes nonsense, but not again and again.
+            let after_tool = req.messages.last().is_some_and(|m| m.role == "tool");
+            let bias = if after_tool { json!(AFTER_TOOL_BIAS) } else { json!(false) };
+            let openers = self.thought_openers().await;
+            if !openers.is_empty() {
+                body["logit_bias"] = openers.into_iter().map(|id| json!([id, bias])).collect();
+            }
+        }
         let resp = self
             .client
             .post(format!("{}/v1/chat/completions", self.base_url))
-            .json(&Self::body(&req))
+            .json(&body)
             .send()
             .await
             .context("chat model is not reachable")?;
@@ -188,7 +229,7 @@ impl ModelAdapter for LlamaCppAdapter {
         while let Some(chunk) = stream.next().await {
             for data in lines.push(&chunk.context("chat stream interrupted")?) {
                 if data == "[DONE]" {
-                    return Ok(out);
+                    return Ok(with_written_calls(out, &req.tools));
                 }
                 apply_event(&data, &mut out, on_delta)?;
             }
@@ -197,9 +238,43 @@ impl ModelAdapter for LlamaCppAdapter {
         if out.finish_reason.is_none() {
             bail!("chat model stopped before finishing its reply");
         }
-        Ok(out)
+        Ok(with_written_calls(out, &req.tools))
     }
 }
+
+/// Gemma sometimes leaves out the token that begins a tool call. The server then takes the rest for
+/// text: `call:read_page{about:<|"|>deposit<|"|>,url:<|"|>https://...<|"|>}`. Such calls are taken
+/// out of the text and count as calls.
+fn with_written_calls(mut out: Completion, tools: &[ToolSpec]) -> Completion {
+    static KEY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"([\{,]\s*)([A-Za-z_]\w*)\s*:").expect("static regex"));
+    let starts: Vec<(usize, usize, String)> = WRITTEN_CALL
+        .captures_iter(&out.content)
+        .map(|c| (c.get(0).expect("the match").start(), c.get(1).expect("the name").end(), c[1].to_string()))
+        .collect();
+    let Some(&(first, ..)) = starts.first() else { return out };
+    if !out.tool_calls.is_empty() {
+        out.content.truncate(first);
+        return out;
+    }
+    for (_, end, name) in &starts {
+        // Every second piece is a string.
+        let args: String = out.content[*end..]
+            .split("<|\"|>")
+            .enumerate()
+            .map(|(i, piece)| if i % 2 == 1 { json!(piece).to_string() } else { KEY.replace_all(piece, "$1\"$2\":").into_owned() })
+            .collect();
+        let object = serde_json::Deserializer::from_str(&args).into_iter::<Value>().next().and_then(|v| v.ok());
+        if let Some(object) = object.filter(|_| tools.iter().any(|t| t.name == name)) {
+            let function = FunctionCall { name: name.clone(), arguments: object.to_string() };
+            out.tool_calls.push(ToolCall { kind: function_type(), function, ..Default::default() });
+        }
+    }
+    out.content.truncate(first);
+    out
+}
+
+/// The text of a tool call that the server did not recognise.
+pub static WRITTEN_CALL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bcall:([a-z_]+)\{").expect("static regex"));
 
 /// Splits an SSE byte stream into `data:` payloads. Buffers bytes, not text, so a
 /// multi-byte character split across network chunks survives.
@@ -287,6 +362,21 @@ fn server_message(body: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_tool_call_written_as_text_is_understood() {
+        let tools = [ToolSpec { name: "read_page", description: String::new(), parameters: json!({}) }];
+        let read = |content: &str| with_written_calls(Completion { content: content.into(), ..Default::default() }, &tools);
+        let out = read("Let me look. call:read_page{about:<|\"|>deposit: a \"sum\", in {crowns}<|\"|>,part:2,url:<|\"|>https://a.example/x?b=c<|\"|>}<tool_call|>");
+        assert_eq!(out.content, "Let me look. ");
+        let args: Value = serde_json::from_str(&out.tool_calls[0].function.arguments).unwrap();
+        assert_eq!(args, json!({"about": "deposit: a \"sum\", in {crowns}", "part": 2, "url": "https://a.example/x?b=c"}));
+        // Not one that does not exist, and nothing that is cut off.
+        for (text, shown) in [("call:format_disk{now:true}", ""), ("call:read_page{url:<|\"|>htt", ""), ("I will call: you", "I will call: you")] {
+            let out = read(text);
+            assert!(out.tool_calls.is_empty() && out.content == shown, "{text}: {out:?}");
+        }
+    }
+
     fn run(events: &[&str]) -> (Completion, Vec<Delta>) {
         let mut out = Completion::default();
         let mut seen = Vec::new();
@@ -294,6 +384,33 @@ mod tests {
             apply_event(e, &mut out, &mut |d| seen.push(d)).unwrap();
         }
         (out, seen)
+    }
+
+    #[tokio::test]
+    async fn a_second_thought_is_forbidden_when_thinking_is_off_and_made_unlikely_after_a_tool() {
+        use crate::orchestrator::testing::{serve, Response};
+        let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let seen = bodies.clone();
+        let server = serve(move |path, body| {
+            let body: Value = serde_json::from_str(&body).unwrap();
+            let response = if path == "/tokenize" {
+                Response::json(200, json!({ "tokens": if body["content"] == "<|channel>" { vec![100] } else { vec![5, 6, 7] } }))
+            } else {
+                seen.lock().unwrap().push(body);
+                let text = "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                Response { status: 200, content_type: "text/event-stream", chunks: vec![(Duration::ZERO, text.into())] }
+            };
+            std::future::ready(response)
+        });
+        let model = LlamaCppAdapter::new(server.await.unwrap().port);
+        for (thinking, last) in [(false, "user"), (true, "user"), (false, "tool")] {
+            let request = ChatRequest { thinking, messages: vec![Message::new(last, "x")], ..Default::default() };
+            assert_eq!(model.chat(request, &mut |_| {}).await.unwrap().content, "Hi");
+        }
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies[0]["logit_bias"], json!([[100, false]]));
+        assert!(bodies[1].get("logit_bias").is_none());
+        assert_eq!(bodies[2]["logit_bias"], json!([[100, AFTER_TOOL_BIAS]]));
     }
 
     #[test]

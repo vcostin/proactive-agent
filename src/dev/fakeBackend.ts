@@ -10,8 +10,10 @@
 import { emit } from '@tauri-apps/api/event';
 import { mockIPC, mockWindows } from '@tauri-apps/api/mocks';
 import type {
-  ChatTurn, Fact, Followup, GenSettings, InternetConfig, ProactivityConfig, WebStep,
+  ChatTurn, Fact, Followup, GenSettings, InternetConfig, Note, PersonalitySettings, ProactivityConfig,
+  WebStep,
 } from '../types.ts';
+import { personalityProblem } from '../lib/personality.ts';
 import { searchUnfinished } from '../lib/web.ts';
 
 const params = new URLSearchParams(location.search);
@@ -81,22 +83,61 @@ let facts: Fact[] = empty ? [] : [
   { id: 'm3', text: 'Prefers short answers in the morning.', category: 'preferences', created_at: ago(40000) },
 ];
 
+let notes: Note[] = empty ? [] : [
+  {
+    id: 'n1', started_at: at(-1, 18, 2), ended_at: at(-1, 18, 9), topic: 'Preparing for the job interview',
+    summary: 'The user is nervous about the technical questions in the interview. The agent suggested a calm evening of going over two projects and practising out loud.',
+    open: 'how the technical questions went', raised: 0, raised_at: null,
+  },
+  {
+    id: 'n2', started_at: at(-6, 20, 15), ended_at: at(-6, 20, 40), topic: 'Whether to get a dog',
+    summary: 'The user would love a dog but is away three days a week. The agent advised waiting until the new job is settled. The user decided to wait until spring.',
+    open: null, raised: 1, raised_at: at(-4, 19, 30),
+  },
+];
+
 let gen: GenSettings = { temperature: 0.7, top_p: 0.95, context_window_tokens: 8192, thinking: false, gpu_layers: null };
 let proactivity: ProactivityConfig = {
   check_ins: true, max_check_ins_per_day: 3, quiet_start: '22:00', quiet_end: '08:00',
   desktop_notifications: true, keep_running_in_background: true,
+  daily_hello: false, hello_time: '19:30',
 };
 let internet: InternetConfig = {
   read_links: false, search: false, search_service: 'wikipedia', searxng_url: '', tavily_key: '',
 };
+let personality: PersonalitySettings = {
+  personality: 'assistant', agent_name: '', own_text: '',
+  assistant_text: 'You are the user\'s personal assistant, warm and practical. Keep replies short.',
+  friend_text: 'You are the user\'s friend, someone to talk with in the evening. You have opinions of your own.',
+};
 let voiceId = 'en_US-lessac-medium';
 const voices = [
-  { id: 'en_US-lessac-medium', label: 'Lessac', locale: 'en-US', installed: true },
-  { id: 'en_GB-alba-medium', label: 'Alba', locale: 'en-GB', installed: false },
+  ...['Anna', 'Maria', 'Victor'].map((label, i) => ({
+    id: `supertonic-3-${i}`, label, about: i < 2 ? 'Woman' : 'Man', kind: 'natural',
+    languages: ['English', 'Romanian', 'Russian'], installed: false, download_bytes: 398_646_995, needs_consent: true,
+  })),
+  { id: 'en_US-lessac-medium', label: 'Lessac', about: 'American accent', kind: 'simple', languages: ['English'], installed: true, download_bytes: 0, needs_consent: false },
+  { id: 'en_GB-cori-medium', label: 'Cori', about: 'British accent', kind: 'simple', languages: ['English'], installed: false, download_bytes: 63_536_345, needs_consent: false },
 ];
+
+async function downloadVoice(id: string) {
+  const voice = voices.find(v => v.id === id)!;
+  const total = voice.download_bytes;
+  for (let part = 0; part <= 10 && total; part++) {
+    await emit('download_progress', { filename: voice.label, downloaded: total * part / 10, total, done: part === 10, voice_id: id });
+    await sleep(200);
+  }
+  for (const v of voices) {
+    if (v.id === id) Object.assign(v, { installed: true, download_bytes: 0 });
+    else if (v.kind === 'natural' && voice.kind === 'natural' && !v.installed) v.download_bytes = 292_000;
+    if (v.kind === voice.kind) v.needs_consent = false;
+  }
+  return null;
+}
 let modelFile = '/home/you/models/Qwen3-8B-Q5_K_M.gguf';
 
 let stopRequested = false;
+let speechId = 0;
 
 /** Plays what a message would look up, and says what to answer with. */
 async function lookUp(message: string): Promise<{ steps: WebStep[]; text?: string }> {
@@ -184,7 +225,7 @@ function handle(cmd: string, args: Record<string, unknown>): unknown {
       return result;
     }
     case 'stop_generation': stopRequested = true; return null;
-    case 'reset_chat': history = []; facts = []; return null;
+    case 'reset_chat': history = []; facts = []; notes = []; return null;
 
     case 'get_gen_settings': return { ...gen };
     case 'set_gen_settings': gen = args.settings as GenSettings; return null;
@@ -197,6 +238,8 @@ function handle(cmd: string, args: Record<string, unknown>): unknown {
 
     case 'list_facts': return [...facts];
     case 'forget_fact': facts = facts.filter(f => f.id !== args.id); return null;
+    case 'list_notes': return [...notes];
+    case 'forget_note': notes = notes.filter(n => n.id !== args.id); return null;
     case 'get_memories': return facts.map(f => f.text);
 
     case 'list_followups': return [...followups];
@@ -216,6 +259,15 @@ function handle(cmd: string, args: Record<string, unknown>): unknown {
       return null;
     case 'quit_app': throw 'The fake backend cannot quit. Close the browser tab.';
 
+    case 'get_personality_settings': return { ...personality };
+    case 'set_personality_settings': {
+      const next = { ...personality, ...args.settings as Partial<PersonalitySettings> };
+      const problem = personalityProblem(next, personality);
+      if (problem) throw `Not possible: ${problem}`;
+      personality = next;
+      return null;
+    }
+
     case 'get_internet_settings': return { ...internet };
     case 'set_internet_settings': {
       const next = args.settings as InternetConfig;
@@ -231,7 +283,9 @@ function handle(cmd: string, args: Record<string, unknown>): unknown {
     }
 
     case 'stop_speaking': return null;
-    case 'speak_text': console.info('[fake] speak:', args.text); return null;
+    case 'begin_reply_speech': return ++speechId;
+    case 'add_reply_speech':
+    case 'speak_next': console.info('[fake] speak:', args.pieces); return null;
     case 'start_voice_input':
       setTimeout(() => void emit('voice_transcript', 'What do I have tomorrow?'), 4000);
       return null;
@@ -240,8 +294,10 @@ function handle(cmd: string, args: Record<string, unknown>): unknown {
     case 'list_curated_voices': return voices.map(v => ({ ...v }));
     case 'get_tts_voice': return voiceId;
     case 'set_tts_voice': voiceId = args.voiceId as string; return null;
-    case 'download_curated_voice': voices.find(v => v.id === args.voiceId)!.installed = true; return null;
-    case 'preview_voice': return null;
+    case 'download_curated_voice':
+    case 'preview_voice': return downloadVoice(args.voiceId as string);
+    case 'get_voice_license': return 'The license of the natural voices.\n'.repeat(60);
+    case 'prepare_speech': return null;
 
     case 'get_setup_status': return {
       ready: true, chat_model: modelFile, embed_model_ready: true, stt_model_ready: true,

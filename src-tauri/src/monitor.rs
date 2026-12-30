@@ -305,7 +305,7 @@ pub async fn run_monitor_loop(
             let confirmed = {
                 let entry = pending.entry(name.to_string()).or_insert((state.clone(), 0));
                 if entry.0 == state {
-                    entry.1 += 1;
+                    entry.1 = entry.1.saturating_add(1);
                 } else {
                     *entry = (state.clone(), 1);
                 }

@@ -74,8 +74,8 @@ function DevTools() {
     <>
       <div className="button-row">
         <button type="button" onClick={() => run(async () => {
-          await api.speak('Hello. Voice synthesis is working.');
-          return 'speak_text ok — check the [AUDIO] log';
+          await api.speakNext([{ text: 'Hello. Voice synthesis is working.', pause: 'sentence' }]);
+          return 'speak_next ok — check the [AUDIO] log';
         })}>
           Test voice
         </button>

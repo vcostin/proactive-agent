@@ -10,7 +10,7 @@ use super::adapter::{Message, ToolSpec};
 use super::clock::{Clock, LocalTime};
 use super::prompt;
 use super::server::ModelServer;
-use crate::memory::{Fact, Recall, Role, StoredTurn};
+use crate::memory::{Fact, Note, Recall, Role, StoredTurn};
 use crate::proactivity::Followup;
 
 /// A labelled part of the prompt with its size, for the debug view.
@@ -75,7 +75,7 @@ pub struct Prompt {
 }
 
 /// Chat template markup and timestamps around one message.
-const PER_MESSAGE: usize = 20;
+pub(super) const PER_MESSAGE: usize = 20;
 /// Pending follow-ups listed in the prompt; `list_followups` shows the rest.
 const MAX_FOLLOWUPS: usize = 8;
 
@@ -88,16 +88,17 @@ pub async fn fit(parts: Parts, limits: Limits, server: &dyn ModelServer, clock: 
     }
     let mut facts: Vec<String> = recall.facts.iter().chain(&other_facts).map(|f| prompt::fact_line(f, clock)).collect();
     let mut recalled: Vec<String> = recall.turns.iter().map(|t| prompt::recalled_line(t, clock)).collect();
+    let mut notes: Vec<String> = recall.notes.iter().map(|n| prompt::note_line(n, clock)).collect();
     let pending: Vec<String> =
         followups.iter().take(MAX_FOLLOWUPS).map(|f| prompt::followup_line(f, clock)).collect();
 
-    let tools_text = tools.iter().map(|t| format!("{} {} {}", t.name, t.description, t.parameters)).collect();
     let turn_texts: Vec<String> = history.iter().map(|t| t.content.clone()).collect();
-    let (fixed, input_size, mut fact_sizes, mut recalled_sizes, mut turn_sizes) = tokio::join!(
-        count(server, vec![system.clone(), tools_text, now.clone(), pending.join("\n"), pages.join("\n")]),
+    let (fixed, input_size, mut fact_sizes, mut recalled_sizes, mut note_sizes, mut turn_sizes) = tokio::join!(
+        count(server, vec![system.clone(), tools_text(&tools), now.clone(), pending.join("\n"), pages.join("\n")]),
         count(server, vec![input.clone()]),
         count(server, facts.clone()),
         count(server, recalled.clone()),
+        count(server, notes.clone()),
         count(server, turn_texts),
     );
     for n in &mut turn_sizes {
@@ -116,39 +117,45 @@ pub async fn fit(parts: Parts, limits: Limits, server: &dyn ModelServer, clock: 
     let budget = budget - input_size;
 
     let sum = |v: &[usize]| v.iter().sum::<usize>();
-    if sum(&fact_sizes) + sum(&recalled_sizes) + sum(&turn_sizes) > budget {
-        // Turns beyond the wanted number are a bonus for the prompt cache, so they go first.
-        let extra = history.len().saturating_sub(limits.keep_turns);
+    if sum(&fact_sizes) + sum(&recalled_sizes) + sum(&note_sizes) + sum(&turn_sizes) > budget {
+        // Older turns go first, and a good part of them at once: giving up a little on every
+        // message would change the start of the prompt each time and defeat the prompt cache.
+        let room = budget.saturating_sub(sum(&fact_sizes) + sum(&recalled_sizes) + sum(&note_sizes));
+        let extra = excess(&turn_sizes, room / 2).min(history.len().saturating_sub(limits.keep_turns));
         history.drain(..extra);
         turn_sizes.drain(..extra);
-        // Then memories: facts that did not match the message, then past messages, then the
-        // facts that did match.
-        while sum(&fact_sizes) + sum(&recalled_sizes) + sum(&turn_sizes) > budget {
+        // Then memories: facts that did not match the message, then past messages, then notes,
+        // which say more in less room, then the facts that did match.
+        while sum(&fact_sizes) + sum(&recalled_sizes) + sum(&note_sizes) + sum(&turn_sizes) > budget {
             if fact_sizes.len() > recall.facts.len() {
                 fact_sizes.pop();
                 facts.pop();
             } else if recalled_sizes.pop().is_some() {
                 recalled.pop();
+            } else if note_sizes.pop().is_some() {
+                notes.pop();
             } else if fact_sizes.pop().is_some() {
                 facts.pop();
             } else {
                 break;
             }
         }
+        // And only then the latest turns, with a margin for the same reason as above.
         if sum(&turn_sizes) > budget {
-            // Then the oldest turns, with a margin: trimming a little on every message
-            // would change the start of the prompt each time and defeat the prompt cache.
-            let mut drop = 0;
-            while sum(&turn_sizes[drop..]) > budget * 3 / 4 {
-                drop += 1;
-            }
+            let drop = excess(&turn_sizes, budget * 3 / 4);
             history.drain(..drop);
             turn_sizes.drain(..drop);
         }
     }
 
-    let used = sum(&fact_sizes) + sum(&recalled_sizes) + sum(&turn_sizes);
-    let block = prompt::context_block(&now, &facts, &recalled, &pending, &pages);
+    // Only now is it known which turns stay. A note that lost no turn says nothing new.
+    for i in (0..notes.len()).rev().filter(|i| still_there(&recall.notes[*i], &history)) {
+        notes.remove(i);
+        note_sizes.remove(i);
+    }
+
+    let used = sum(&note_sizes) + sum(&fact_sizes) + sum(&recalled_sizes) + sum(&turn_sizes);
+    let block = prompt::context_block(&now, &facts, &notes, &recalled, &pending, &pages);
     let last = format!("{block}\n\n{input}");
     let mut messages = vec![Message::new("system", system.clone())];
     messages.extend(history_messages(&history, clock));
@@ -162,7 +169,7 @@ pub async fn fit(parts: Parts, limits: Limits, server: &dyn ModelServer, clock: 
         inspect: AssembledContext {
             persona: inspect_block("persona", system, system_size),
             semantic: inspect_block("semantic", facts.join("\n"), sum(&fact_sizes)),
-            episodic: inspect_block("episodic", recalled.join("\n"), sum(&recalled_sizes)),
+            episodic: inspect_block("episodic", [notes, recalled].concat().join("\n"), sum(&note_sizes) + sum(&recalled_sizes)),
             recent_turns: history
                 .iter()
                 .map(|t| Turn { role: t.role.as_str().into(), content: t.content.clone() })
@@ -171,6 +178,26 @@ pub async fn fit(parts: Parts, limits: Limits, server: &dyn ModelServer, clock: 
             assembled_at: clock.now(),
         },
     })
+}
+
+/// Whether every turn of the discussion is in the prompt, which holds the latest turns.
+fn still_there(note: &Note, history: &[StoredTurn]) -> bool {
+    history.first().is_some_and(|t| t.created_at <= note.started_at)
+}
+
+/// How many of the oldest `sizes` have to go for the rest to take at most `room`.
+fn excess(sizes: &[usize], room: usize) -> usize {
+    let mut left: usize = sizes.iter().sum();
+    let too_much = |size: &&usize| {
+        let go = left > room;
+        left -= if go { **size } else { 0 };
+        go
+    };
+    sizes.iter().take_while(too_much).count()
+}
+
+pub(super) fn tools_text(tools: &[ToolSpec]) -> String {
+    tools.iter().map(|t| format!("{} {} {}", t.name, t.description, t.parameters)).collect()
 }
 
 /// A pause after which the model is told when the conversation went on, so that
@@ -233,8 +260,8 @@ impl Exchange {
         self.prompt.iter().chain(&self.rounds).cloned().collect()
     }
 
-    pub fn into_parts(self) -> Parts {
-        self.parts
+    pub fn parts(&self) -> &Parts {
+        &self.parts
     }
 
     /// Tokens left for what the model writes next.

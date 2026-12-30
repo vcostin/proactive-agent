@@ -30,16 +30,24 @@ export interface DownloadProgress {
   downloaded: number;
   total: number;
   done: boolean;
-  /** Set for curated Piper voice downloads. */
+  /** Set for downloads of voices. */
   voice_id?: string;
 }
 
-/** Curated Piper voice row for Settings/Voice picker. */
+/** A voice as Settings shows it. */
 export interface CuratedPiperVoice {
   id: string;
   label: string;
-  locale: string;
+  /** What tells it apart: "British accent", "Woman". */
+  about: string;
+  kind: 'natural' | 'simple';
+  /** English names of the languages it speaks. */
+  languages: string[];
   installed: boolean;
+  /** What is still to be downloaded. */
+  download_bytes: number;
+  /** The user has to agree to its terms of use before the download. */
+  needs_consent: boolean;
 }
 
 export interface PrerequisiteCheck {
@@ -124,6 +132,20 @@ export interface Fact {
   created_at: string;
 }
 
+/** A note about a discussion that is over. */
+export interface Note {
+  id: string;
+  started_at: string;
+  ended_at: string;
+  topic: string;
+  summary: string;
+  /** What stayed open; null if nothing did, or once it is settled. */
+  open: string | null;
+  /** How often the agent came back to it without being asked, and when it last did. */
+  raised: number;
+  raised_at: string | null;
+}
+
 export interface Followup {
   id: string;
   kind: 'reminder' | 'check_in';
@@ -140,6 +162,24 @@ export interface ProactivityConfig {
   quiet_end: string;
   desktop_notifications: boolean;
   keep_running_in_background: boolean;
+  /** Write first, about once a day at `hello_time` (HH:MM). */
+  daily_hello: boolean;
+  hello_time: string;
+}
+
+export type Personality = 'assistant' | 'friend' | 'custom';
+
+export interface PersonalityConfig {
+  personality: Personality;
+  /** Empty: it has no name. */
+  agent_name: string;
+  /** The user's own text, also while another personality is chosen. */
+  own_text: string;
+}
+
+export interface PersonalitySettings extends PersonalityConfig {
+  assistant_text: string;
+  friend_text: string;
 }
 
 export interface InternetConfig {

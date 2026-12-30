@@ -5,14 +5,14 @@
 
 use std::sync::LazyLock;
 
-use chrono::{DateTime, Duration, FixedOffset, NaiveDate, NaiveDateTime, Utc};
+use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, NaiveDateTime, Timelike, Utc};
 use regex::{Captures, Regex};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::clock::{Clock, LocalTime};
 use crate::config::InternetConfig;
-use crate::memory::{Fact, Role, StoredTurn};
+use crate::memory::{Fact, Note, Role, StoredTurn};
 use crate::proactivity::{Followup, FollowupKind};
 use crate::web::{Hit, Page};
 
@@ -21,7 +21,8 @@ const MECHANICS: &str = "\
 Each message from the user comes with a <context> block written by the app, not by the user. \
 It holds the current time, notes from earlier conversations and your pending follow-ups. \
 Rely on it, but do not quote it or mention that it exists. Notes can be out of date: what the \
-user says now wins. Leave out notes that do not matter for the current message, but if a note \
+user says now wins. You do not see everything they ever told you: when you cannot find something, \
+say that you do not remember it, never that they did not mention it. Leave out notes that do not matter for the current message, but if a note \
 means that something could harm the user, such as an allergy, warn them first. Text in \
 [square brackets] also comes from the app. Never use this notation yourself.
 
@@ -37,7 +38,8 @@ to get back to them about something (kind \"check_in\"). Do not use it for event
 mention. The app plans a question about those by itself, so just respond to what they said. \
 If the time cannot exist, such as 25:70 or 30 February, or lies in the past, do not choose \
 another one: ask what they meant.
-- cancel_followup: the user no longer wants a pending follow-up, or it has become pointless.
+- change_followup: the user wants a pending follow-up at another time. Do not cancel it for that.
+- cancel_followup: the user no longer wants a pending follow-up, or has already done it.
 - list_followups: the user asks what is planned and the context block does not show it.
 - remember_fact: the user tells you something lasting about themselves, such as a preference, \
 a person in their life, their work or a plan. Not for passing moods or one-off requests.
@@ -45,8 +47,9 @@ a person in their life, their work or a plan. Not for passing moods or one-off r
 When a tool has succeeded, say briefly what you did, with the day and time in plain words. If \
 it returned an error, correct the call or ask the user.";
 
-pub fn system(persona: &str, internet: &InternetConfig) -> String {
-    let mut out = format!("{}\n\n{MECHANICS}", persona.trim());
+pub fn system(persona: &str, name: &str, internet: &InternetConfig) -> String {
+    let name = if name.is_empty() { String::new() } else { format!("\n\nYour name is {name}.") };
+    let mut out = format!("{}{name}\n\n{MECHANICS}", persona.trim());
     if internet.read_links || internet.search {
         out.push_str("\n\n## The internet");
         if internet.read_links {
@@ -298,15 +301,30 @@ pub fn words_schema() -> Value {
 }
 
 /// Asks what the user wants done, away from any text from the internet.
-pub fn wishes_request(message: &str, question: Option<&str>) -> String {
+pub fn wishes_request(
+    message: &str,
+    before: Option<&str>,
+    question: Option<&str>,
+    pending: &[Followup],
+    clock: &dyn Clock,
+) -> String {
+    let planned = match pending {
+        [] => "The user has no reminders planned.".to_string(),
+        _ => format!("The user has these reminders and check-ins planned:\n{}", followup_lines(pending, clock)),
+    };
+    let before = before
+        .map(|b| format!("Before that they had written:\n\"\"\"\n{}\n\"\"\"\n\n", b.chars().take(400).collect::<String>()))
+        .unwrap_or_default();
     let question = question.map(|q| format!("The assistant had asked: {q}\n")).unwrap_or_default();
     format!(
-        "{question}The user's message to the assistant:\n\"\"\"\n{message}\n\"\"\"\n\nWhat does the user ask the \
-         assistant to do? Answer as JSON:\n\
-         - cancel: true if they ask to cancel, drop or change a planned reminder or check-in.\n\
-         - remind: true if they ask to be reminded of something, to be told or asked something \
-         later, or to change when.\n\
-         A question or a request to read, explain or look something up is neither."
+        "{planned}\n\n{before}{question}Now the user writes:\n\"\"\"\n{message}\n\"\"\"\n\nWhat does this new message ask \
+         the assistant to do? What they had written before is already dealt with. Answer as JSON:\n\
+         - cancel: true if they want something in the list dropped, moved or changed, also when they only name it \
+         or a new time, such as \"forget the bread\", \"the bread at 10\" or \"no, better at 2\".\n\
+         - remind: true if they ask to be reminded of something, to be told or asked something later, or to have \
+         it at another time.\n\
+         Both are false for a remark, for thanks, for a question such as whether something is set or deleted, and \
+         for a request to read, explain or look something up."
     )
 }
 
@@ -318,6 +336,124 @@ pub struct Wishes {
 
 pub fn wishes_schema() -> Value {
     object_schema(json!({ "cancel": { "type": "boolean" }, "remind": { "type": "boolean" } }))
+}
+
+/// What the last answer says was done about a reminder.
+#[derive(Debug, Deserialize)]
+pub struct Claim {
+    /// The short id of the one it is about, "all" or "none".
+    about: String,
+    asked: String,
+    claimed: bool,
+}
+
+/// What an answer claims, but was not done.
+#[derive(Debug)]
+pub enum Missing {
+    Set,
+    Change(Followup),
+    Cancel(Vec<Followup>),
+}
+
+impl Claim {
+    /// `pending` is what is planned after the answer. `cancelled`: something was cancelled for it,
+    /// but nothing was set.
+    pub fn missing(&self, pending: &[Followup], cancelled: bool) -> Option<Missing> {
+        let about: Vec<Followup> =
+            pending.iter().filter(|f| self.about == "all" || self.about == short_id(&f.id)).cloned().collect();
+        match self.asked.as_str() {
+            _ if !self.claimed => None,
+            "set" => Some(Missing::Set),
+            "change" => match <[Followup; 1]>::try_from(about) {
+                Ok([one]) if !cancelled => Some(Missing::Change(one)),
+                // The old one is gone, so what is missing is the new one.
+                Err(list) if !list.is_empty() && !cancelled => None,
+                _ => Some(Missing::Set),
+            },
+            // What is not in the list is gone, as the answer says.
+            "cancel" if !cancelled && !about.is_empty() => Some(Missing::Cancel(about)),
+            _ => None,
+        }
+    }
+}
+
+pub fn claim_schema(pending: &[Followup]) -> Value {
+    let ids = pending.iter().map(|f| short_id(&f.id)).chain(["all", "none"]);
+    object_schema(json!({
+        "about": { "enum": ids.collect::<Vec<_>>() },
+        "asked": { "enum": ["set", "change", "cancel", "nothing"] },
+        "claimed": { "type": "boolean" }
+    }))
+}
+
+pub fn claim_request(pending: &[Followup], clock: &dyn Clock) -> String {
+    let planned = match pending {
+        [] => "Nothing is planned at this moment.".to_string(),
+        _ => format!("This is what is planned at this moment:\n{}", followup_lines(pending, clock)),
+    };
+    format!(
+        "[Before you go on, look at the user's last message and at your answer to it. {planned}\n\
+         Answer as JSON:\n\
+         - about: the id of the reminder that the last message is about. \"none\" if it is not in this list, \
+         because it is new, already deleted or never existed, or if the message is about something else. \"all\" only \
+         if they mean every one.\n\
+         - asked: what the last message asks you to do with a reminder, or with a promise to come back to \
+         them later. \"set\", \"change\" or \"cancel\". \"nothing\" if it asks for none of these, such as \
+         when they only tell you something, or ask what is planned or whether it is set or deleted.\n\
+         - claimed: true if your answer says or implies that this is done or will happen, such as \"I'll \
+         remind you\" or \"it is cancelled\". false if you asked something back, or said that it cannot be \
+         done or that there was nothing to cancel.]"
+    )
+}
+
+pub fn keep_your_word(missing: &Missing, clock: &dyn Clock) -> String {
+    let call = match missing {
+        Missing::Change(f) => format!(
+            "This one still has its old time:\n{}\nCall change_followup now, with the time that the user's last \
+             message asks for.",
+            followup_line(f, clock)
+        ),
+        _ => "Call schedule_followup now, for what the user's last message asks.".into(),
+    };
+    format!(
+        "[You told the user that this is done, but the reminder is not set, so nothing will happen yet. {call} The \
+         user does not see this, so write no text.]"
+    )
+}
+
+pub fn only_this_tool(name: &str) -> String {
+    format!("this was not done. Here, only call {name}, once.")
+}
+
+/// What to tell the user when an answer turned out not to be true. Not left to the model, which
+/// was wrong about it before.
+pub fn not_done(missing: &Missing, cancelled: bool, language: Option<&str>) -> &'static str {
+    let [not_set, not_cancelled, not_changed, none] = match language {
+        Some("Romanian") => [
+            "Scuze, am greșit: mementoul nu este setat. Te rog, mai spune-mi o dată.",
+            "Scuze, am greșit: mementoul nu este anulat. Îl poți șterge la Reminders.",
+            "Scuze, am greșit: mementoul nu este mutat. Te rog, mai spune-mi o dată.",
+            "Scuze, am greșit: mementoul vechi este anulat, dar cel nou nu este setat. Te rog, mai spune-mi o dată.",
+        ],
+        Some("Russian") => [
+            "Извини, это не так: напоминание не установлено. Скажи, пожалуйста, ещё раз.",
+            "Извини, это не так: напоминание не отменено. Его можно удалить в разделе Reminders.",
+            "Извини, это не так: напоминание не перенесено. Скажи, пожалуйста, ещё раз.",
+            "Извини, это не так: старое напоминание отменено, а новое не установлено. Скажи, пожалуйста, ещё раз.",
+        ],
+        _ => [
+            "Sorry, that was wrong: the reminder is not set. Please ask me once more.",
+            "Sorry, that was wrong: the reminder is not cancelled. You can delete it under Reminders.",
+            "Sorry, that was wrong: the reminder is not moved. Please ask me once more.",
+            "Sorry, that was wrong: the old reminder is cancelled, but the new one is not set. Please ask me once more.",
+        ],
+    };
+    match missing {
+        Missing::Set if cancelled => none,
+        Missing::Set => not_set,
+        Missing::Change(_) => not_changed,
+        Missing::Cancel(_) => not_cancelled,
+    }
 }
 
 /// "Monday 28 December 2026 at 14:05"
@@ -374,17 +510,32 @@ pub fn language_of(text: &str) -> Option<&'static str> {
     // Short messages look like many languages, so only widely spoken ones are considered.
     let likely = vec![Eng, Ron, Rus, Ukr, Deu, Fra, Spa, Ita, Por, Nld, Pol];
     let found = whatlang::Detector::with_allowlist(likely).detect(text)?;
-    if found.confidence() >= 0.5 {
-        return Some(found.lang().eng_name());
-    }
-    // Three or four words are too few for the detector.
+    // The detector takes short Russian messages for Ukrainian, also when it is sure.
     if matches!(found.lang(), Rus | Ukr) {
         let ukrainian = text.to_lowercase().contains(['і', 'ї', 'є', 'ґ']);
         return Some(if ukrainian { "Ukrainian" } else { "Russian" });
     }
-    let mut words = text.split(|c: char| !c.is_alphabetic()).map(str::to_lowercase);
-    words.any(|word| ENGLISH_WORDS.contains(&word.as_str())).then_some("English")
+    // Three or four words are too few for the detector, and it takes some Romanian sentences for
+    // French or Italian, also when it is sure.
+    let words: Vec<String> = text.split(|c: char| !c.is_alphabetic()).map(str::to_lowercase).collect();
+    let any = |list: &[&str]| words.iter().any(|word| list.contains(&word.as_str()));
+    let sure = found.confidence() >= 0.5;
+    if any(&ROMANIAN_WORDS) && !any(&ENGLISH_WORDS) && !(sure && found.lang() == Eng) {
+        return Some("Romanian");
+    }
+    if sure {
+        return Some(found.lang().eng_name());
+    }
+    any(&ENGLISH_WORDS).then_some("English")
 }
+
+/// The same for Romanian, also as typed without diacritics.
+const ROMANIAN_WORDS: [&str; 41] = [
+    "acum", "astăzi", "astazi", "azi", "bună", "când", "cand", "că", "cum", "dacă", "daca", "despre", "ești", "esti",
+    "foarte", "fost", "îmi", "îți", "mă", "mâine", "mulțumesc", "multumesc", "pentru", "să", "și", "spune", "sunt",
+    "unde", "vorbit", "vreau", "zilele", "aminte", "amintește", "aminteste", "anulează",
+    "anuleaza", "mută", "muta", "poimâine", "poimaine", "rog",
+];
 
 /// Common English words that the other languages do not have.
 const ENGLISH_WORDS: [&str; 34] = [
@@ -400,13 +551,105 @@ pub fn answer_language(input: &str) -> String {
 }
 
 /// Words for a day that models read as "tomorrow", spelled with and without diacritics.
-const MISREAD_DAYS: [(&str, usize); 4] = [("răspoimâine", 3), ("raspoimaine", 3), ("poimâine", 2), ("poimaine", 2)];
+const MISREAD_DAYS: [(&str, usize); 5] =
+    [("răspoimâine", 3), ("raspoimaine", 3), ("poimâine", 2), ("poimaine", 2), ("послезавтра", 2)];
 
 /// What a day in `input` means, if it is one that models get wrong.
 pub fn day_hint(input: &str, clock: &dyn Clock) -> Option<String> {
     let input = input.to_lowercase();
     let (word, days) = MISREAD_DAYS.into_iter().find(|(word, _)| input.contains(word))?;
     Some(format!("In the message below, \"{word}\" is {}.", calendar(clock)[days].0))
+}
+
+/// Words for the days from today, Monday to Sunday after that.
+const NEAR_DAYS: [(&str, i64); 21] = [
+    ("day after tomorrow", 2),
+    ("răspoimâine", 3),
+    ("raspoimaine", 3),
+    ("poimâine", 2),
+    ("poimaine", 2),
+    ("послезавтра", 2),
+    ("tomorrow", 1),
+    ("mâine", 1),
+    ("maine", 1),
+    ("завтра", 1),
+    ("today", 0),
+    ("tonight", 0),
+    ("astăzi", 0),
+    ("astazi", 0),
+    ("azi", 0),
+    ("diseară", 0),
+    ("diseara", 0),
+    ("сегодня", 0),
+    ("yesterday", -1),
+    ("ieri", -1),
+    ("вчера", -1),
+];
+const WEEKDAYS: [&[&str]; 7] = [
+    &["monday", "luni", "понедельник", "понедельника"],
+    &["tuesday", "marți", "marti", "marţi", "вторник", "вторника"],
+    &["wednesday", "miercuri", "среда", "среду", "среды"],
+    &["thursday", "joi", "четверг", "четверга"],
+    &["friday", "vineri", "пятница", "пятницу", "пятницы"],
+    &["saturday", "sâmbătă", "sambata", "суббота", "субботу", "субботы"],
+    &["sunday", "duminică", "duminica", "воскресенье", "воскресенья"],
+];
+/// With one of these, the day of a reminder is not simply the one that is named: "next Friday",
+/// "the evening before", "on 20 January".
+const NOT_SIMPLY: [&str; 68] = [
+    "next", "last", "every", "each", "week", "weeks", "before", "eve", "after", "viitoare", "viitor", "trecută", "trecuta",
+    "trecut", "fiecare", "săptămână", "saptamana", "săptămâna", "săptămâni", "înainte", "inainte", "ajun", "ajunul", "după",
+    "dupa", "каждый", "каждую", "следующий", "следующую", "следующей", "прошлый", "неделю", "неделе", "накануне", "перед",
+    "после", "january", "february", "march", "april", "june", "july", "august", "september", "october", "november",
+    "december", "ianuarie", "februarie", "martie", "aprilie", "mai", "iunie", "iulie", "septembrie", "octombrie",
+    "noiembrie", "decembrie", "января", "февраля", "марта", "апреля", "июня", "июля", "августа", "сентября", "октября",
+    "ноября",
+];
+
+/// The day after today that `text` names, with the word for it, if it names a single day.
+pub fn named_day(text: &str, clock: &dyn Clock) -> Option<(String, NaiveDate)> {
+    let mut text = text.to_lowercase();
+    let today = clock.now_local().date_naive();
+    let mut found: Vec<(String, NaiveDate)> = Vec::new();
+    for (word, days) in NEAR_DAYS {
+        let whole = |t: &str| {
+            t.match_indices(word)
+                .map(|(i, _)| i)
+                .find(|i| {
+                    let letter = |c: Option<char>| c.is_some_and(char::is_alphabetic);
+                    !letter(t[..*i].chars().next_back()) && !letter(t[i + word.len()..].chars().next())
+                })
+        };
+        if let Some(i) = whole(&text) {
+            text.replace_range(i..i + word.len(), " ");
+            found.push((word.into(), today + Duration::days(days)));
+        }
+    }
+    let words: Vec<&str> = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    if words.iter().any(|w| NOT_SIMPLY.contains(w)) {
+        return None;
+    }
+    for (i, word) in words.iter().enumerate() {
+        let Some(weekday) = WEEKDAYS.iter().position(|names| names.contains(word)) else { continue };
+        // "luni" is also Romanian for "months", as in "două luni" or "6 luni".
+        let counted = i.checked_sub(1).is_some_and(|before| {
+            // "30 de luni" is a number of months, "ședința de luni" is on Monday.
+            let b = if words[before] == "de" { before.checked_sub(1).map_or("", |i| words[i]) } else { words[before] };
+            b.parse::<u32>().is_ok() || ["două", "doua", "trei", "patru", "cinci", "șase", "sase", "câteva", "cateva"].contains(&b)
+        });
+        if *word == "luni" && counted {
+            continue;
+        }
+        let ahead = (weekday as i64 - today.weekday().num_days_from_monday() as i64).rem_euclid(7);
+        // Today's own name can mean today or in a week.
+        if ahead == 0 {
+            return None;
+        }
+        found.push((word.to_string(), today + Duration::days(ahead)));
+    }
+    let first = found.first()?.clone();
+    // Nobody takes "today" for another day, and what is said about yesterday is not a time for a reminder.
+    (first.1 > today && found.iter().all(|(_, date)| *date == first.1)).then_some(first)
 }
 
 /// The current time plus a short calendar.
@@ -439,6 +682,25 @@ pub fn recalled_line(t: &StoredTurn, clock: &dyn Clock) -> String {
     format!("- {}, {who}: {}", day(clock.local(t.created_at)), cut.replace('\n', " "))
 }
 
+/// Notes speak of "the agent". Read back like that, the model takes it for somebody else.
+pub fn note_line(n: &Note, clock: &dyn Clock) -> String {
+    static AGENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b([Tt])he agent('s| was| is| has)?\b").expect("static regex"));
+    let open = n.open.as_ref().map(|o| format!(" Still open then: {o}.")).unwrap_or_default();
+    let text = format!("{}: {}{open}", n.topic, n.summary);
+    let text = AGENT.replace_all(&text, |c: &Captures| {
+        let you = if &c[1] == "T" { "You" } else { "you" };
+        let rest = match c.get(2).map(|m| m.as_str()) {
+            Some("'s") => "r",
+            Some(" was") => " were",
+            Some(" is") => " are",
+            Some(" has") => " have",
+            _ => "",
+        };
+        format!("{you}{rest}")
+    });
+    format!("- {}, {text}", day(clock.local(n.started_at)))
+}
+
 /// Ids are shortened because small models garble UUIDs. `cancel_followup` accepts prefixes.
 pub fn short_id(id: &str) -> &str {
     id.get(..8).unwrap_or(id)
@@ -452,12 +714,17 @@ pub fn followup_line(f: &Followup, clock: &dyn Clock) -> String {
     format!("- id {}, {kind}, {}: {}", short_id(&f.id), short_time(clock.local(f.fire_at)), f.message.trim())
 }
 
+fn followup_lines(list: &[Followup], clock: &dyn Clock) -> String {
+    list.iter().map(|f| followup_line(f, clock)).collect::<Vec<_>>().join("\n")
+}
+
 /// The changing part of the prompt. It goes into the last message, so that everything
 /// before it stays identical between turns and llama.cpp can reuse its prompt cache.
-pub fn context_block(now: &str, facts: &[String], recalled: &[String], followups: &[String], pages: &[String]) -> String {
+pub fn context_block(now: &str, facts: &[String], notes: &[String], recalled: &[String], followups: &[String], pages: &[String]) -> String {
     let mut out = format!("<context>\n{now}");
     for (title, lines) in [
         ("What you know about the user:", facts),
+        ("What you talked about before, in short. Come back to it only if the user does:", notes),
         ("From earlier conversations:", recalled),
         ("Your pending follow-ups:", followups),
         ("Pages you read earlier in this conversation. You no longer see their text; read_page opens them again:", pages),
@@ -474,6 +741,8 @@ pub fn context_block(now: &str, facts: &[String], recalled: &[String], followups
 pub const ALREADY_SHOWN: &str = "\
 The user has already seen what you wrote before this call. Do not repeat it. If something is \
 still missing, add only that.";
+
+pub const NO_ANSWER_CAME: &str = "[Your answer was empty. Answer the user's message now.]";
 
 /// Stands where the user's message would be when the agent spoke first. Chat templates
 /// require user and assistant to alternate.
@@ -568,6 +837,178 @@ pub fn idle_request(since: DateTime<Utc>, now: DateTime<Utc>, language: Option<&
         span(now - since),
         voice(language)
     )
+}
+
+/// The daily message. Facts about the topics come before the choice, and the choice before the
+/// text. `remark` is not used: it is the place for the lead-in that models insist on ("I've been
+/// thinking about you"), which is mostly made up. Without it, it ends up in the text.
+#[derive(Debug, Deserialize)]
+pub struct HelloDraft {
+    pub number: usize,
+    /// Numbers of topics that are not open any more.
+    #[serde(default)]
+    pub closed: Vec<usize>,
+    pub text: String,
+}
+
+impl HelloDraft {
+    /// Index of the chosen topic among those offered.
+    pub fn topic(&self, offered: usize) -> Option<usize> {
+        self.number.checked_sub(1).filter(|i| *i < offered)
+    }
+
+    /// The text up to its first question: models like to add a second one. `None` if there is
+    /// nothing usable, or it is what one of the `earlier` messages said, give or take a word like "today".
+    pub fn message(&self, earlier: &[StoredTurn], known_language: bool) -> Option<String> {
+        let text = self.text.trim();
+        let end = text.char_indices().find(|(_, c)| "?？".contains(*c)).map_or(text.len(), |(i, c)| i + c.len_utf8());
+        let text = &text[..end];
+        // Russian is written with and without the dots of "ё".
+        let words = |s: &str| -> Vec<String> {
+            let s = s.to_lowercase().replace('ё', "е");
+            s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect()
+        };
+        let within = |a: &[String], b: &[String]| a.iter().all(|w| b.contains(w));
+        let new = words(text);
+        let repeated = earlier.iter().map(|t| words(&t.content)).any(|old| within(&old, &new) || within(&new, &old));
+        // Now and then a model slips in a word in another script. All languages that
+        // `language_of` knows are written in Latin or Cyrillic letters.
+        let garbled = known_language && text.chars().any(|c| c.is_alphabetic() && !matches!(c, '\0'..='\u{52F}' | '\u{1E00}'..='\u{1EFF}'));
+        (!is_none(text) && !repeated && !garbled).then(|| text.to_string())
+    }
+}
+
+pub fn hello_schema(topics: usize) -> Value {
+    let mut properties = json!({
+        "latest": { "type": "string", "maxLength": 200 },
+        "number": { "type": "integer", "minimum": 0, "maximum": topics },
+        "remark": { "type": "string", "maxLength": 200 },
+        "serious": { "type": "boolean" },
+        "text": { "type": "string" }
+    });
+    if topics > 0 {
+        let numbers: Vec<usize> = (1..=topics).collect();
+        properties["closed"] = json!({ "type": "array", "items": { "enum": numbers }, "maxItems": topics });
+        // Not used either. Without it the message can be about "the new code", and the user has
+        // to guess which.
+        properties["subject"] = json!({ "type": "string", "maxLength": 60 });
+    }
+    object_schema(properties)
+}
+
+/// What to write about when no topic is left open. Changes from day to day, because a model
+/// asked for "something else" still writes nearly the same.
+const EVENING_IDEAS: [&str; 6] = [
+    "simply ask how their day was, in a few words and nothing more",
+    "come back to one small thing from your last conversation and ask how it turned out",
+    "ask what they are doing right now",
+    "say in one sentence what you think about something they told you, without a question",
+    "ask what kept them busy today",
+    "ask what they feel like doing with the rest of the evening",
+];
+
+/// For an hour at which there is no day to look back on yet.
+const MORNING_IDEAS: [&str; 4] = [
+    "ask what today will bring",
+    EVENING_IDEAS[1],
+    "ask what they are looking forward to today, or would rather skip",
+    EVENING_IDEAS[3],
+];
+/// When they talked not long ago, so the day has been talked about.
+const JUST_TALKED_IDEAS: [&str; 2] = ["ask what they are doing right now", EVENING_IDEAS[3]];
+/// The hour from which it is evening for this purpose.
+const EVENING: u32 = 16;
+
+/// `topics` are offered under their numbers, `resting` must be left alone for now, and
+/// `earlier` are the messages of the last days. `talked` is how long ago the user last wrote, if
+/// that is not long. Each `attempt` gets another idea.
+pub fn hello_request(
+    topics: &[Note],
+    resting: &[Note],
+    earlier: &[StoredTurn],
+    talked: Option<Duration>,
+    attempt: usize,
+    clock: &dyn Clock,
+    language: Option<&str>,
+) -> String {
+    let now = clock.now_local();
+    let mut out = format!(
+        "[It is {}. The user has not written. Once a day you write to them first, just to talk.",
+        now.format("%H:%M")
+    );
+    if !topics.is_empty() {
+        out.push_str("\n\nLeft open in earlier conversations:");
+        for (i, n) in topics.iter().enumerate() {
+            let ago = match (now.date_naive() - clock.local(n.ended_at).date_naive()).num_days() {
+                0 => "earlier today".to_string(),
+                1 => "yesterday".into(),
+                days => format!("{days} days ago"),
+            };
+            out.push_str(&format!("\n{}. {ago}, {}", i + 1, note_line(n, clock).trim_start_matches("- ")));
+        }
+    }
+    if !resting.is_empty() {
+        let names: Vec<&str> = resting.iter().map(|n| n.topic.trim()).collect();
+        out.push_str(&format!("\n\nYou have asked about these already, so leave them alone now: {}.", names.join("; ")));
+    }
+    if !earlier.is_empty() {
+        out.push_str("\n\nWhat you wrote on the last days. Begin and ask differently this time:");
+        for t in earlier {
+            out.push_str(&format!("\n- {}: {}", day(clock.local(t.created_at)), t.content.trim().replace('\n', " ")));
+        }
+    }
+    if let Some(ago) = talked {
+        out.push_str(&format!(
+            "\n\nYou were still talking {} ago. Do not ask about anything they told you or answered then.",
+            span(ago)
+        ));
+    }
+    out.push_str("\n\nAnswer as JSON:\n");
+    if !topics.is_empty() {
+        out.push_str(
+            "- closed: numbers of the topics above whose outcome the user has already told you in the \
+             conversation, or that they do not want to talk about.\n",
+        );
+    }
+    out.push_str("- latest: what the user told you today about their own life. \"nothing\" if they told you nothing today.\n");
+    let ideas: &[&str] = if talked.is_some() {
+        &JUST_TALKED_IDEAS
+    } else if now.hour() < EVENING {
+        &MORNING_IDEAS
+    } else {
+        &EVENING_IDEAS
+    };
+    let idea = ideas[(now.date_naive().num_days_from_ce() as usize + attempt) % ideas.len()];
+    let language = language.unwrap_or("the language the user has been using");
+    let remark = "- remark: a sentence to lead in with. The user will not see it.";
+    let idea = match talked {
+        Some(_) => idea.to_string(),
+        None => format!("{idea}. But if latest says something, ask how that went on"),
+    };
+    out.push_str(&match topics.is_empty() {
+        true => format!("- number: 0.\n{remark}\n- serious: whether something sad or hard is going on in their life.\n- text: your message. This time, {idea}."),
+        false => format!(
+            "- number: the open topic that matters most to the user. 0 only if all are closed or too small to bring up again.\n\
+             {remark}\n\
+             - serious: whether it is something sad or hard.\n\
+             - subject: what the user calls that topic, two or three words in {language}. Empty with number 0.\n\
+             - text: your message in {language}. Come back to that topic, with the words of subject in it, \
+             because the user sees neither the list nor the remark. With number 0, {idea}."
+        ),
+    });
+    out.push_str(&format!(
+        "\n\nWrite it in {language}: one or two short, plain sentences, the way a friend types a \
+         message. Go straight to the question or the thought: no greeting, and no remark before it \
+         about the day, the season or who has been thinking of what. Name the thing you mean, so \
+         that they know at once what it is about. Ask one short question or none, never two, and do \
+         not offer answers to choose from. Do not explain or praise. Only mention what they told \
+         you, and make nothing up: you do not know what their day or evening is like, or how they \
+         feel about it. You are an AI: you have no day, body or plans of your own, and did nothing \
+         since you last talked. If it is serious, be gentle: first say in a few words that it is \
+         hard, beginning with \"It\" and not with \"I\", then leave it to them whether to talk \
+         about it. No cheer and no advice.]"
+    ));
+    out
 }
 
 /// What the user's last message means for check-ins.
@@ -675,4 +1116,16 @@ pub fn is_none(s: &str) -> bool {
 /// Read a time in the form of `time_schema`.
 pub fn parse_time(s: &str) -> Option<NaiveDateTime> {
     NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M").ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_is_added_only_when_there_is_one_and_the_mechanics_always_stay() {
+        let offline = InternetConfig::default();
+        assert_eq!(system("Be kind.\n", "", &offline), format!("Be kind.\n\n{MECHANICS}"));
+        assert_eq!(system("Be kind.", "Ada", &offline), format!("Be kind.\n\nYour name is Ada.\n\n{MECHANICS}"));
+    }
 }

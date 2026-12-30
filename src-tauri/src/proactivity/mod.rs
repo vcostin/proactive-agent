@@ -44,6 +44,14 @@ pub struct Followup {
     pub created_at: DateTime<Utc>,
 }
 
+impl Followup {
+    /// Whether both say the same, at whatever time.
+    pub fn same_matter(&self, other: &Self) -> bool {
+        let text = |f: &Self| f.message.trim().trim_end_matches(['.', '!']).to_lowercase();
+        self.kind == other.kind && text(self) == text(other)
+    }
+}
+
 /// When a follow-up should fire, as the model expresses it. Code does the date arithmetic.
 #[derive(Debug, Clone, PartialEq)]
 pub enum When {
@@ -67,6 +75,9 @@ pub trait FollowupBook: Send + Sync {
     async fn schedule(&self, new: NewFollowup) -> Result<Followup>;
     async fn pending(&self) -> Vec<Followup>;
     async fn cancel(&self, id: &str) -> Result<bool>;
+    /// Give a follow-up another time, another text or both, in one step. `None` when there is no
+    /// such follow-up, or it is already being said.
+    async fn reschedule(&self, id: &str, when: Option<When>, message: Option<String>) -> Result<Option<Followup>>;
 }
 
 /// Why the agent is about to speak without being spoken to.
@@ -76,6 +87,8 @@ pub enum Occasion {
     Due(Vec<Followup>),
     /// The user has been away for a while. The agent may decide to stay silent.
     Idle { since: DateTime<Utc> },
+    /// The hour at which the user wants to be written to has come. Nearly always worth a message.
+    Hello,
 }
 
 /// Writes a proactive message and records it as a `Role::Proactive` turn, so that a

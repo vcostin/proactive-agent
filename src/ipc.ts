@@ -8,9 +8,10 @@ import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { open as shellOpen } from '@tauri-apps/plugin-shell';
 import type {
   AssembledContext, ChatDelta, ChatPhase, ChatTurn, CuratedPiperVoice, DebugEvent,
-  DownloadProgress, Fact, Followup, GenSettings, InternetConfig, ModelInfo, ProactivityConfig,
-  SetupStatus, SidecarHealthEvent, SystemStatus, WebStep,
+  DownloadProgress, Fact, Followup, GenSettings, InternetConfig, ModelInfo, Note, PersonalityConfig,
+  PersonalitySettings, ProactivityConfig, SetupStatus, SidecarHealthEvent, SystemStatus, WebStep,
 } from './types.ts';
+import type { SpeechPiece } from './lib/speech.ts';
 
 export interface BackendEvents {
   chat_delta: ChatDelta;
@@ -21,6 +22,8 @@ export interface BackendEvents {
   followups_changed: null;
   voice_transcript: string;
   voice_error: string;
+  /** Something could not be read aloud. */
+  speech_error: string;
   sidecar_health: SidecarHealthEvent;
   download_progress: DownloadProgress;
   debug_event: DebugEvent;
@@ -110,6 +113,8 @@ export const api = {
   // Memory
   listFacts: () => call<Fact[]>('list_facts'),
   forgetFact: (id: string) => call<void>('forget_fact', { id }),
+  listNotes: () => call<Note[]>('list_notes'),
+  forgetNote: (id: string) => call<void>('forget_note', { id }),
   searchMemory: (query: string) => call<string[]>('get_memories', { query }),
 
   // Proactivity
@@ -122,6 +127,11 @@ export const api = {
   proactivityReady: () => call<void>('proactivity_ready'),
   quitApp: () => call<void>('quit_app'),
 
+  // Personality
+  getPersonalitySettings: () => call<PersonalitySettings>('get_personality_settings'),
+  setPersonalitySettings: (settings: PersonalityConfig) =>
+    call<void>('set_personality_settings', { settings }),
+
   // Internet
   getInternetSettings: () => call<InternetConfig>('get_internet_settings'),
   setInternetSettings: (settings: InternetConfig) =>
@@ -129,16 +139,29 @@ export const api = {
   testSearch: (settings: InternetConfig) => call<string[]>('test_search', { settings }),
 
   // Voice
-  speak: (text: string) => call<void>('speak_text', { text }),
-  stopSpeaking: () => call<void>('stop_speaking'),
+  /** Ends the reading of the reply before. Returns the number to send the pieces with. */
+  /** The answer to `message` will be read aloud. */
+  prepareSpeech: (message: string) => call<void>('prepare_speech', { message }),
+  beginReplySpeech: () => call<number>('begin_reply_speech'),
+  addReplySpeech: (reply: number, pieces: SpeechPiece[], last: boolean) =>
+    call<void>('add_reply_speech', { reply, pieces, last }),
+  /** A message of its own. It does not interrupt a sentence of a reply. */
+  speakNext: (pieces: SpeechPiece[]) => call<void>('speak_next', { pieces }),
+  /** Ends the reading of a reply, or with `everything` that of a reminder too. */
+  stopSpeaking: (everything: boolean) => call<void>('stop_speaking', { everything }),
   startVoiceInput: () => call<void>('start_voice_input'),
   stopVoiceInput: () => call<void>('stop_voice_input'),
   getAudioEnergy: () => call<number>('get_audio_energy'),
   listVoices: () => call<CuratedPiperVoice[]>('list_curated_voices'),
   getVoice: () => call<string>('get_tts_voice'),
   setVoice: (voiceId: string) => call<void>('set_tts_voice', { voiceId }),
-  downloadVoice: (voiceId: string) => call<void>('download_curated_voice', { voiceId }),
-  previewVoice: (voiceId: string) => call<void>('preview_voice', { voiceId }),
+  downloadVoice: (voiceId: string, acceptLicense: boolean) =>
+    call<void>('download_curated_voice', { voiceId, acceptLicense }),
+  previewVoice: (voiceId: string, acceptLicense: boolean) =>
+    call<void>('preview_voice', { voiceId, acceptLicense, locale: navigator.language }),
+  getVoiceLicense: () => call<string>('get_voice_license'),
+  /** Stops the download of a natural voice. What has arrived is kept. */
+  cancelVoiceDownload: () => call<void>('cancel_download', { id: 'supertonic-3' }),
 
   // Setup and debug
   getSetupStatus: () => call<SetupStatus>('get_setup_status'),

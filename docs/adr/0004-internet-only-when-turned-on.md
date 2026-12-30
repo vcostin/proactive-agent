@@ -16,10 +16,19 @@ enforced in code (`orchestrator/lookup.rs`):
   model on to another address, which would also be a way to carry something out.
 - Once text from the internet is in the conversation, also through an earlier answer,
   reminders are set or cancelled only if the user's own message asks for it. A separate
-  model call decides that, and it sees the user's message but never the page.
+  model call decides that, and it sees the user's message but never the page. It also
+  sees the user's message before it and the planned reminders, because "the bread at 10" says
+  little by itself. A reminder set with a page in view can repeat its words there, but the
+  answer is only yes or no.
 - `remember_fact` is refused then. Facts are still learned, because distillation reads what
   the user wrote, not what a page said.
 - Marks that a chat template would read as "the user speaks now" are taken out of the text.
+
+*Changed in December 2026, when the prompt began to hold hundreds of turns instead of 20:* the
+conversation counts as touched by the internet until 20 turns after the last look-up. Then the
+answers written since the look-up are taken out of the prompt, so that nothing in it can still
+repeat the page. The user's messages stay, and the page can be read again. Such answers
+are also left out of the notes about discussions, for good.
 
 **No way into the home network.** Every address is checked, again after each redirect, and
 names are resolved by a resolver that only returns public addresses. The connection is made

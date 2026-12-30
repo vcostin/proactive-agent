@@ -14,7 +14,8 @@ use std::time::Instant;
 static ORT_INIT: Once = Once::new();
 static ORT_INIT_ERROR: Mutex<Option<String>> = Mutex::new(None);
 
-fn init_ort_once(ort_lib: &Path) -> Result<()> {
+/// Shared by every engine in the app that uses ONNX Runtime; the first caller loads it.
+pub(crate) fn init_ort_once(ort_lib: &Path) -> Result<()> {
     let path = ort_lib.to_path_buf();
     ORT_INIT.call_once(|| {
         if let Err(e) = ort::init_from(path.to_string_lossy().as_ref()) {
@@ -23,7 +24,7 @@ fn init_ort_once(ort_lib: &Path) -> Result<()> {
         }
     });
     if let Some(err) = ORT_INIT_ERROR.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-        bail!("{err} (Host STT soft-fail)");
+        bail!("{err}");
     }
     Ok(())
 }

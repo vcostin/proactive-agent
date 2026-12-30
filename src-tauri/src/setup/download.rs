@@ -192,7 +192,7 @@ fn free_space_of(path: &Path) -> Option<u64> {
 pub fn check_space(path: &Path, needed: u64) -> Result<(), DownloadError> {
     match free_space(path) {
         Some(available) if available < needed.saturating_add(SPACE_MARGIN) => {
-            Err(DownloadError::NoSpace { needed, available })
+            Err(DownloadError::NoSpace { needed: needed.saturating_add(SPACE_MARGIN), available })
         }
         _ => Ok(()),
     }

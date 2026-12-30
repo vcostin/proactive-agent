@@ -58,13 +58,31 @@ const CURATED: &[CuratedMeta] = &[
     },
 ];
 
-/// One curated Piper voice as shown to callers (picker, tests, download).
+/// How the picker groups the voices, one group for each engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VoiceKind {
+    /// Supertonic.
+    Natural,
+    /// Piper.
+    Simple,
+}
+
+/// One voice as shown to callers (picker, tests, download).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct CuratedPiperVoice {
     pub id: String,
     pub label: String,
-    pub locale: String,
+    /// What tells it apart: "US accent", "Woman".
+    pub about: String,
+    pub kind: VoiceKind,
+    /// English names of the languages it speaks.
+    pub languages: Vec<&'static str>,
     pub installed: bool,
+    /// What is still to be downloaded.
+    pub download_bytes: u64,
+    /// The user has to agree to the license of the model before the download.
+    pub needs_consent: bool,
 }
 
 /// Curated P0 catalog with installed state for files under `tts_dir`.
@@ -74,10 +92,20 @@ pub fn list_curated_piper_voices(tts_dir: &Path) -> Vec<CuratedPiperVoice> {
         .map(|meta| CuratedPiperVoice {
             id: meta.id.to_string(),
             label: meta.label.to_string(),
-            locale: meta.locale.to_string(),
+            about: if meta.locale == "en_GB" { "British accent" } else { "American accent" }.to_string(),
+            kind: VoiceKind::Simple,
+            languages: vec!["English"],
             installed: piper_voice_pair_present(tts_dir, meta.id),
+            download_bytes: if piper_voice_pair_present(tts_dir, meta.id) { 0 } else { pinned_bytes(meta.id) },
+            needs_consent: false,
         })
         .collect()
+}
+
+/// The size of both files of a voice.
+fn pinned_bytes(id: &str) -> u64 {
+    let of_voice = |url: &str| url.rsplit('/').next().is_some_and(|name| name.split(".onnx").next() == Some(id));
+    crate::platform::pins::VOICE_FILES.iter().filter(|pin| of_voice(pin.url)).map(|pin| pin.size).sum()
 }
 
 /// Whether `id` is on the locked P0 curated shortlist.
@@ -88,20 +116,6 @@ pub fn is_curated_piper_voice_id(id: &str) -> bool {
 /// Hugging Face path stem for a curated id (no extension), if curated.
 pub fn curated_voice_hf_stem(id: &str) -> Option<&'static str> {
     CURATED.iter().find(|m| m.id == id).map(|m| m.hf_stem)
-}
-
-/// Whether a curated voice may be selected (installed onnx+json pair present).
-/// Used by the Settings picker before persisting `tts_voice_id`.
-pub fn ensure_selectable_piper_voice(tts_dir: &Path, voice_id: &str) -> Result<(), String> {
-    if !is_curated_piper_voice_id(voice_id) {
-        return Err(format!("unknown curated piper voice id: {voice_id}"));
-    }
-    if !piper_voice_pair_present(tts_dir, voice_id) {
-        return Err(format!(
-            "piper voice '{voice_id}' is not installed — download it before selecting"
-        ));
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -154,17 +168,18 @@ mod tests {
 
         let lessac = entry(&catalog, "en_US-lessac-medium");
         assert_eq!(lessac.label, "Lessac");
-        assert_eq!(lessac.locale, "en_US");
+        assert_eq!(lessac.about, "American accent");
+        assert_eq!(lessac.download_bytes, 63_201_294 + 4_885);
 
         assert_eq!(entry(&catalog, "en_US-joe-medium").label, "Joe");
-        assert_eq!(entry(&catalog, "en_US-joe-medium").locale, "en_US");
         assert_eq!(entry(&catalog, "en_US-kristin-medium").label, "Kristin");
         assert_eq!(entry(&catalog, "en_US-bryce-medium").label, "Bryce");
         assert_eq!(entry(&catalog, "en_US-sam-medium").label, "Sam");
 
         let cori = entry(&catalog, "en_GB-cori-medium");
         assert_eq!(cori.label, "Cori");
-        assert_eq!(cori.locale, "en_GB");
+        assert_eq!(cori.about, "British accent");
+        assert!(catalog.iter().all(|v| v.languages == ["English"] && v.download_bytes > 60_000_000));
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -221,47 +236,6 @@ mod tests {
         assert!(
             entry(&catalog, "en_US-joe-medium").installed,
             "onnx+json pair should count as installed"
-        );
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn selectable_when_curated_and_installed() {
-        let root = unique_temp("select-ok");
-        let tts = root.join("tts");
-        write_voice_pair(&tts, "en_US-joe-medium");
-
-        assert!(ensure_selectable_piper_voice(&tts, "en_US-joe-medium").is_ok());
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn not_selectable_when_not_installed() {
-        let root = unique_temp("select-missing");
-        let tts = root.join("tts");
-        fs::create_dir_all(&tts).unwrap();
-
-        let err = ensure_selectable_piper_voice(&tts, "en_US-joe-medium").unwrap_err();
-        assert!(
-            err.contains("not installed"),
-            "expected not-installed error, got: {err}"
-        );
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn not_selectable_when_unknown_id() {
-        let root = unique_temp("select-unknown");
-        let tts = root.join("tts");
-        fs::create_dir_all(&tts).unwrap();
-
-        let err = ensure_selectable_piper_voice(&tts, "en_US-amy-medium").unwrap_err();
-        assert!(
-            err.contains("unknown curated"),
-            "expected unknown-id error, got: {err}"
         );
 
         let _ = fs::remove_dir_all(&root);

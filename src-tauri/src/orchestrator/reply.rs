@@ -1,9 +1,11 @@
 //! The text of a reply while it is being written.
 
 use std::collections::HashSet;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{LazyLock, Mutex, MutexGuard};
 
-use super::adapter::Delta;
+use regex::Regex;
+
+use super::adapter::{Delta, WRITTEN_CALL};
 use super::{lock, ChatEvent, ChatState, EventSink};
 use crate::web::{StepStatus, WebStep};
 
@@ -26,6 +28,32 @@ struct Text {
     live: bool,
     /// Text of the current round that is not shown yet.
     held: String,
+    /// The end of what came in, as long as it can still become the text of a tool call.
+    tail: String,
+    /// The rest of this round is the text of a tool call.
+    leaked: bool,
+}
+
+impl Text {
+    /// `piece` without the text of a tool call. Models sometimes write one into the answer, as in
+    /// `call:schedule_followup{at:...}`, and it would be shown and read aloud.
+    fn without_calls(&mut self, piece: &str) -> String {
+        static START: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"\bc(?:a(?:l(?:l(?::[a-z_]*)?)?)?)?$").expect("static regex"));
+        if self.leaked {
+            return String::new();
+        }
+        let mut text = std::mem::take(&mut self.tail) + piece;
+        if let Some(call) = WRITTEN_CALL.find(&text) {
+            self.leaked = true;
+            text.truncate(call.start());
+            return text;
+        }
+        if let Some(start) = START.find(&text) {
+            self.tail = text.split_off(start.start());
+        }
+        text
+    }
 }
 
 impl Reply {
@@ -81,6 +109,8 @@ impl Reply {
         let mut text = lock(&self.text);
         text.live = false;
         text.held.clear();
+        text.tail.clear();
+        text.leaked = false;
     }
 
     pub fn delta(&self, delta: Delta) {
@@ -88,6 +118,15 @@ impl Reply {
             Delta::Reasoning(_) => return (self.on_event)(ChatEvent::Delta(delta)),
             Delta::Content(piece) => piece,
         };
+        let mut text = lock(&self.text);
+        let piece = text.without_calls(&piece);
+        drop(text);
+        if !piece.is_empty() {
+            self.delta_as_is(piece);
+        }
+    }
+
+    fn delta_as_is(&self, piece: String) {
         let mut text = lock(&self.text);
         if text.live {
             text.shown.push_str(&piece);
@@ -103,6 +142,10 @@ impl Reply {
     }
 
     pub fn end_round(&self) {
+        let rest = std::mem::take(&mut lock(&self.text).tail);
+        if !rest.is_empty() {
+            self.delta_as_is(rest);
+        }
         let mut text = lock(&self.text);
         let held = std::mem::take(&mut text.held);
         let new = without_repeats(&text.shown, &held);
@@ -157,6 +200,33 @@ fn sentences(text: &str) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn the_text_of_a_tool_call_is_not_shown() {
+        for (written, want) in [
+            ("Set! call:schedule_followup{at:<|\"|>2027-01-01T12:00<|\"|>,kind:x} and more", "Set!"),
+            ("I will call: you, and recall:it. Musical c", "I will call: you, and recall:it. Musical c"),
+            ("Give me a call", "Give me a call"),
+            ("call:list_followups{}", ""),
+        ] {
+            for size in [1, 3, 200] {
+                let seen = Arc::new(Mutex::new(String::new()));
+                let to = seen.clone();
+                let reply = Reply::new(Arc::new(move |e| {
+                    if let ChatEvent::Delta(Delta::Content(t)) = e {
+                        to.lock().unwrap().push_str(&t);
+                    }
+                }));
+                reply.begin_round();
+                for piece in written.as_bytes().chunks(size) {
+                    reply.delta(Delta::Content(String::from_utf8(piece.to_vec()).unwrap()));
+                }
+                reply.end_round();
+                assert_eq!((reply.text().as_str(), seen.lock().unwrap().trim()), (want, want), "in pieces of {size}");
+            }
+        }
+    }
 
     #[test]
     fn repeated_sentences_are_dropped_and_new_ones_kept() {

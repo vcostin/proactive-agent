@@ -8,7 +8,7 @@ use super::text;
 type Migration = fn(&Transaction<'_>) -> Result<()>;
 
 /// Entry `n` upgrades version `n` to `n + 1`. Released entries must never change.
-const MIGRATIONS: &[Migration] = &[initial, searchable_passages];
+const MIGRATIONS: &[Migration] = &[initial, searchable_passages, discussion_notes];
 
 pub(super) fn migrate(conn: &mut Connection) -> Result<()> {
     let version: usize = conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?.try_into()?;
@@ -97,4 +97,53 @@ fn searchable_passages(tx: &Transaction<'_>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Notes about discussions, found through passages like turns and facts are.
+fn discussion_notes(tx: &Transaction<'_>) -> Result<()> {
+    Ok(tx.execute_batch(
+        "CREATE TABLE notes (
+            seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+            id         TEXT NOT NULL UNIQUE,
+            started_at TEXT NOT NULL,
+            ended_at   TEXT NOT NULL,
+            topic      TEXT NOT NULL,
+            summary    TEXT NOT NULL,
+            open       TEXT,
+            raised     INTEGER NOT NULL DEFAULT 0,
+            raised_at  TEXT
+        );
+
+        -- SQLite cannot change a CHECK, so the table is built anew. The ids stay, and with
+        -- them the keyword index, which refers to the table by name.
+        CREATE TABLE passages_new (
+            id        INTEGER PRIMARY KEY AUTOINCREMENT,
+            turn_seq  INTEGER REFERENCES turns(seq) ON DELETE CASCADE,
+            fact_seq  INTEGER REFERENCES facts(seq) ON DELETE CASCADE,
+            note_seq  INTEGER REFERENCES notes(seq) ON DELETE CASCADE,
+            text      TEXT NOT NULL,
+            embedder  TEXT,
+            embedding BLOB,
+            CHECK ((turn_seq IS NOT NULL) + (fact_seq IS NOT NULL) + (note_seq IS NOT NULL) = 1)
+        );
+        INSERT INTO passages_new (id, turn_seq, fact_seq, text, embedder, embedding)
+            SELECT id, turn_seq, fact_seq, text, embedder, embedding FROM passages;
+        DROP TABLE passages;
+        ALTER TABLE passages_new RENAME TO passages;
+        CREATE INDEX passages_by_turn ON passages(turn_seq);
+        CREATE INDEX passages_by_fact ON passages(fact_seq);
+        CREATE INDEX passages_by_note ON passages(note_seq);
+        CREATE TRIGGER passages_added AFTER INSERT ON passages BEGIN
+            INSERT INTO passages_fts(rowid, text) VALUES (new.id, new.text);
+        END;
+        CREATE TRIGGER passages_removed AFTER DELETE ON passages BEGIN
+            INSERT INTO passages_fts(passages_fts, rowid, text) VALUES ('delete', old.id, old.text);
+        END;
+
+        -- From now on every answer that can repeat text from the internet is marked. For older
+        -- ones that is not known, so all since the first look-up count.
+        INSERT OR IGNORE INTO meta (key, value)
+            SELECT 'exposed:' || id, '1' FROM turns WHERE role <> 'user' AND seq >=
+                (SELECT MIN(t.seq) FROM turns t JOIN meta m ON m.key = 'web:' || t.id);",
+    )?)
 }

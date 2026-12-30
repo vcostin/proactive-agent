@@ -14,7 +14,8 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::clock::{now_line, resolve, Clock};
-use super::{Followup, FollowupKind, NewFollowup};
+use super::policy::HelloLog;
+use super::{Followup, FollowupKind, NewFollowup, When};
 use crate::memory::StoredTurn;
 
 const FILE_NAME: &str = "deferred_queue.json";
@@ -45,6 +46,8 @@ struct Data {
     pending: Vec<Followup>,
     delivery: Option<Delivery>,
     check_ins: DayCount,
+    last_check_in: Option<DateTime<Utc>>,
+    hello: HelloLog,
     background_notice_shown: bool,
 }
 
@@ -124,8 +127,8 @@ impl Book {
         save(&self.path, &state.data)
     }
 
-    pub fn schedule(&self, new: NewFollowup) -> Result<Followup> {
-        let message = new.message.trim();
+    fn checked(&self, message: &str) -> Result<String> {
+        let message = message.trim();
         if message.is_empty() {
             bail!("The message is empty. Write what to say to the user when the time comes. {}", now_line(&*self.clock));
         }
@@ -136,11 +139,16 @@ impl Book {
                 now_line(&*self.clock)
             );
         }
+        Ok(message.to_string())
+    }
+
+    pub fn schedule(&self, new: NewFollowup) -> Result<Followup> {
+        let message = self.checked(&new.message)?;
         let fire_at = resolve(&*self.clock, &new.when)?;
         let new = Followup {
             id: Uuid::new_v4().to_string(),
             kind: new.kind,
-            message: message.to_string(),
+            message,
             reason: new.reason.trim().chars().take(MAX_REASON_CHARS).collect(),
             fire_at,
             created_at: self.clock.now(),
@@ -187,6 +195,23 @@ impl Book {
         })
     }
 
+    /// Another time or text for the same follow-up. Not cancelling and scheduling: what is
+    /// scheduled is merged with one like it, which would be the one that is cancelled.
+    pub fn reschedule(&self, id: &str, when: Option<When>, message: Option<String>) -> Result<Option<Followup>> {
+        let fire_at = when.map(|when| resolve(&*self.clock, &when)).transpose()?;
+        let message = message.map(|m| self.checked(&m)).transpose()?;
+        if !self.pending().iter().any(|f| f.id == id) {
+            return Ok(None);
+        }
+        self.change(|data| {
+            let busy = data.in_delivery();
+            let Some(f) = data.pending.iter_mut().find(|f| f.id == id && !busy.contains(&f.id)) else { return Ok(None) };
+            f.fire_at = fire_at.unwrap_or(f.fire_at);
+            f.message = message.unwrap_or_else(|| f.message.clone());
+            Ok(Some(f.clone()))
+        })
+    }
+
     // ── Delivery ─────────────────────────────────────────────────────────────
 
     pub fn delivery(&self) -> Option<Delivery> {
@@ -215,20 +240,36 @@ impl Book {
 
     /// The message reached the user: forget its follow-ups.
     pub fn finish(&self, counts_as_check_in: bool) -> Result<()> {
-        let today = self.today();
+        let (now, today) = (self.clock.now(), self.today());
         self.change_anyway(|d| {
             let done = d.in_delivery();
             d.pending.retain(|f| !done.contains(&f.id));
             d.delivery = None;
             if counts_as_check_in {
                 d.check_ins.add(today);
+                d.last_check_in = Some(now);
             }
         })
     }
 
     pub fn count_check_in(&self) -> Result<()> {
-        let today = self.today();
-        self.change_anyway(|d| d.check_ins.add(today))
+        let (now, today) = (self.clock.now(), self.today());
+        self.change_anyway(|d| {
+            d.check_ins.add(today);
+            d.last_check_in = Some(now);
+        })
+    }
+
+    pub fn last_check_in(&self) -> Option<DateTime<Utc>> {
+        self.state().data.last_check_in
+    }
+
+    pub fn hello(&self) -> HelloLog {
+        self.state().data.hello.clone()
+    }
+
+    pub fn set_hello(&self, log: HelloLog) -> Result<()> {
+        self.change_anyway(|d| d.hello = log)
     }
 
     pub fn check_ins_today(&self) -> u32 {
@@ -370,6 +411,9 @@ fn read_data(bytes: &[u8], now: DateTime<Utc>) -> (Data, Option<String>) {
     let mut field = |name: &str| file.remove(name).unwrap_or_default();
     data.delivery = serde_json::from_value(field("delivery")).unwrap_or_default();
     data.check_ins = serde_json::from_value(field("check_ins")).unwrap_or_default();
+    // Not there in files from before the daily hello.
+    data.last_check_in = serde_json::from_value(field("last_check_in")).unwrap_or_default();
+    data.hello = serde_json::from_value(field("hello")).unwrap_or_default();
     data.background_notice_shown = field("background_notice_shown").as_bool().unwrap_or(false);
     (data, trouble)
 }
@@ -399,7 +443,6 @@ fn save(path: &Path, data: &Data) -> Result<()> {
 #[cfg(test)]
 pub mod tests {
     use super::super::clock::fake::FakeClock;
-    use super::super::When;
     use super::*;
     use chrono_tz::Europe::Bucharest;
 
@@ -463,6 +506,32 @@ pub mod tests {
         assert_eq!(open(&dir).pending(), [keep]);
     }
 
+    /// Scheduling merges what is alike, so moving something must not go through it.
+    #[tokio::test]
+    async fn a_follow_up_is_moved_in_place() {
+        let dir = TempDir::new();
+        let book = open(&dir);
+        let bank = book.schedule(new(Reminder, "Call the bank", 60.0)).unwrap();
+        let exam = book.schedule(new(CheckIn, "How was the exam?", 120.0)).unwrap();
+        let now = book.clock.now();
+        for (old, minutes) in [(&bank, 61), (&bank, 300), (&exam, 240)] {
+            let moved = book.reschedule(&old.id, Some(When::AfterMinutes(minutes as f64)), None).unwrap().unwrap();
+            assert_eq!((moved.fire_at - now).num_minutes(), minutes);
+            assert_eq!((&moved.id, &moved.message), (&old.id, &old.message));
+            assert_eq!(book.pending().len(), 2);
+        }
+        let named = book.reschedule(&bank.id, None, Some(" Call Ana ".into())).unwrap().unwrap();
+        assert_eq!((named.message.as_str(), (named.fire_at - now).num_minutes()), ("Call Ana", 300));
+        // Nothing changes when it cannot be done.
+        let before = book.pending();
+        assert!(book.reschedule(&bank.id, Some(When::AtLocal("2026-12-28T10:00".into())), None).is_err());
+        assert!(book.reschedule(&bank.id, None, Some("  ".into())).is_err());
+        assert!(book.reschedule("nonsense", Some(When::AfterMinutes(5.0)), None).unwrap().is_none());
+        assert_eq!(open(&dir).pending(), before);
+        book.begin(vec![exam.id.clone()]).unwrap();
+        assert!(book.reschedule(&exam.id, Some(When::AfterMinutes(5.0)), None).unwrap().is_none(), "it is being said");
+    }
+
     #[tokio::test]
     async fn the_same_reminder_said_twice_is_kept_once() {
         let dir = TempDir::new();
@@ -521,6 +590,34 @@ pub mod tests {
         assert_eq!((got[0].id.as_str(), got[0].reason.as_str()), ("a1", "follow_up"));
         assert_eq!(got[0].kind, Reminder);
         assert!(dir.set_aside().is_empty());
+    }
+
+    #[tokio::test]
+    async fn files_of_the_version_before_the_daily_hello_go_both_ways() {
+        use super::super::policy::{InForce, LastHello};
+        let dir = TempDir::new();
+        let before = r#"{"pending":[],"delivery":null,"check_ins":{"day":"2026-12-28","count":2},"background_notice_shown":true}"#;
+        std::fs::write(dir.queue(), before).unwrap();
+        let book = open(&dir);
+        assert_eq!((book.check_ins_today(), book.hello(), book.last_check_in()), (2, HelloLog::default(), None));
+
+        let now = clock().now();
+        let log = HelloLog {
+            in_force: Some(InForce { hour: "19:30:00".parse().unwrap(), since: now }),
+            last: Some(LastHello { day: now.date_naive(), at: now, unanswered: 3 }),
+            begun: Some(now),
+        };
+        book.set_hello(log.clone()).unwrap();
+        book.count_check_in().unwrap();
+        assert_eq!((open(&dir).hello(), open(&dir).last_check_in()), (log, book.last_check_in()));
+        // That version reads these four by name and leaves the others alone.
+        let written: Value = serde_json::from_slice(&std::fs::read(dir.queue()).unwrap()).unwrap();
+        assert_eq!(written["check_ins"], serde_json::json!({"day": "2026-12-28", "count": 3}));
+        assert!(written["pending"].is_array() && written["delivery"].is_null() && written["background_notice_shown"] == true);
+
+        // Unreadable, it costs nothing else.
+        std::fs::write(dir.queue(), r#"{"pending":[],"hello":{"last":5},"check_ins":{"day":"2026-12-28","count":1}}"#).unwrap();
+        assert_eq!((open(&dir).hello(), open(&dir).check_ins_today()), (HelloLog::default(), 1));
     }
 
     #[tokio::test]

@@ -47,11 +47,10 @@ impl InMemoryFollowups {
     }
 }
 
-#[async_trait]
-impl FollowupBook for InMemoryFollowups {
-    async fn schedule(&self, new: NewFollowup) -> anyhow::Result<Followup> {
+impl InMemoryFollowups {
+    fn resolve(&self, when: &When) -> anyhow::Result<DateTime<Utc>> {
         let now = self.clock.now_local();
-        let fire_at = match &new.when {
+        let fire_at = match when {
             When::AfterMinutes(m) => now.to_utc() + chrono::Duration::seconds((m * 60.0) as i64),
             When::AtLocal(s) => {
                 let naive = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M")?;
@@ -61,6 +60,15 @@ impl FollowupBook for InMemoryFollowups {
         if fire_at <= now.to_utc() {
             bail!("that time has already passed. It is now {}.", now.format("%Y-%m-%dT%H:%M"));
         }
+        Ok(fire_at)
+    }
+}
+
+#[async_trait]
+impl FollowupBook for InMemoryFollowups {
+    async fn schedule(&self, new: NewFollowup) -> anyhow::Result<Followup> {
+        let now = self.clock.now_local();
+        let fire_at = self.resolve(&new.when)?;
         let f = Followup {
             id: Uuid::new_v4().to_string(),
             kind: new.kind,
@@ -75,6 +83,16 @@ impl FollowupBook for InMemoryFollowups {
 
     async fn pending(&self) -> Vec<Followup> {
         self.items.lock().unwrap().clone()
+    }
+
+    async fn reschedule(&self, id: &str, when: Option<When>, message: Option<String>) -> anyhow::Result<Option<Followup>> {
+        let fire_at = when.map(|w| self.resolve(&w)).transpose()?;
+        let mut items = self.items.lock().unwrap();
+        Ok(items.iter_mut().find(|f| f.id == id).map(|f| {
+            f.fire_at = fire_at.unwrap_or(f.fire_at);
+            f.message = message.unwrap_or_else(|| f.message.clone());
+            f.clone()
+        }))
     }
 
     async fn cancel(&self, id: &str) -> anyhow::Result<bool> {

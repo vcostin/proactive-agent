@@ -58,6 +58,20 @@ impl World {
     }
 }
 
+const HELLO: &str = "model: how was your day?";
+
+impl World {
+    /// When the daily message was shown, in local time.
+    fn hellos(&self) -> Vec<String> {
+        let chat = self.chat.lock().unwrap();
+        let hellos = chat.iter().filter(|(_, t)| t.content == HELLO);
+        hellos.map(|(at, _)| self.clock.to_local(*at).format("%d %H:%M").to_string()).collect()
+    }
+    fn hello_asks(&self) -> usize {
+        self.asked.lock().unwrap().iter().filter(|o| **o == Occasion::Hello).count()
+    }
+}
+
 struct Outside(Arc<World>);
 
 #[async_trait]
@@ -69,6 +83,7 @@ impl SpeakUp for Outside {
                 format!("model: {}", all.join(" + "))
             }
             Occasion::Idle { .. } => "model: how is it going?".into(),
+            Occasion::Hello => HELLO.into(),
         };
         self.0.asked.lock().unwrap().push(occasion);
         let model = *self.0.model.lock().unwrap();
@@ -604,4 +619,314 @@ async fn small_talk_does_not_hold_up_a_reminder() {
     assert_eq!(rig.world.idle_asks(), 1);
     let (at, _) = rig.world.chat.lock().unwrap()[0];
     assert!(at - f.fire_at <= Duration::seconds(22), "{}", at - f.fire_at);
+}
+
+// ── The daily hello ──────────────────────────────────────────────────────────
+
+/// At noon on 28 December, with the hello on at 19:30, no idle check-ins in the way, and a
+/// conversation behind it.
+async fn with_hello() -> Rig {
+    let rig = Rig::at("2026-12-28T12:00");
+    rig.set(|p| p.daily_hello = true).await;
+    rig.world.say(Role::User, "hi");
+    rig.world.say(Role::User, "hello again");
+    // As if the agent had spoken since, so that it waits with idle check-ins.
+    rig.world.say(Role::Proactive, "how are you?");
+    rig
+}
+
+impl Rig {
+    async fn set(&self, change: impl FnOnce(&mut ProactivityConfig)) {
+        change(&mut self.config.write().await.proactivity);
+    }
+    /// Let time pass until this local time, "28 19:30".
+    async fn until(&self, day_time: &str) {
+        let t = chrono::NaiveDateTime::parse_from_str(&format!("2026-12-{day_time}"), "%Y-%m-%d %H:%M").unwrap();
+        let left = self.world.clock.from_local(t).unwrap() - self.world.clock.now();
+        minutes(left.num_seconds() as f64 / 60.0).await;
+    }
+}
+
+fn between(at: &str, from: &str, to: &str) {
+    assert!((from..=to).contains(&at), "at {at}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_hello_comes_once_a_day_also_after_a_restart() {
+    let rig = with_hello().await;
+    rig.world.looking.store(false, Ordering::SeqCst);
+    let app = rig.launch();
+    rig.until("28 19:29").await;
+    assert_eq!(rig.world.hello_asks(), 0);
+    rig.until("28 19:41").await;
+    between(&rig.world.hellos()[0], "28 19:30", "28 19:40");
+    assert_eq!(*rig.world.notices.lock().unwrap(), [HELLO]);
+    assert_eq!(app.engine.book().check_ins_today(), 0, "it does not use up a check-in");
+    app.crash();
+    rig.launch();
+    rig.until("29 19:29").await;
+    assert_eq!(rig.world.hellos().len(), 1);
+    rig.until("29 19:41").await;
+    between(&rig.world.hellos()[1], "29 19:30", "29 19:40");
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_hello_before_there_was_a_conversation_or_while_switched_off() {
+    let rig = Rig::at("2026-12-28T12:00");
+    rig.set(|p| p.daily_hello = true).await;
+    rig.launch();
+    rig.until("29 21:00").await;
+    assert_eq!(rig.world.hello_asks(), 0);
+
+    let rig = with_hello().await;
+    rig.set(|p| p.check_ins = false).await;
+    rig.launch();
+    rig.until("29 21:00").await;
+    assert_eq!(rig.world.hello_asks(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_missed_hour_is_made_up_for_soon_after_but_not_late() {
+    for (back, wanted) in [("28 20:15", 1), ("28 21:30", 0)] {
+        // Closed at that hour.
+        let rig = with_hello().await;
+        let app = rig.launch();
+        minutes(1.0).await;
+        app.crash();
+        rig.until(back).await;
+        rig.launch();
+        minutes(1.0).await;
+        assert_eq!(rig.world.hellos().len(), wanted, "opened at {back}");
+        // Asleep at that hour.
+        let rig = with_hello().await;
+        rig.launch();
+        minutes(1.0).await;
+        rig.world.clock.jump(Duration::minutes(if wanted == 1 { 8 * 60 + 14 } else { 9 * 60 + 29 }));
+        minutes(1.0).await;
+        assert_eq!(rig.world.hellos().len(), wanted, "awake at {back}");
+        rig.until("29 19:41").await;
+        assert_eq!(rig.world.hellos().len(), wanted + 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn turning_it_on_after_its_hour_waits_for_tomorrow() {
+    let rig = with_hello().await;
+    rig.set(|p| p.daily_hello = false).await;
+    let app = rig.launch();
+    rig.until("28 19:45").await;
+    rig.set(|p| p.daily_hello = true).await;
+    app.engine.reconsider();
+    minutes(1.0).await;
+    app.crash();
+    let app = rig.launch();
+    minutes(10.0).await;
+    assert_eq!(rig.world.hello_asks(), 0, "also after a restart");
+    // An hour that is still ahead counts today.
+    rig.set(|p| p.hello_time = "20:30".into()).await;
+    app.engine.reconsider();
+    rig.until("28 20:41").await;
+    between(&rig.world.hellos()[0], "28 20:30", "28 20:40");
+    // But there is only one a day.
+    rig.set(|p| p.hello_time = "21:00".into()).await;
+    app.engine.reconsider();
+    rig.until("28 23:00").await;
+    assert_eq!(rig.world.hellos().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn setting_the_clock_back_brings_no_second_hello() {
+    let rig = with_hello().await;
+    rig.launch();
+    rig.until("28 19:45").await;
+    assert_eq!(rig.world.hellos().len(), 1);
+    rig.world.clock.jump(Duration::hours(-2));
+    rig.until("28 23:00").await;
+    assert_eq!(rig.world.hellos().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_hello_waits_for_the_end_of_a_conversation() {
+    let rig = with_hello().await;
+    let app = rig.launch();
+    rig.until("28 19:20").await;
+    for _ in 0..11 {
+        rig.world.say(Role::User, "and then");
+        rig.world.say(Role::Assistant, "go on");
+        app.engine.reconsider();
+        minutes(10.0).await;
+    }
+    // The last word was at 21:00.
+    assert_eq!(rig.world.hello_asks(), 0);
+    rig.until("28 21:29").await;
+    assert_eq!(rig.world.hello_asks(), 0);
+    rig.until("28 21:32").await;
+    assert_eq!(rig.world.hellos().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_hello_waits_while_a_reply_is_written_or_the_microphone_is_on() {
+    let rig = with_hello().await;
+    rig.world.busy.store(true, Ordering::SeqCst);
+    rig.launch();
+    rig.until("28 20:00").await;
+    assert_eq!(rig.world.hello_asks(), 0);
+    rig.world.busy.store(false, Ordering::SeqCst);
+    minutes(2.0).await;
+    assert_eq!(rig.world.hellos().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn nothing_is_written_after_midnight_or_in_quiet_hours() {
+    for (hour, quiet) in [("23:50", "00:30"), ("21:55", "22:00")] {
+        let rig = with_hello().await;
+        rig.set(|p| (p.hello_time, p.quiet_start) = (hour.into(), quiet.into())).await;
+        rig.world.busy.store(true, Ordering::SeqCst);
+        rig.launch();
+        rig.until("29 00:01").await;
+        rig.world.busy.store(false, Ordering::SeqCst);
+        rig.until("29 21:50").await;
+        assert_eq!(rig.world.hello_asks(), 0);
+        rig.until("30 00:00").await;
+        assert_eq!(rig.world.hellos().len(), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_an_answer_the_hello_comes_less_often() {
+    let rig = Rig::at("2026-12-01T12:00");
+    rig.set(|p| p.daily_hello = true).await;
+    for _ in 0..2 {
+        rig.world.say(Role::User, "hi");
+    }
+    rig.world.say(Role::Proactive, "how are you?");
+    let mut app = rig.launch();
+    let days = || rig.world.hellos().iter().map(|t| t[..2].parse::<u32>().unwrap()).collect::<Vec<_>>();
+    rig.until("16 12:00").await;
+    app.crash(); // The count survives a restart.
+    app = rig.launch();
+    rig.until("23 12:00").await;
+    assert_eq!(days(), [1, 2, 4, 8, 15, 22]);
+    rig.world.say(Role::User, "sorry, I was away");
+    rig.world.say(Role::Proactive, "a reminder"); // Keeps idle check-ins out of this.
+    app.engine.reconsider();
+    rig.until("26 12:00").await;
+    assert_eq!(days()[6..], [23, 24], "daily again, and then the gap grows as before");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reminder_at_the_same_minute_goes_first_and_on_time() {
+    let rig = with_hello().await;
+    let app = rig.launch();
+    // Whatever the varied minutes, one of these is close to them.
+    let mut reminders = Vec::new();
+    for m in 0..10 {
+        reminders.push(app.plan(Reminder, &format!("Pill {m}"), 450.0 + m as f64).await);
+    }
+    rig.until("28 19:41").await;
+    let shown = rig.world.chat.lock().unwrap().clone();
+    assert_eq!(shown.len(), 10, "no hello right next to a reminder");
+    for (f, (at, _)) in reminders.iter().zip(&shown) {
+        assert!(*at - f.fire_at < Duration::seconds(1));
+    }
+    rig.until("28 20:11").await;
+    assert_eq!(rig.world.hellos().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reminder_set_while_the_hello_is_written_is_not_held_up() {
+    let rig = with_hello().await;
+    rig.model(Model::Hangs);
+    let app = rig.launch();
+    while rig.world.hello_asks() == 0 {
+        minutes(0.1).await;
+    }
+    rig.model(Model::Works);
+    let pill = app.plan(Reminder, "take the pill", 0.05).await;
+    minutes(0.2).await;
+    let chat = rig.world.chat.lock().unwrap().clone();
+    let (at, _) = chat.iter().find(|(_, t)| t.content.contains("pill")).expect("the reminder arrived");
+    assert!(*at - pill.fire_at < Duration::seconds(3), "{} late", *at - pill.fire_at);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_planned_check_in_takes_the_place_of_the_hello() {
+    let rig = with_hello().await;
+    let app = rig.launch();
+    app.plan(CheckIn, "How was the interview?", 9.0 * 60.0).await; // 21:00
+    rig.until("28 23:00").await;
+    assert_eq!(rig.world.chat(), ["model: How was the interview?"]);
+    rig.until("29 19:41").await;
+    assert_eq!(rig.world.hellos().len(), 1, "an unanswered check-in does not silence the next one");
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_idle_check_in_shortly_before_or_after_the_hello() {
+    for start in ["2026-12-28T15:30", "2026-12-28T16:30", "2026-12-28T17:30"] {
+        let rig = Rig::at(start);
+        rig.set(|p| p.daily_hello = true).await;
+        rig.talk();
+        let app = rig.launch();
+        rig.until("28 20:00").await;
+        // An answer, so that only the distance holds the next idle check-in back.
+        rig.world.say(Role::User, "fine");
+        app.engine.reconsider();
+        rig.until("28 23:00").await;
+        let chat = rig.world.chat.lock().unwrap().clone();
+        assert!(!chat.is_empty());
+        for pair in chat.windows(2) {
+            assert!(pair[1].0 - pair[0].0 >= APART, "{chat:?}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn when_nothing_usable_comes_the_hello_is_tried_again_the_same_evening() {
+    for model in [Model::Fails, Model::Silent, Model::Hangs, Model::Panics] {
+        let rig = with_hello().await;
+        rig.model(model);
+        let app = rig.launch();
+        rig.until("28 19:50").await;
+        assert!((2..=5).contains(&rig.world.hello_asks()), "{}", rig.world.hello_asks());
+        assert!(rig.world.chat().is_empty());
+        rig.model(Model::Works);
+        rig.until("28 20:00").await;
+        assert_eq!(rig.world.hellos().len(), 1);
+        app.crash();
+
+        let rig = with_hello().await;
+        rig.model(model);
+        rig.launch();
+        rig.until("28 23:00").await;
+        assert!(rig.world.hello_asks() <= 20, "not all evening");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_crash_after_writing_the_hello_does_not_bring_a_second_one() {
+    let rig = with_hello().await;
+    rig.model(Model::SavesThenHangs);
+    let app = rig.launch();
+    while rig.world.hello_asks() == 0 {
+        minutes(0.1).await;
+    }
+    app.crash();
+    rig.model(Model::Works);
+    rig.launch();
+    rig.until("28 23:00").await;
+    assert_eq!(rig.world.hellos().len(), 1, "the one that was written is shown");
+    assert_eq!(rig.world.hello_asks(), 1);
+
+    // Cut off before anything was written, it is simply asked for again.
+    let rig = with_hello().await;
+    rig.model(Model::Hangs);
+    let app = rig.launch();
+    while rig.world.hello_asks() == 0 {
+        minutes(0.1).await;
+    }
+    app.crash();
+    rig.model(Model::Works);
+    rig.launch();
+    minutes(1.0).await;
+    assert_eq!(rig.world.hellos().len(), 1);
 }

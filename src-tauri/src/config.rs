@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::PathBuf;
 
+use crate::personality::{self, Personality};
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     /// Absolute path to the currently loaded chat model (.gguf).
@@ -27,6 +29,12 @@ pub struct AppConfig {
     /// Filename of the embedding model inside models_dir.
     pub embed_model_file: String,
 
+    #[serde(default)]
+    pub personality: Personality,
+    /// What the agent is called. Empty: it has no name.
+    #[serde(default)]
+    pub agent_name: String,
+    /// The user's own text, used for `Personality::Custom`. Kept while another one is chosen.
     pub persona_prompt: String,
     pub context_window_tokens: usize,
     pub top_k_episodic: usize,
@@ -35,7 +43,7 @@ pub struct AppConfig {
     pub temperature: f32,
     pub top_p: f32,
 
-    /// Stable Piper voice id for speak (e.g. `en_US-lessac-medium`).
+    /// The voice that speaks (e.g. `en_US-lessac-medium`). It decides which engine is used.
     #[serde(default = "default_tts_voice_id")]
     pub tts_voice_id: String,
 
@@ -72,6 +80,9 @@ pub struct ProactivityConfig {
     pub desktop_notifications: bool,
     /// Closing the window keeps the agent running so reminders can fire.
     pub keep_running_in_background: bool,
+    /// Write to the user first, about once a day at `hello_time` (local `HH:MM`).
+    pub daily_hello: bool,
+    pub hello_time: String,
 }
 
 impl Default for ProactivityConfig {
@@ -83,6 +94,8 @@ impl Default for ProactivityConfig {
             quiet_end: "08:00".into(),
             desktop_notifications: true,
             keep_running_in_background: true,
+            daily_hello: false,
+            hello_time: "19:30".into(),
         }
     }
 }
@@ -135,26 +148,6 @@ impl InternetConfig {
     }
 }
 
-/// Tone only. How tools and the context block work is explained by the orchestrator.
-const DEFAULT_PERSONA: &str = "\
-You are the user's personal assistant. You know them from earlier conversations, you are warm \
-and practical, and you follow up on what matters to them. Answer in the language the user \
-writes in. Your replies may be read aloud: keep them short and conversational unless the user \
-asks for detail, and use lists or headings only when they help.";
-
-/// The default before follow-ups became a tool. Its `<defer>` instructions no longer work.
-const OLD_DEFAULT_PERSONA: &str = concat!(
-    "You are a helpful, proactive assistant with persistent memory. ",
-    "You remember facts about the user across conversations. ",
-    "\n\nPROACTIVITY: When a topic is unresolved or would benefit from a follow-up, ",
-    "append a <defer> tag AFTER your response (not inside it). Format exactly:\n",
-    "<defer>{\"message\":\"Your follow-up message here\",\"after_minutes\":60,\"trigger\":\"reason\"}</defer>\n",
-    "Use this sparingly — only for genuinely useful follow-ups like:\n",
-    "- Checking on a task the user mentioned\n",
-    "- Reminding about something time-sensitive\n",
-    "- Following up on an unresolved question",
-);
-
 /// Room for the instructions, the tools, memories and a good stretch of conversation.
 const DEFAULT_CONTEXT: usize = 8192;
 const OLD_DEFAULT_CONTEXT: usize = 4096;
@@ -187,7 +180,9 @@ impl AppConfig {
             audio_device: None,
             embed_model: crate::constants::EMBED_MODEL_ALIAS.to_string(),
             embed_model_file: crate::constants::EMBED_MODEL_FILE.to_string(),
-            persona_prompt: DEFAULT_PERSONA.to_string(),
+            personality: Personality::default(),
+            agent_name: String::new(),
+            persona_prompt: String::new(),
             context_window_tokens: DEFAULT_CONTEXT,
             top_k_episodic: 5,
             top_k_semantic: 5,
@@ -219,6 +214,7 @@ impl AppConfig {
         let mut merged = serde_json::to_value(&defaults).expect("config always serialises");
         // Written before the instructions and tools took up part of the context.
         let old_format = !saved.contains_key("proactivity");
+        let chosen = saved.get("personality").is_some_and(|p| Personality::deserialize(p).is_ok());
         for (key, value) in saved {
             let previous = std::mem::replace(&mut merged[key.as_str()], value);
             if serde_json::from_value::<AppConfig>(merged.clone()).is_err() {
@@ -227,9 +223,10 @@ impl AppConfig {
             }
         }
         let mut cfg: Self = serde_json::from_value(merged).unwrap_or(defaults);
-        if cfg.persona_prompt == OLD_DEFAULT_PERSONA {
-            cfg.persona_prompt = DEFAULT_PERSONA.to_string();
+        if !chosen {
+            cfg.personality = personality::from_saved_text(&mut cfg.persona_prompt);
         }
+        cfg.agent_name = personality::one_line(&cfg.agent_name);
         if old_format && cfg.context_window_tokens == OLD_DEFAULT_CONTEXT {
             cfg.context_window_tokens = DEFAULT_CONTEXT;
         }
@@ -256,6 +253,15 @@ impl AppConfig {
         }
         options.open(config_path)?.write_all(serde_json::to_string_pretty(self)?.as_bytes())?;
         Ok(())
+    }
+
+    /// The text that says who the agent is.
+    pub fn persona(&self) -> &str {
+        match self.personality {
+            Personality::Custom if !self.persona_prompt.trim().is_empty() => &self.persona_prompt,
+            Personality::Friend => personality::FRIEND,
+            _ => personality::ASSISTANT,
+        }
     }
 
     pub fn is_ready(&self) -> bool {
@@ -286,6 +292,7 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use uuid::Uuid;
 
     fn temp_config_path(label: &str) -> PathBuf {
@@ -393,16 +400,45 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    fn load(json: serde_json::Value) -> AppConfig {
+        let path = temp_config_path("persona");
+        std::fs::write(&path, json.to_string()).unwrap();
+        let cfg = AppConfig::load(&path, PathBuf::from("/tmp/pa-data"));
+        let _ = std::fs::remove_file(&path);
+        cfg
+    }
+
     #[test]
-    fn only_the_untouched_old_persona_is_replaced() {
+    fn a_text_the_user_wrote_becomes_their_own_personality() {
         // As saved by earlier versions.
-        let old = "You are a helpful, proactive assistant with persistent memory. You remember facts about the user across conversations. \n\nPROACTIVITY: When a topic is unresolved or would benefit from a follow-up, append a <defer> tag AFTER your response (not inside it). Format exactly:\n<defer>{\"message\":\"Your follow-up message here\",\"after_minutes\":60,\"trigger\":\"reason\"}</defer>\nUse this sparingly — only for genuinely useful follow-ups like:\n- Checking on a task the user mentioned\n- Reminding about something time-sensitive\n- Following up on an unresolved question";
-        for (saved, want) in [(old.to_string(), DEFAULT_PERSONA), (format!("{old}\nBe brief."), "keep")] {
-            let path = temp_config_path("persona");
-            std::fs::write(&path, serde_json::json!({ "persona_prompt": saved }).to_string()).unwrap();
-            let got = AppConfig::load(&path, PathBuf::from("/tmp/pa-data")).persona_prompt;
-            assert_eq!(got, if want == "keep" { saved } else { want.to_string() });
-            let _ = std::fs::remove_file(&path);
+        let older = "You are a helpful, proactive assistant with persistent memory. You remember facts about the user across conversations. \n\nPROACTIVITY: When a topic is unresolved or would benefit from a follow-up, append a <defer> tag AFTER your response (not inside it). Format exactly:\n<defer>{\"message\":\"Your follow-up message here\",\"after_minutes\":60,\"trigger\":\"reason\"}</defer>\nUse this sparingly — only for genuinely useful follow-ups like:\n- Checking on a task the user mentioned\n- Reminding about something time-sensitive\n- Following up on an unresolved question";
+        let old = "You are the user's personal assistant. You know them from earlier conversations, you are warm and practical, and you follow up on what matters to them. Answer in the language the user writes in. Your replies may be read aloud: keep them short and conversational unless the user asks for detail, and use lists or headings only when they help.";
+        for default in [older, old, ""] {
+            let cfg = load(json!({ "persona_prompt": default }));
+            assert_eq!((cfg.personality, cfg.persona_prompt.as_str()), (Personality::Assistant, ""), "{default}");
+            assert_eq!(cfg.persona(), personality::ASSISTANT);
+        }
+        for written in [format!("{old}\nBe brief."), "Talk like a pirate.".into(), "x".repeat(9000)] {
+            let cfg = load(json!({ "persona_prompt": written }));
+            assert_eq!((cfg.personality, cfg.persona()), (Personality::Custom, written.as_str()));
+            // A choice that cannot be read must not hide it either.
+            let cfg = load(json!({ "persona_prompt": written, "personality": "robot", "temperature": 0.2 }));
+            assert_eq!((cfg.persona(), cfg.temperature), (written.as_str(), 0.2));
+            // Nor does choosing another personality lose it.
+            let cfg = load(json!({ "persona_prompt": written, "personality": "friend" }));
+            assert_eq!((cfg.persona(), cfg.persona_prompt.as_str()), (personality::FRIEND, written.as_str()));
+        }
+    }
+
+    #[test]
+    fn a_bad_name_is_repaired_or_ignored_without_losing_other_settings() {
+        for (name, want) in [
+            (json!("  Ada\n Lovelace "), "Ada Lovelace"),
+            (json!("é".repeat(60)), "é".repeat(40).as_str()),
+            (json!(7), ""),
+        ] {
+            let cfg = load(json!({ "agent_name": name, "personality": "friend", "temperature": 0.2 }));
+            assert_eq!((cfg.agent_name.as_str(), cfg.personality, cfg.temperature), (want, Personality::Friend, 0.2));
         }
     }
 }

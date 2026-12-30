@@ -209,3 +209,50 @@ pub const VOICE_FILES: &[Pin] = &[
     VOICE_CORI,
     VOICE_CORI_CONFIG,
 ];
+
+// ── Supertonic 3 (supertone-oss-archive/supertonic-3) ────────────────────────
+//
+// The project is archived, so this revision is the last one. Downloaded when the user
+// chooses one of these voices, never by the wizard.
+
+/// One file of Supertonic 3, at the pinned revision.
+macro_rules! supertonic {
+    ($path:literal, $sha256:literal, $size:literal) => {
+        Pin {
+            version: "aafc6e32",
+            url: concat!(
+                "https://huggingface.co/supertone-oss-archive/supertonic-3/resolve/aafc6e32416a594460b32413efc49d7fe4ce6d46/",
+                $path
+            ),
+            sha256: $sha256,
+            size: $size,
+        }
+    };
+}
+
+pub const SUPERTONIC_DURATION_PREDICTOR: Pin =
+    supertonic!("onnx/duration_predictor.onnx", "c3eb91414d5ff8a7a239b7fe9e34e7e2bf8a8140d8375ffb14718b1c639325db", 3700147);
+pub const SUPERTONIC_TEXT_ENCODER: Pin =
+    supertonic!("onnx/text_encoder.onnx", "c7befd5ea8c3119769e8a6c1486c4edc6a3bc8365c67621c881bbb774b9902ff", 36416150);
+pub const SUPERTONIC_VECTOR_ESTIMATOR: Pin =
+    supertonic!("onnx/vector_estimator.onnx", "883ac868ea0275ef0e991524dc64f16b3c0376efd7c320af6b53f5b780d7c61c", 256534781);
+pub const SUPERTONIC_VOCODER: Pin =
+    supertonic!("onnx/vocoder.onnx", "085de76dd8e8d5836d6ca66826601f615939218f90e519f70ee8a36ed2a4c4ba", 101424195);
+pub const SUPERTONIC_UNICODE_INDEXER: Pin =
+    supertonic!("onnx/unicode_indexer.json", "9bf7346e43883a81f8645c81224f786d43c5b57f3641f6e7671a7d6c493cb24f", 277676);
+pub const SUPERTONIC_F1: Pin =
+    supertonic!("voice_styles/F1.json", "bbdec6ee00231c2c742ad05483df5334cab3b52fda3ba38e6a07059c4563dbc2", 292046);
+pub const SUPERTONIC_F2: Pin =
+    supertonic!("voice_styles/F2.json", "7c722c6a72707b1a77f035d67f0d1351ba187738e06f7683e8c72b1df3477fc6", 292423);
+pub const SUPERTONIC_F3: Pin =
+    supertonic!("voice_styles/F3.json", "12f6ef2573baa2defa1128069cb59f203e3ab67c92af77b42df8a0e3a2f7c6ab", 290794);
+pub const SUPERTONIC_F5: Pin =
+    supertonic!("voice_styles/F5.json", "45966e73316415626cf41a7d1c6f3b4c70dbc1ba2bee5c1978ef0ce33244fc8d", 291479);
+pub const SUPERTONIC_M1: Pin =
+    supertonic!("voice_styles/M1.json", "e35604687f5d23694b8e91593a93eec0e4eca6c0b02bb8ed69139ab2ea6b0a5b", 291748);
+pub const SUPERTONIC_M2: Pin =
+    supertonic!("voice_styles/M2.json", "b76cbf62bac707c710cf0ae5aba5e31eea1a6339a9734bfae33ab98499534a50", 292055);
+pub const SUPERTONIC_M4: Pin =
+    supertonic!("voice_styles/M4.json", "ca8eefad4fcd989c9379032ff3e50738adc547eeb5e221b82593a6d7b3bac303", 291522);
+pub const SUPERTONIC_M5: Pin =
+    supertonic!("voice_styles/M5.json", "dd22b92740314321f8ae11c5e87f8dd60d060f15dd3a632b5adf77f471f77af2", 291469);

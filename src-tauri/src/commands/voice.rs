@@ -1,21 +1,63 @@
 use super::*;
+use crate::audio::supertonic::{files, voices};
+use crate::audio::{voice_catalog, Speaker, SpeechPiece};
+use crate::memory::Role;
 
-/// Download a curated Piper voice (onnx + json) into `models/tts/`.
-/// Emits `download_progress` while fetching. Does not change `tts_voice_id`.
+/// Download a voice into `models/tts/`. Emits `download_progress` meanwhile. Does not change
+/// which voice speaks. `accept_license` is what the user has just agreed to, if the voice asks
+/// for it; without, such a voice is refused.
 #[tauri::command]
 pub async fn download_curated_voice(
     voice_id: String,
+    accept_license: bool,
     config: State<'_, SharedConfig>,
     app_handle: tauri::AppHandle,
 ) -> CmdResult<()> {
-    let tts_dir = {
-        let cfg = config.read().await;
-        cfg.models_dir.join("tts")
-    };
-    download_curated_voice_emitting(&voice_id, &tts_dir, &app_handle).await
+    let tts_dir = config.read().await.models_dir.join("tts");
+    download_voice(&voice_id, accept_license, &tts_dir, &app_handle).await
 }
 
-async fn download_curated_voice_emitting(
+async fn download_voice(
+    voice_id: &str,
+    accept_license: bool,
+    tts_dir: &std::path::Path,
+    app_handle: &tauri::AppHandle,
+) -> CmdResult<()> {
+    match voices::find(voice_id) {
+        Some(voice) => download_natural(voice, accept_license, tts_dir, app_handle).await,
+        None => download_simple(voice_id, tts_dir, app_handle).await,
+    }
+}
+
+async fn download_natural(
+    voice: &'static voices::Voice,
+    accept_license: bool,
+    tts_dir: &std::path::Path,
+    app_handle: &tauri::AppHandle,
+) -> CmdResult<()> {
+    let dir = files::dir(tts_dir);
+    if accept_license {
+        files::accept_license(&dir).map_err(|e| format!("Could not write to disk: {e}"))?;
+    } else if !files::license_accepted(&dir) {
+        return Err("Agree to the terms of use of this voice first.".into());
+    }
+    let mut progress = |downloaded, total| {
+        let _ = app_handle.emit(
+            "download_progress",
+            DownloadProgress {
+                filename: voice.label.to_string(),
+                downloaded,
+                total,
+                done: downloaded >= total,
+                voice_id: Some(voice.id.to_string()),
+            },
+        );
+    };
+    let client = crate::setup::download::client().map_err(to_cmd_err)?;
+    files::download(&client, &dir, voice, &mut progress).await.map_err(to_cmd_err)
+}
+
+async fn download_simple(
     voice_id: &str,
     tts_dir: &std::path::Path,
     app_handle: &tauri::AppHandle,
@@ -42,19 +84,21 @@ async fn download_curated_voice_emitting(
     .map_err(|e| format!("download task join: {e}"))?
 }
 
-/// Curated Piper shortlist with installed vs available state for Settings/Voice.
+/// The license of the natural voices, with its notices.
+#[tauri::command]
+pub fn get_voice_license() -> String {
+    format!("{}\n\n{}", files::NOTICE, files::LICENSE)
+}
+
+/// The voices the app offers, with what is installed, for Settings.
 #[tauri::command]
 pub async fn list_curated_voices(
     config: State<'_, SharedConfig>,
 ) -> CmdResult<Vec<crate::audio::CuratedPiperVoice>> {
-    let tts_dir = {
-        let cfg = config.read().await;
-        cfg.models_dir.join("tts")
-    };
-    Ok(crate::audio::list_curated_piper_voices(&tts_dir))
+    Ok(voice_catalog::list_voices(&config.read().await.models_dir.join("tts")))
 }
 
-/// Currently selected Piper voice id (may fall back at speak time if files missing).
+/// The selected voice. If its files are missing, the default voice speaks.
 #[tauri::command]
 pub async fn get_tts_voice(config: State<'_, SharedConfig>) -> CmdResult<String> {
     let cfg = config.read().await;
@@ -73,7 +117,7 @@ pub async fn set_tts_voice(
         let cfg = config.read().await;
         cfg.models_dir.join("tts")
     };
-    crate::audio::ensure_selectable_piper_voice(&tts_dir, &voice_id)?;
+    voice_catalog::ensure_selectable(&tts_dir, &voice_id)?;
 
     let mut cfg = config.write().await;
     cfg.tts_voice_id = voice_id;
@@ -86,52 +130,70 @@ pub async fn set_tts_voice(
     Ok(())
 }
 
-/// Speak a sample with a curated voice, downloading it first when needed. Returns when the
-/// sample has been played. Does not change the selected voice.
+/// Speak a sample with a voice, downloading it first when needed. Returns when the sample has
+/// been played. Does not change the selected voice. `locale` is that of the system.
 #[tauri::command]
 pub async fn preview_voice(
     voice_id: String,
+    accept_license: bool,
+    locale: Option<String>,
     config: State<'_, SharedConfig>,
-    piper_speak: State<'_, SharedPiperSpeak>,
+    speaker: State<'_, Speaker>,
+    agent: State<'_, SharedAgent>,
     app_handle: tauri::AppHandle,
 ) -> CmdResult<()> {
     let tts_dir = config.read().await.models_dir.join("tts");
-    if !crate::audio::piper_voice_pair_present(&tts_dir, &voice_id) {
-        download_curated_voice_emitting(&voice_id, &tts_dir, &app_handle).await?;
+    if voice_catalog::ensure_selectable(&tts_dir, &voice_id).is_err() {
+        download_voice(&voice_id, accept_license, &tts_dir, &app_handle).await?;
     }
-    let speak = piper_speak.inner().clone();
-    speak.preview(&voice_id).await.map_err(|e| format!("The voice could not be played: {e:#}"))
+    let sample = match voices::find(&voice_id) {
+        Some(_) => {
+            let recent = get_agent(&agent).ok().and_then(|a| a.memory().recent_turns(20).ok()).unwrap_or_default();
+            let written = recent.iter().rev().filter(|t| t.role == Role::User).map(|t| t.content.as_str());
+            voices::sample(voices::sample_language(written, locale.as_deref()))
+        }
+        None => voices::SAMPLE_ENGLISH,
+    };
+    speaker.preview(&voice_id, sample).await.map_err(|e| format!("The voice could not be played: {e:#}"))
 }
 
-/// Speak `text` through the default audio output using Piper TTS.
-/// Fire-and-forget — returns immediately, audio plays in the background.
-/// Uses the configured Piper voice id (falls back to the default when files are missing).
-/// Starting speak replaces any in-flight Piper playback.
+/// The answer to `message` will be read aloud: a voice that has to load first can begin now.
 #[tauri::command]
-pub async fn speak_text(
-    text: String,
-    config: State<'_, SharedConfig>,
-    piper_speak: State<'_, SharedPiperSpeak>,
-) -> CmdResult<()> {
-    // Guard against unbounded piper stdin input
-    const MAX_TTS_BYTES: usize = 4 * 1024;
-    if text.len() > MAX_TTS_BYTES {
-        return Err(format!(
-            "text too long for TTS ({} bytes, max {MAX_TTS_BYTES})",
-            text.len()
-        ));
-    }
-
-    let voice_id = {
-        let cfg = config.read().await;
-        cfg.tts_voice_id.clone()
-    };
-
-    let speak = piper_speak.inner().clone();
-    tauri::async_runtime::spawn(async move {
-        let _ = speak.speak(&text, &voice_id).await;
-    });
+pub async fn prepare_speech(message: String, config: State<'_, SharedConfig>, speaker: State<'_, Speaker>) -> CmdResult<()> {
+    let voice_id = config.read().await.tts_voice_id.clone();
+    speaker.prepare(&voice_id, &message);
     Ok(())
+}
+
+/// A reply is about to be read aloud. Ends the reading of the one before it, and returns the
+/// number that its pieces are sent with.
+#[tauri::command]
+pub async fn begin_reply_speech(config: State<'_, SharedConfig>, speaker: State<'_, Speaker>) -> CmdResult<u64> {
+    let voice_id = config.read().await.tts_voice_id.clone();
+    speaker.begin_reply(&voice_id).map_err(|e| format!("{e:#}"))
+}
+
+/// The next pieces of a reply, in the order in which they are to be heard. Returns at once.
+/// Pieces of a reply that is no longer read aloud are ignored.
+#[tauri::command]
+pub async fn add_reply_speech(
+    reply: u64,
+    pieces: Vec<SpeechPiece>,
+    last: bool,
+    speaker: State<'_, Speaker>,
+) -> CmdResult<()> {
+    speaker.add(reply, pieces, last).map_err(|e| format!("{e:#}"))
+}
+
+/// Speak a message of its own. If a reply is being read, it comes after the current sentence.
+#[tauri::command]
+pub async fn speak_next(
+    pieces: Vec<SpeechPiece>,
+    config: State<'_, SharedConfig>,
+    speaker: State<'_, Speaker>,
+) -> CmdResult<()> {
+    let voice_id = config.read().await.tts_voice_id.clone();
+    speaker.say_next(&voice_id, pieces).map_err(|e| format!("{e:#}"))
 }
 
 /// Start microphone capture and STT loop.
@@ -142,7 +204,7 @@ pub async fn start_voice_input(
     voice_session: State<'_, SharedVoiceSession>,
     audio_energy: State<'_, SharedAudioEnergy>,
     stt_engine: State<'_, SharedSttEngine>,
-    piper_speak: State<'_, SharedPiperSpeak>,
+    speaker: State<'_, Speaker>,
     app_handle: tauri::AppHandle,
 ) -> CmdResult<()> {
     let stt = stt_engine
@@ -183,7 +245,7 @@ pub async fn start_voice_input(
         started.sample_rate,
         started.channels,
         {
-            let playback = piper_speak.gate();
+            let playback = speaker.gate();
             move || playback.is_audible()
         },
         app_handle,
@@ -211,8 +273,13 @@ pub async fn stop_voice_input(
     Ok(())
 }
 
-/// Stop speaking immediately, for example when voice output is switched off.
+/// Stop reading the reply aloud, or with `everything` also a reminder being spoken, for example
+/// when voice output is switched off.
 #[tauri::command]
-pub fn stop_speaking(piper_speak: State<'_, SharedPiperSpeak>) {
-    piper_speak.stop();
+pub fn stop_speaking(everything: bool, speaker: State<'_, Speaker>) {
+    if everything {
+        speaker.stop();
+    } else {
+        speaker.stop_reply();
+    }
 }

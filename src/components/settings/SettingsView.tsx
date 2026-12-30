@@ -5,6 +5,8 @@ import { ConfirmDialog } from '../common/Dialog.tsx';
 import { VoicePicker } from '../chat/VoicePicker.tsx';
 import { InternetSection } from './InternetSection.tsx';
 import { MemorySection } from './MemorySection.tsx';
+import { NotesSection } from './NotesSection.tsx';
+import { PersonalitySection } from './PersonalitySection.tsx';
 import { ProactivitySection } from './ProactivitySection.tsx';
 import { RepliesSection } from './RepliesSection.tsx';
 
@@ -37,6 +39,7 @@ export function SettingsView({ chat, onCheckSetup, onQuit }: Props) {
   return (
     <div className="page">
       <h1>Settings</h1>
+      <PersonalitySection />
       <RepliesSection />
       <InternetSection />
       <ProactivitySection />
@@ -50,7 +53,8 @@ export function SettingsView({ chat, onCheckSetup, onQuit }: Props) {
         <VoicePicker />
       </section>
 
-      <MemorySection key={erasedCount} />
+      <MemorySection key={`facts-${erasedCount}`} />
+      <NotesSection key={`notes-${erasedCount}`} />
 
       <section className="card" aria-labelledby="erase-heading">
         <h2 id="erase-heading">Erase all memory</h2>
@@ -86,8 +90,8 @@ export function SettingsView({ chat, onCheckSetup, onQuit }: Props) {
           onCancel={() => setConfirming(false)}
         >
           <p>
-            The whole conversation and every remembered fact will be deleted. Pending reminders
-            stay; cancel them under Reminders.
+            The whole conversation, every remembered fact and every note will be deleted. Pending
+            reminders stay; cancel them under Reminders.
           </p>
         </ConfirmDialog>
       )}

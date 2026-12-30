@@ -1,7 +1,7 @@
 import { assertEquals, assertRejects } from 'jsr:@std/assert@1';
 import type { ChatTurn } from '../types.ts';
 import { fakeTransport, settle } from '../test_fake.ts';
-import { createChatSession } from './session.ts';
+import { createChatSession, type SessionOptions } from './session.ts';
 
 const turn = (id: string, role: ChatTurn['role'], content: string, extra: Partial<ChatTurn> = {}): ChatTurn =>
   ({ id, role, content, created_at: new Date().toISOString(), ...extra });
@@ -12,8 +12,10 @@ function backend() {
   const history: ChatTurn[] = [];
   const pending: { message: string; reply: (text: string, extra?: Partial<ChatTurn>) => void; fail: (e: string) => void }[] = [];
   let n = 0;
+  let replies = 0;
   const fake = fakeTransport({
     get_history: () => [...history],
+    begin_reply_speech: () => ++replies,
     send_message: ({ message }) => new Promise((resolve, reject) => {
       pending.push({
         message: message as string,
@@ -30,8 +32,29 @@ function backend() {
   return { ...fake, history, pending };
 }
 
+type Fake = ReturnType<typeof fakeTransport>;
+
+/** Everything about speech that the backend was told, in order. */
+const speech = (fake: Fake) => fake.calls.flatMap(({ command, args }) => {
+  const texts = ((args?.pieces ?? []) as { text: string }[]).map(p => p.text);
+  switch (command) {
+    case 'begin_reply_speech': return ['begin'];
+    case 'add_reply_speech': return [...texts, ...(args?.last ? ['end'] : [])];
+    case 'speak_next': return texts.map(t => `next: ${t}`);
+    case 'stop_speaking': return [args?.everything ? 'stop all' : 'stop reply'];
+    default: return [];
+  }
+});
+
+const write = (fake: Fake, ...deltas: string[]) =>
+  deltas.forEach(text => fake.emit('chat_delta', { kind: 'content', text }));
+
 async function started(speak = false, onVoiceError?: (e: string) => void) {
-  const session = createChatSession({ speakEnabled: () => speak, onVoiceError });
+  return await startedWith({ speakEnabled: () => speak, onVoiceError });
+}
+
+async function startedWith(options: SessionOptions) {
+  const session = createChatSession(options);
   session.start();
   await settle();
   return session;
@@ -85,7 +108,7 @@ Deno.test('replies and proactive messages are spoken when voice is on, once each
   fake.emit('proactive_message', pro);
   await settle();
 
-  assertEquals(fake.called('speak_text').map(c => c.args?.text), ['Hello there.', 'Time to call Ana.']);
+  assertEquals(speech(fake), ['stop reply', 'begin', 'Hello there.', 'end', 'next: Time to call Ana.']);
   assertEquals(session.getState().turns.filter(t => t.role === 'proactive').length, 1);
   session.stop();
 });
@@ -94,11 +117,17 @@ Deno.test('voice off: nothing is spoken, and a speak failure is harmless', async
   const fake = backend();
   const quiet = await started(false);
   fake.emit('proactive_message', turn('p1', 'proactive', 'ping'));
-  assertEquals(fake.called('speak_text'), []);
+  quiet.send('hi');
+  await settle();
+  write(fake, 'Hello there, my friend. ', 'How are you?');
+  fake.pending[0].reply('Hello there, my friend. How are you?');
+  await settle();
+  assertEquals(speech(fake), []);
   quiet.stop();
 
-  const failing = fakeTransport({ get_history: () => [], speak_text: () => { throw new Error('piper missing'); } });
-  const loud = await started(true);
+  const failing = fakeTransport({ get_history: () => [], speak_next: () => { throw 'piper missing'; } });
+  const told: string[] = [];
+  const loud = await startedWith({ speakEnabled: () => true, onSpeechError: e => told.push(e) });
   const logged: unknown[] = [];
   const original = console.error;
   console.error = (...args) => logged.push(args);
@@ -106,7 +135,7 @@ Deno.test('voice off: nothing is spoken, and a speak failure is harmless', async
   await settle();
   console.error = original;
   assertEquals(loud.getState().turns.map(t => t.content), ['still shown']);
-  assertEquals(logged.length, 1);
+  assertEquals([logged.length, told], [1, ['piper missing']]);
   loud.stop();
 });
 
@@ -123,7 +152,7 @@ Deno.test('stop asks the backend and keeps the partial reply, unspoken', async (
   fake.pending[0].reply('Part', { stopped: true });
   await settle();
   assertEquals(session.getState().turns.at(-1)?.stopped, true);
-  assertEquals(fake.called('speak_text'), []);
+  assertEquals(speech(fake).filter(s => !s.startsWith('stop')), []);
   session.stop();
 });
 
@@ -248,6 +277,200 @@ Deno.test('web steps show during the reply and stay on the finished turn', async
   fake.pending[0].reply('A summary.', { web: [step] });
   await settle();
   assertEquals(session.getState().turns.at(-1)?.web, [step]);
-  assertEquals(fake.called('speak_text').map(c => c.args?.text), ['A summary.']);
+  assertEquals(speech(fake), ['stop reply', 'begin', 'A summary.', 'end']);
   session.stop();
+});
+
+Deno.test('a reply is read aloud while it is written, also after a pause for a tool, and never its thinking', async () => {
+  const fake = backend();
+  const session = await started(true);
+  session.send('hi');
+  await settle();
+  fake.emit('chat_delta', { kind: 'reasoning', text: 'The user greets me. I should be nice. ' });
+  write(fake, 'That is ', 'a good idea', '. I will ', 'look it up');
+  await settle();
+  assertEquals(speech(fake), ['stop reply', 'begin', 'That is a good idea.']);
+
+  fake.emit('chat_state', { state: 'thinking' });
+  fake.emit('chat_delta', { kind: 'reasoning', text: 'Now I know. ' });
+  write(fake, '.', '\n\nIt opens at 9.30 in ', 'the morning. Shall we');
+  await settle();
+  assertEquals(speech(fake).slice(3), ['I will look it up.', 'It opens at 9.30 in the morning.']);
+
+  // The last words may arrive only with the finished turn.
+  fake.pending[0].reply('That is a good idea. I will look it up.\n\nIt opens at 9.30 in the morning. Shall we go?');
+  await settle();
+  write(fake, ' go?');
+  await settle();
+  assertEquals(speech(fake).slice(5), ['Shall we go?', 'end']);
+  assertEquals(fake.called('add_reply_speech').map(c => c.args?.reply), [1, 1, 1, 1]);
+  session.stop();
+});
+
+Deno.test('the pieces of a reply arrive in order, however slow the backend is', async () => {
+  localStorage.clear();
+  const waiting: (() => void)[] = [];
+  const slow = (answer?: unknown) => new Promise(resolve => waiting.push(() => resolve(answer)));
+  const fake = fakeTransport({
+    get_history: () => [], send_message: () => new Promise(() => {}),
+    begin_reply_speech: () => slow(1), add_reply_speech: () => slow(),
+  });
+  const session = await started(true);
+  session.send('hi');
+  await settle();
+  write(fake, 'This is the first sentence. ', 'This is the second sentence. ', 'And ');
+  await settle();
+  assertEquals(speech(fake), ['stop reply', 'begin']);
+  waiting.shift()!();
+  await settle();
+  assertEquals(speech(fake).slice(2), ['This is the first sentence.']);
+  waiting.shift()!();
+  await settle();
+  assertEquals(speech(fake).slice(3), ['This is the second sentence.']);
+  session.stop();
+});
+
+Deno.test('stopping, failing or erasing in the middle silences the reply for good', async () => {
+  for (const end of ['stop', 'fail', 'erase'] as const) {
+    const fake = backend();
+    const session = await started(true);
+    session.send('hi');
+    await settle();
+    write(fake, 'This is the first sentence. ', 'This ');
+    await settle();
+    if (end === 'stop') await session.stopReply();
+    if (end === 'erase') await session.erase();
+    if (end === 'fail') fake.pending[0].fail('gone');
+    await settle();
+    write(fake, 'is the second sentence. ', 'And ');
+    // Even if it was complete before the backend heard of the end.
+    if (end !== 'fail') fake.pending[0].reply('This is the first sentence. This is the second sentence. And more.');
+    await settle();
+    assertEquals(speech(fake).slice(1, 4), [
+      'begin', 'This is the first sentence.', end === 'erase' ? 'stop all' : 'stop reply',
+    ], end);
+    assertEquals(speech(fake).length, 4, end);
+
+    session.send('again');
+    await settle();
+    write(fake, 'Here I am again. ', 'So ');
+    await settle();
+    assertEquals(speech(fake).slice(5), ['begin', 'Here I am again.'], end);
+    session.stop();
+  }
+});
+
+Deno.test('a new message silences the last reply', async () => {
+  const fake = backend();
+  const session = await started(true);
+  session.send('one');
+  await settle();
+  fake.pending[0].reply('This is a long story.');
+  await settle();
+  session.send('   ');
+  assertEquals(speech(fake).at(-1), 'end', 'nothing was sent');
+  session.send('two');
+  assertEquals(speech(fake).at(-1), 'stop reply');
+  await settle();
+
+  // While a reply is being written, too. The message itself waits for its turn.
+  write(fake, 'This is the first sentence. ', 'And ');
+  await settle();
+  session.send('three');
+  write(fake, 'this the second. ', 'More');
+  fake.pending[1].reply('This is the first sentence. And this the second. More.');
+  await settle();
+  assertEquals(speech(fake).slice(-3), ['begin', 'This is the first sentence.', 'stop reply']);
+  fake.pending[2].reply('A third reply.');
+  await settle();
+  assertEquals(speech(fake).slice(-3), ['begin', 'A third reply.', 'end']);
+  session.stop();
+});
+
+Deno.test('a message sent before the reply had begun does not cost the reply its voice', async () => {
+  const fake = backend();
+  const session = await started(true);
+  session.send('one');
+  await settle();
+  fake.emit('voice_transcript', 'and two');
+  fake.pending[0].reply('An answer to one.');
+  await settle();
+  assertEquals(fake.pending.length, 2);
+  // It is heard until the next reply has something to say.
+  assertEquals(speech(fake), ['stop reply', 'stop reply', 'begin', 'An answer to one.', 'end']);
+  session.stop();
+});
+
+Deno.test('voice can be turned off and on in the middle of a reply', async () => {
+  const fake = backend();
+  let on = false;
+  const session = await startedWith({ speakEnabled: () => on });
+  session.send('hi');
+  await settle();
+  write(fake, 'This is the first sentence. ', 'This ');
+  await settle();
+  assertEquals(speech(fake), []);
+  on = true; // from the beginning, as nothing was heard yet
+  write(fake, 'is the second sentence. ', 'And ');
+  await settle();
+  assertEquals(speech(fake), ['begin', 'This is the first sentence.', 'This is the second sentence.']);
+  on = false;
+  session.silence();
+  on = true;
+  write(fake, 'this is the third sentence. ', 'End.');
+  fake.pending[0].reply('This is the first sentence. This is the second sentence. And this is the third sentence. End.');
+  await settle();
+  assertEquals(speech(fake).slice(3), ['stop all']);
+  session.stop();
+});
+
+Deno.test('a reminder during a reply is handed over whole and the reply goes on', async () => {
+  const fake = backend();
+  const session = await started(true);
+  session.send('hi');
+  await settle();
+  write(fake, 'This is the first sentence. ', 'This ');
+  await settle();
+  fake.emit('proactive_message', turn('p1', 'proactive', 'It is time to call Ana. She is at home now.'));
+  write(fake, 'is the second sentence. ', 'End ');
+  await settle();
+  assertEquals(speech(fake).slice(3), [
+    'next: It is time to call Ana.', 'next: She is at home now.', 'This is the second sentence.',
+  ]);
+  session.stop();
+});
+
+Deno.test('an error while speaking is told once for each reply', async () => {
+  localStorage.clear();
+  const told: string[] = [];
+  const fake = fakeTransport({
+    get_history: () => [], send_message: () => new Promise(() => {}),
+    begin_reply_speech: () => { throw 'no voice'; },
+  });
+  const original = console.error;
+  console.error = () => {};
+  const session = await startedWith({ speakEnabled: () => true, onSpeechError: e => told.push(e) });
+  session.send('hi');
+  await settle();
+  write(fake, 'This is the first sentence. ', 'This is the second sentence. ', 'And ');
+  await settle();
+  write(fake, 'this is the third sentence. ', 'End');
+  await settle();
+  fake.emit('speech_error', 'The device is gone.');
+  console.error = original;
+  assertEquals(told, ['no voice', 'The device is gone.']);
+  assertEquals(fake.called('begin_reply_speech').length, 1);
+  session.stop();
+});
+
+Deno.test('the voice gets ready while the reply is still being thought about', async () => {
+  for (const speak of [true, false]) {
+    const fake = backend();
+    const session = await started(speak);
+    session.send('Mai plecăm mâine?');
+    await settle();
+    const told = fake.calls.filter(c => c.command === 'prepare_speech').map(c => c.args?.message);
+    assertEquals(told, speak ? ['Mai plecăm mâine?'] : []);
+    session.stop();
+  }
 });

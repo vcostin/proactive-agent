@@ -20,6 +20,7 @@ pub async fn send_message(
         let _ = match event {
             ChatEvent::State(state) => app_handle.emit("chat_state", serde_json::json!({ "state": state })),
             ChatEvent::Web(steps) => app_handle.emit("chat_web", steps),
+            ChatEvent::Correction(turn) => app_handle.emit("proactive_message", turn),
             ChatEvent::Delta(delta) => {
                 let (kind, text) = match delta {
                     Delta::Reasoning(text) => ("reasoning", text),
