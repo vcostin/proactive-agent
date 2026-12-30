@@ -112,7 +112,7 @@ pub struct Agent {
     /// Replies being looked over for something to follow up on, and for room after them.
     noticing: AtomicUsize,
     /// The queue is only held to look whether the last answer is true, see `keep_word`.
-    checking: AtomicBool,
+    checking: AtomicUsize,
     /// Tells background work on the model to give way, because something is waiting for it.
     give_way: Notify,
     /// Ends the reply in progress.
@@ -150,7 +150,7 @@ impl Agent {
             queue: Default::default(),
             users: Default::default(),
             noticing: Default::default(),
-            checking: AtomicBool::new(false),
+            checking: Default::default(),
             give_way: Notify::new(),
             stop: Default::default(),
             epoch: Default::default(),
@@ -229,13 +229,12 @@ impl Agent {
             let mut look_ahead = None;
             if let Some(Answered { unproven, ahead }) = exchange {
                 look_ahead = ahead;
-                agent.checking.store(true, Ordering::SeqCst);
+                let _checking = Counted::new(&agent.checking);
                 match agent.keep_word(unproven, epoch).await {
                     Ok(Some(correction)) => on_event(ChatEvent::Correction(correction)),
                     Ok(None) => {}
                     Err(e) => eprintln!("[ORCHESTRATOR] could not check that the answer is true: {e:#}"),
                 }
-                agent.checking.store(false, Ordering::SeqCst);
             }
             // Only now, because the next message may be "never mind".
             drop(queue);

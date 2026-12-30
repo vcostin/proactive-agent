@@ -108,7 +108,7 @@ impl Agent {
         let mut waited = Duration::ZERO;
         while waited < CHECK_LIMIT {
             tokio::time::sleep(STEP).await;
-            waited = if self.checking.load(Ordering::SeqCst) { waited + STEP } else { Duration::ZERO };
+            waited = if self.checking.load(Ordering::SeqCst) > 0 { waited + STEP } else { Duration::ZERO };
         }
     }
 
@@ -344,10 +344,7 @@ impl Agent {
     /// Take back what was set just now, if the same was planned already. "Did you set it?" is
     /// easily taken for a new request.
     async fn drop_doubles(&self, before: &[Followup]) -> Result<()> {
-        let same = |a: &Followup, b: &Followup| {
-            let text = |f: &Followup| f.message.trim().trim_end_matches(['.', '!']).to_lowercase();
-            a.kind == b.kind && text(a) == text(b) && (a.fire_at - b.fire_at).abs() < SAME_REMINDER
-        };
+        let same = |a: &Followup, b: &Followup| a.same_matter(b) && (a.fire_at - b.fire_at).abs() < SAME_REMINDER;
         for new in self.tools.followups.pending().await {
             if before.iter().all(|f| f.id != new.id) && before.iter().any(|f| same(f, &new)) {
                 self.tools.followups.cancel(&new.id).await?;

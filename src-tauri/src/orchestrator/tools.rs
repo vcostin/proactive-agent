@@ -187,7 +187,15 @@ impl Tools {
             .or_else(|| Some(reason.clone()).filter(|r| !r.is_empty()))
             .ok_or("message is missing: say what to tell the user at that time.")?;
         let new = NewFollowup { kind: kind(args), message, reason, when: self.when(args)? };
+        let earlier = self.followups.pending().await;
         let f = self.followups.schedule(new).await.map_err(|e| format!("{e:#}"))?;
+        // Asked to move one, models sometimes leave the old one, and the user is reminded twice.
+        let old = earlier.iter().find(|old| old.id != f.id && old.same_matter(&f)).map(|old| {
+            format!(
+                "\nThe earlier one is still set too: {}. If the user wanted it moved, cancel it now. If they want both, leave it.",
+                followup_line(old, &*self.clock)
+            )
+        });
         let at = long_time(self.clock.local(f.fire_at));
         let label = match f.kind {
             FollowupKind::Reminder => "Reminder set for",
@@ -195,10 +203,11 @@ impl Tools {
         };
         Ok(ToolResult::done(
             format!(
-                "Scheduled for {at} ({} from now), id {}. Message: {}",
+                "Scheduled for {at} ({} from now), id {}. Message: {}{}",
                 span(f.fire_at - self.clock.now()),
                 short_id(&f.id),
-                f.message
+                f.message,
+                old.unwrap_or_default()
             ),
             format!("{label} {at}: {}", f.message),
         ))

@@ -44,6 +44,14 @@ pub struct Followup {
     pub created_at: DateTime<Utc>,
 }
 
+impl Followup {
+    /// Whether both say the same, at whatever time.
+    pub fn same_matter(&self, other: &Self) -> bool {
+        let text = |f: &Self| f.message.trim().trim_end_matches(['.', '!']).to_lowercase();
+        self.kind == other.kind && text(self) == text(other)
+    }
+}
+
 /// When a follow-up should fire, as the model expresses it. Code does the date arithmetic.
 #[derive(Debug, Clone, PartialEq)]
 pub enum When {

@@ -1174,6 +1174,19 @@ async fn the_check_of_an_answer_holds_nothing_up_for_long() {
 }
 
 #[tokio::test]
+async fn setting_the_same_again_points_to_the_earlier_one() {
+    let s = setup();
+    s.schedule("Call the bank", 60.0).await;
+    s.schedule("Water the ficus", 60.0).await;
+    let set = |text: &str| Step::Call("schedule_followup", json!({ "message": text, "in_minutes": 120 }));
+    s.model.then([set("Call the bank."), set("Buy bread"), Step::Say("Moved.")]);
+    s.send("Make the bank one two hours").await.unwrap();
+    let results = tool_results(&s.model.last_request());
+    assert!(results[0].contains("cancel it now") && results[0].contains("Call the bank"), "{results:?}");
+    assert!(!results[0].contains("ficus") && !results[1].contains("cancel it now"), "{results:?}");
+}
+
+#[tokio::test]
 async fn a_change_that_stopped_after_the_cancelling_is_finished() {
     let s = setup();
     let old = s.schedule("Call the bank", 60.0).await;
