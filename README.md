@@ -121,6 +121,8 @@ Romanian is understandable and at times clumsy.
 - Reminders are only delivered while the app runs. Leave "Keep running in the
   background" on, and closing the window only hides it.
 - Newly learned facts appear about a minute and a half after you stop chatting.
+- After an update, an older version may not open your data any more. Copy the data folder first
+  if you may want to go back ([SETUP.md](SETUP.md) says where it is).
 - It is a small model: it can get things wrong, or miss that something you told it
   matters now. Do not rely on it for your health or safety.
 

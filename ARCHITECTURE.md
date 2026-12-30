@@ -114,10 +114,11 @@ things guard against that:
 - Gemma sometimes writes a tool call as text (`call:schedule_followup{...}`). The adapter reads it
   and hands it on as a call, and `Reply` never shows or speaks it. When nothing at all comes, the
   model is asked once more.
-- A reminder is moved with one tool, `change_followup`, and in place (`Book::reschedule`). As two calls, cancel and schedule, the
-  model often stopped after one of them.
+- A reminder is moved with one tool, `change_followup`, and in place (`Book::reschedule`). As two
+  calls, cancel and schedule, the model often stopped after one of them.
 - The app works out the day that the user names ("vineri", "послезавтра"). A call for another
-  day goes back to the model once (`Tools::other_day`).
+  day goes back to the model once (`Tools::other_day`). If no other call follows, the first one is
+  carried out, because the day can stand for something else ("Friday is a holiday, so ...").
 - `Agent::keep_word` (`promise.rs`) looks over each answer that set no follow-up. In a form the
   model says what the message asked for, about which planned reminder, and whether the answer
   claims it. If that was not done, it is done now. A second question, about the user's message

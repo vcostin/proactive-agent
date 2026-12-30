@@ -1,6 +1,6 @@
 # A friend to talk with
 
-Status: in-progress
+Status: ready-for-human
 GitHub issue: #2. The idea and first tries: `docs/ideas/discussion-partner.md`.
 
 ## Goal
