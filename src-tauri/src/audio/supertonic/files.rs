@@ -109,6 +109,8 @@ pub fn explain_failure(dir: &Path, pins: &[Pin], error: anyhow::Error) -> anyhow
     let mut damaged = false;
     for pin in pins {
         let path = path(dir, pin);
+        // Gone since it was looked up, most likely deleted here for the sentence before.
+        damaged |= !path.exists();
         if path.is_file() && sha256_file(&path).is_ok_and(|hash| hash != pin.sha256) {
             damaged |= std::fs::remove_file(&path).is_ok();
         }
@@ -219,7 +221,8 @@ mod tests {
         let explain = || explain_failure(&temp.0, &[VOICES[0].pin], anyhow::anyhow!("bad file")).to_string();
         assert!(explain().contains("Download it again"));
         assert!(!damaged.exists());
-        assert_eq!(explain(), "bad file");
+        assert!(explain().contains("Download it again"), "the next sentence finds it gone");
+        assert_eq!(explain_failure(&temp.0, &[], anyhow::anyhow!("no memory")).to_string(), "no memory");
     }
 
     #[test]
