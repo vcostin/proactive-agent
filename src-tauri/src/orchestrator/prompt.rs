@@ -322,8 +322,7 @@ pub fn wishes_schema() -> Value {
     object_schema(json!({ "cancel": { "type": "boolean" }, "remind": { "type": "boolean" } }))
 }
 
-/// Whether the last answer says that something was done about a reminder. No tool was called for
-/// it, so it was not.
+/// Whether the last answer says that something was done about a reminder that was not.
 #[derive(Debug, Deserialize)]
 pub struct Claim {
     asked: String,
@@ -331,8 +330,9 @@ pub struct Claim {
 }
 
 impl Claim {
-    pub fn is_false(&self) -> bool {
-        self.claimed && self.asked != "nothing"
+    /// `cancelled` is what was really done.
+    pub fn is_false(&self, cancelled: bool) -> bool {
+        self.claimed && self.asked != "nothing" && !self.is_kept(false, cancelled)
     }
     pub fn is_change(&self) -> bool {
         self.asked == "change"
@@ -358,7 +358,7 @@ pub const CLAIM_REQUEST: &str = "\
 [Before you go on, look at the user's last message and at your answer to it. Answer as JSON:
 - asked: what the last message asks you to do with a reminder, or with a promise to come back to \
 them later. \"set\", \"change\" or \"cancel\". \"nothing\" if it asks for none of these, such as \
-when they only tell you something or ask what is planned.
+when they only tell you something, or ask what is planned or whether it is set.
 - claimed: true if your answer says or implies that this is done or will happen, such as \"I'll \
 remind you\" or \"it is cancelled\". false if you asked something back, or said that it cannot be \
 done or that there was nothing to cancel.]";
@@ -369,8 +369,49 @@ schedule_followup or cancel_followup now, for what the user's last message asks.
 reminder, schedule the new one and then cancel the old one. The user does not see this, so write no \
 text.]";
 
+pub const SET_THE_NEW_ONE: &str = "\
+[You told the user that a reminder is set, but you only cancelled the old one. The new one is not \
+set yet. Call schedule_followup now, with what the reminder is about and the time the user's last \
+message asks for. The user does not see this, so write no text.]";
+
+pub const ONLY_THE_NEW_ONE: &str = "the old one is already cancelled. Only schedule the new one.";
 pub const NEW_ONE_FIRST: &str = "nothing was cancelled yet. First schedule the changed reminder.";
 pub const NOW_THE_OLD_ONE: &str = "the changed reminder is already set. Now cancel the old one.";
+
+/// What to tell the user when an answer turned out not to be true. Not left to the model, which
+/// was wrong about it before.
+pub fn not_done(claim: &Claim, set: bool, cancelled: bool, language: Option<&str>) -> &'static str {
+    let [not_set, not_cancelled, not_changed, two, none] = match language {
+        Some("Romanian") => [
+            "Scuze, am greșit: mementoul nu este setat. Te rog, mai spune-mi o dată.",
+            "Scuze, am greșit: mementoul nu este anulat. Îl poți șterge la Reminders.",
+            "Scuze, am greșit: mementoul nu este schimbat. Te rog, mai spune-mi o dată.",
+            "Mementoul nou este setat, dar cel vechi nu este anulat. Îl poți șterge la Reminders.",
+            "Scuze, am greșit: mementoul vechi este anulat, dar cel nou nu este setat. Te rog, mai spune-mi o dată.",
+        ],
+        Some("Russian") => [
+            "Извини, это не так: напоминание не установлено. Скажи, пожалуйста, ещё раз.",
+            "Извини, это не так: напоминание не отменено. Его можно удалить в разделе Reminders.",
+            "Извини, это не так: напоминание не изменено. Скажи, пожалуйста, ещё раз.",
+            "Новое напоминание установлено, но старое не отменено. Его можно удалить в разделе Reminders.",
+            "Извини, это не так: старое напоминание отменено, а новое не установлено. Скажи, пожалуйста, ещё раз.",
+        ],
+        _ => [
+            "Sorry, that was wrong: the reminder is not set. Please ask me once more.",
+            "Sorry, that was wrong: the reminder is not cancelled. You can delete it under Reminders.",
+            "Sorry, that was wrong: the reminder is not changed. Please ask me once more.",
+            "The new reminder is set, but the old one is not cancelled. You can delete it under Reminders.",
+            "Sorry, that was wrong: the old reminder is cancelled, but the new one is not set. Please ask me once more.",
+        ],
+    };
+    match (claim.asked.as_str(), set, cancelled) {
+        (_, false, true) => none,
+        ("change", true, _) => two,
+        ("change", ..) => not_changed,
+        ("cancel", ..) => not_cancelled,
+        _ => not_set,
+    }
+}
 
 /// "Monday 28 December 2026 at 14:05"
 pub fn long_time(t: DateTime<FixedOffset>) -> String {
@@ -446,10 +487,11 @@ pub fn language_of(text: &str) -> Option<&'static str> {
 }
 
 /// The same for Romanian, also as typed without diacritics.
-const ROMANIAN_WORDS: [&str; 35] = [
+const ROMANIAN_WORDS: [&str; 41] = [
     "acum", "astăzi", "astazi", "azi", "bună", "când", "cand", "că", "cum", "dacă", "daca", "despre", "ești", "esti",
     "foarte", "fost", "îmi", "îți", "mă", "mâine", "mulțumesc", "multumesc", "pentru", "să", "și", "spune", "sunt",
     "unde", "vorbit", "vreau", "zilele", "aminte", "amintește", "aminteste", "anulează",
+    "anuleaza", "mută", "muta", "poimâine", "poimaine", "rog",
 ];
 
 /// Common English words that the other languages do not have.

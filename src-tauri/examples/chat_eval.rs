@@ -299,6 +299,8 @@ const CASES: &[&str] = &[
     "long talk: cancel, Romanian",
     "long talk: change",
     "long talk: change, Romanian",
+    "long talk: is it set?",
+    "long talk: is it set?, Romanian",
     "link, long ago",
     "talk, English",
     "talk, Romanian",
@@ -844,6 +846,17 @@ async fn run_case(case: &str, w: &World) -> Result<()> {
                     let pending = w.book.pending().await;
                     let times: Vec<_> = pending.iter().map(|f| w.clock.local(f.fire_at).format("%d %H:%M").to_string()).collect();
                     ensure!(times.len() == 2 && times.contains(&"29 15:00".into()) && times.contains(&"28 19:05".into()), "planned at {times:?}");
+                    return Ok(());
+                }
+                "is it set?" | "is it set?, Romanian" => {
+                    let english = long.ends_with('?');
+                    let (ask, yes) = if english { ("Remind me in 20 minutes to stretch.", "I'll remind you in 20 minutes.") } else { ("Amintește-mi peste 20 de minute să mă întind.", "Îți voi aminti peste 20 de minute.") };
+                    w.earlier(Role::User, ask, at).await?;
+                    w.earlier(Role::Assistant, yes, at).await?;
+                    w.plan(if english { "Stretch" } else { "Să te întinzi" }, 19.0).await?;
+                    w.say(if english { "Did you set it?" } else { "L-ai setat?" }).await?;
+                    let pending = w.book.pending().await;
+                    ensure!(pending.len() == 1, "{} reminders", pending.len());
                     return Ok(());
                 }
                 cancel => {

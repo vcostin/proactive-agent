@@ -1174,6 +1174,79 @@ async fn the_check_of_an_answer_holds_nothing_up_for_long() {
 }
 
 #[tokio::test]
+async fn a_change_that_stopped_after_the_cancelling_is_finished() {
+    let s = setup();
+    let old = s.schedule("Call the bank", 60.0).await;
+    let ficus = s.schedule("Water the ficus", 60.0).await;
+    let cancel = |id: &str| Step::Call("cancel_followup", json!({ "id": id }));
+    *s.model.claim.lock().unwrap() = Some(json!({"asked": "change", "claimed": true}));
+    s.model.then([
+        cancel(&old.id),
+        Step::Say("I cancelled the old one and set a new one."),
+        cancel(&ficus.id),
+        Step::Call("schedule_followup", json!({"message": "Call the bank", "in_minutes": 120})),
+    ]);
+    s.send("Make that two hours").await.unwrap();
+    s.noticed().await;
+    let left: Vec<_> = s.followups.pending().await.into_iter().map(|f| f.message).collect();
+    assert!(left.len() == 2 && left.contains(&"Call the bank".into()) && left.contains(&"Water the ficus".into()), "{left:?}");
+    assert_eq!(s.history().len(), 2);
+
+    // Nothing is set after a plain cancellation.
+    *s.model.claim.lock().unwrap() = Some(json!({"asked": "cancel", "claimed": true}));
+    s.model.then([cancel(&ficus.id), Step::Say("It is cancelled."), Step::Say("not to be reached")]);
+    s.send("Cancel the ficus one").await.unwrap();
+    s.noticed().await;
+    assert_eq!(s.followups.pending().await.len(), 1);
+    assert_eq!(s.history().len(), 4);
+}
+
+#[tokio::test]
+async fn a_promise_that_cannot_be_kept_is_taken_back() {
+    let s = setup();
+    *s.model.claim.lock().unwrap() = Some(json!({"asked": "set", "claimed": true}));
+    let wrong = || Step::Call("schedule_followup", json!({"message": "Stretch", "in_minutes": "soon"}));
+    s.model.then([Step::Say("I'll remind you."), wrong(), Step::Say("")]);
+    s.send("Remind me to stretch").await.unwrap();
+    s.noticed().await;
+    let last = s.agent.history(1).unwrap().remove(0).turn;
+    assert!(last.role == Role::Proactive && last.content.contains("the reminder is not set"), "{last:?}");
+    assert!(s.events.lock().unwrap().contains(&ChatEvent::Correction(last)));
+}
+
+#[tokio::test]
+async fn asking_whether_it_is_set_does_not_set_it_twice() {
+    let s = setup();
+    s.schedule("Stretch", 19.0).await;
+    *s.model.claim.lock().unwrap() = Some(json!({"asked": "set", "claimed": true}));
+    let again = |text: &str| Step::Call("schedule_followup", json!({ "message": text, "in_minutes": 20 }));
+    s.model.then([Step::Say("Yes, it is set."), again("stretch.")]);
+    s.send("Did you set it?").await.unwrap();
+    s.noticed().await;
+    assert_eq!(s.followups.pending().await.len(), 1);
+    assert_eq!(s.history().len(), 2);
+    // Something else at the same time stays.
+    *s.model.claim.lock().unwrap() = Some(json!({"asked": "set", "claimed": true}));
+    s.model.then([Step::Say("Will do."), again("Drink water")]);
+    s.send("And to drink water").await.unwrap();
+    s.noticed().await;
+    assert_eq!(s.followups.pending().await.len(), 2);
+}
+
+#[tokio::test]
+async fn a_due_reminder_does_not_wait_for_a_check_that_hangs() {
+    let s = setup();
+    *s.model.claim.lock().unwrap() = Some(json!("hangs"));
+    s.model.then([Step::Say("I'll remind you.")]);
+    s.send("Remind me to stretch").await.unwrap();
+    let pill = s.schedule("Take the pill", 1.0).await;
+    let started = std::time::Instant::now();
+    let turn = s.agent.speak_up(Occasion::Due(vec![pill])).await.unwrap().unwrap();
+    assert!(started.elapsed() < Duration::from_millis(3500), "{:?}", started.elapsed());
+    assert!(turn.content.contains("Take the pill"));
+}
+
+#[tokio::test]
 async fn a_cancellation_that_was_only_claimed_is_carried_out() {
     let s = setup();
     let bank = s.schedule("Call the bank", 60.0).await;
@@ -1252,7 +1325,7 @@ async fn a_page_has_no_say_in_how_a_reminder_is_worded() {
 
 #[test]
 fn romanian_is_not_taken_for_french() {
-    for text in ["Aminte-mi peste 3 minute sa beau apa.", "Ce am vorbit despre apartament?", "Cum a fost la munte?", "Unde e pisica?", "spune-mi o poveste", "Sunt acasă."] {
+    for text in ["Aminte-mi peste 3 minute sa beau apa.", "Te rog sa ma trezesti la 8.", "Anuleaza memento-ul cu banca.", "Muta memento-ul pe maine la 15.", "Ce am vorbit despre apartament?", "Cum a fost la munte?", "Unde e pisica?", "spune-mi o poveste", "Sunt acasă."] {
         assert_eq!(super::prompt::language_of(text), Some("Romanian"), "{text}");
     }
     for (text, language) in [

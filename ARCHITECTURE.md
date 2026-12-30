@@ -110,11 +110,13 @@ guard against that:
 - `LlamaCppAdapter` forbids the token that opens a thought when thinking is off. The prompt then
   already ends in an empty thought, and the model otherwise opened more of them, up to thousands,
   or skipped the tool call. Not after a tool result: there the model has to open it itself.
-- `Agent::keep_word` looks over each answer that called no follow-up tool. If the model says, in
-  a form, that it claimed to have set, changed or cancelled something, it is made to call the
-  tool. The next message waits for that, usually half a second, because it may be "never mind".
-  Of a change the new reminder is set before the old one is cancelled. The rules for text from
-  the internet apply there too.
+- `Agent::keep_word` looks over each answer that set no follow-up. If the model says, in a form,
+  that it claimed to have set, changed or cancelled something that was not done, it is made to
+  call the tool. That includes a change of which only the cancelling was done. The next message
+  waits for it, usually half a second, because it may be "never mind". Of a change the new
+  reminder is set before the old one is cancelled, and what is planned already is not set twice.
+  The rules for text from the internet apply there too. If it cannot be done, the app says so in
+  the chat, in words of its own. A reminder that is due waits 2 s at most for all this.
 
 Whatever the agent writes on its own, also the wording of a reminder, is written without text
 from the internet (`Agent::own_prompt`). The daily hello and idle check-ins are broken off as soon

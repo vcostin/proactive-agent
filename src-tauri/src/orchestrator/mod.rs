@@ -90,6 +90,8 @@ pub enum ChatEvent {
     State(ChatState),
     /// Everything looked up for this reply so far.
     Web(Vec<WebStep>),
+    /// A message of its own after the reply, to put it right.
+    Correction(StoredTurn),
 }
 
 pub type EventSink = Arc<dyn Fn(ChatEvent) + Send + Sync>;
@@ -109,6 +111,8 @@ pub struct Agent {
     users: AtomicUsize,
     /// Replies being looked over for something to follow up on, and for room after them.
     noticing: AtomicUsize,
+    /// The queue is only held to look whether the last answer is true, see `keep_word`.
+    checking: AtomicBool,
     /// Tells background work on the model to give way, because something is waiting for it.
     give_way: Notify,
     /// Ends the reply in progress.
@@ -146,6 +150,7 @@ impl Agent {
             queue: Default::default(),
             users: Default::default(),
             noticing: Default::default(),
+            checking: AtomicBool::new(false),
             give_way: Notify::new(),
             stop: Default::default(),
             epoch: Default::default(),
@@ -217,16 +222,20 @@ impl Agent {
     /// Answer the user. Waits for a loading model and for replies already in progress.
     pub async fn send_message(self: &Arc<Self>, input: String, on_event: EventSink) -> Result<ChatTurn> {
         let epoch = self.epoch.load(Ordering::SeqCst);
-        let (turn, exchange, queue) = self.answer(input, on_event, epoch).await?;
+        let (turn, exchange, queue) = self.answer(input, on_event.clone(), epoch).await?;
         self.noticing.fetch_add(1, Ordering::SeqCst);
         let agent = self.clone();
         tokio::spawn(async move {
             let mut look_ahead = None;
             if let Some(Answered { unproven, ahead }) = exchange {
                 look_ahead = ahead;
-                if let Err(e) = agent.keep_word(unproven, epoch).await {
-                    eprintln!("[ORCHESTRATOR] could not check that the answer is true: {e:#}");
+                agent.checking.store(true, Ordering::SeqCst);
+                match agent.keep_word(unproven, epoch).await {
+                    Ok(Some(correction)) => on_event(ChatEvent::Correction(correction)),
+                    Ok(None) => {}
+                    Err(e) => eprintln!("[ORCHESTRATOR] could not check that the answer is true: {e:#}"),
                 }
+                agent.checking.store(false, Ordering::SeqCst);
             }
             // Only now, because the next message may be "never mind".
             drop(queue);
@@ -412,8 +421,10 @@ impl Agent {
             }
         }
 
-        // Follow-ups were already dealt with, one way or the other.
-        let planned = done.iter().any(|d| d.key.0.ends_with("_followup") && d.result.confirmation.is_some());
+        // Follow-ups were already dealt with, unless one was only cancelled: that can be the first
+        // half of a change.
+        let did = |tool: &str| done.iter().any(|d| d.key.0.trim() == tool && d.result.confirmation.is_some());
+        let (scheduled, cancelled) = (did(initiative::SCHEDULE), did(initiative::CANCEL));
         if reply.is_blank() {
             let confirmations: Vec<String> = done.into_iter().filter_map(|d| d.result.confirmation).collect();
             reply.begin_round();
@@ -426,7 +437,7 @@ impl Agent {
             }));
             reply.end_round();
         }
-        if planned {
+        if scheduled {
             return Ok(None);
         }
         let answered = [Message::new("assistant", reply.text())];
@@ -449,13 +460,13 @@ impl Agent {
             Some(whole.clone())
         };
         let Some(own) = own else { return Ok(None) };
-        let ahead = cfg.proactivity.check_ins.then(|| LookAhead {
+        let ahead = (cfg.proactivity.check_ins && !cancelled).then(|| LookAhead {
             input: input.into(),
             messages: own.clone(),
             apart,
             language: prompt::language_of(input),
         });
-        Ok(Some(Answered { unproven: Unproven { messages: whole, own, lookup }, ahead }))
+        Ok(Some(Answered { unproven: Unproven { messages: whole, own, lookup, cancelled }, ahead }))
     }
 
     /// After a failed call: if the server is gone, fail with the reason it gave.
@@ -593,7 +604,7 @@ impl Agent {
     }
 }
 
-/// What to look over after an answer that did nothing about follow-ups.
+/// What to look over after an answer that set no follow-up.
 struct Answered {
     unproven: Unproven,
     ahead: Option<LookAhead>,
@@ -605,6 +616,8 @@ struct Unproven {
     /// The same without text from the internet.
     own: Vec<Message>,
     lookup: Lookup,
+    /// Something was cancelled, but nothing was set.
+    cancelled: bool,
 }
 
 /// A message with its answer, as the model may see it to think about what the user has planned.
