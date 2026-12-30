@@ -736,6 +736,8 @@ pub const ALREADY_SHOWN: &str = "\
 The user has already seen what you wrote before this call. Do not repeat it. If something is \
 still missing, add only that.";
 
+pub const NO_ANSWER_CAME: &str = "[Your answer was empty. Answer the user's message now.]";
+
 /// Stands where the user's message would be when the agent spoke first. Chat templates
 /// require user and assistant to alternate.
 pub fn unprompted_note(at: DateTime<FixedOffset>) -> String {

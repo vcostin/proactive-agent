@@ -385,6 +385,8 @@ impl Agent {
             if blank && !acted && !asked_again && !cut_off && round < last {
                 eprintln!("[ORCHESTRATOR] no answer came ({} tokens), asking again", completion.completion_tokens);
                 asked_again = true;
+                // The same prompt could end the same way.
+                exchange.push(Message::new("user", prompt::NO_ANSWER_CAME), &*self.server).await;
                 continue;
             }
             if completion.tool_calls.is_empty() || round == last {
