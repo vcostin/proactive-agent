@@ -6,6 +6,9 @@ asked for, or to ask how your interview went. No account, no API key, no cloud. 
 internet is only used to download its parts, and, if you turn it on, to read the links you
 send and to search the web.
 
+> **In development.** Features, settings and the way data is stored can still change with every
+> version. Do not keep anything in it that you cannot afford to lose.
+
 Built with Tauri 2, Rust, React, llama.cpp, Parakeet (speech to text), and Supertonic and
 Piper (text to speech).
 
@@ -121,8 +124,8 @@ Romanian is understandable and at times clumsy.
 - Reminders are only delivered while the app runs. Leave "Keep running in the
   background" on, and closing the window only hides it.
 - Newly learned facts appear about a minute and a half after you stop chatting.
-- After an update, an older version may not open your data any more. Copy the data folder first
-  if you may want to go back ([SETUP.md](SETUP.md) says where it is).
+- An update takes over your data, but there is no way back to an older version with it.
+  [SETUP.md](SETUP.md) says where it is, to copy it or to start fresh.
 - It is a small model: it can get things wrong, or miss that something you told it
   matters now. Do not rely on it for your health or safety.
 
