@@ -4,7 +4,7 @@
 
 use std::sync::{Arc, LazyLock};
 
-use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime};
+use chrono::{Datelike, Timelike, Duration, NaiveDate, NaiveDateTime, NaiveTime};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
@@ -324,10 +324,13 @@ impl Tools {
         }
         // "In two hours" has nothing to do with a day.
         let When::AtLocal(at) = self.when(&parse_args(&call.arguments).ok()?).ok()? else { return None };
-        let date = NaiveDateTime::parse_from_str(&at, LOCAL_FORMAT).ok()?.date();
-        // "Guests come on Saturday, remind me on the 31st": the date is there too.
-        let mut numbers = input.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse::<u32>().ok());
-        if numbers.any(|n| n == date.day()) {
+        let at = NaiveDateTime::parse_from_str(&at, LOCAL_FORMAT).ok()?;
+        let date = at.date();
+        // "Guests come on Saturday, remind me on the 31st": the date is there too. The 8 of "at 8"
+        // is not one.
+        let numbers = input.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse::<u32>().ok());
+        let of_time = [at.hour(), at.hour() % 12, at.minute()].contains(&date.day());
+        if numbers.filter(|n| *n == date.day()).count() > usize::from(of_time) {
             return None;
         }
         let (word, meant) = named.take().filter(|(_, meant)| *meant != date)?;
@@ -368,6 +371,15 @@ pub fn aim_at(call: &mut FunctionCall, f: &Followup) {
         args.insert("id".into(), json!(f.id));
         call.arguments = Value::Object(args).to_string();
     }
+}
+
+/// Whether `call` is for the same as `sent_back`, a call that `other_day` objected to.
+pub fn corrects(call: &FunctionCall, sent_back: &FunctionCall) -> bool {
+    let (Ok(new), Ok(old)) = (parse_args(&call.arguments), parse_args(&sent_back.arguments)) else { return false };
+    ["id", "message"].iter().any(|key| {
+        let of = |args| text(args, &[key]).map(|t| t.trim_end_matches(['.', '!']).to_lowercase());
+        of(&new).is_some_and(|value| of(&old) == Some(value))
+    })
 }
 
 pub fn parse_args(raw: &str) -> Result<Map<String, Value>, String> {

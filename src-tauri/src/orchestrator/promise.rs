@@ -92,8 +92,8 @@ impl Agent {
         let cfg = self.settings().await.0;
         let mut day = prompt::named_day(lookup.input(), &*self.tools.clock);
         // A call for another day than the user named, sent back to the model.
-        let mut held: Option<FunctionCall> = None;
-        let mut tried = false;
+        let mut held: Option<(usize, FunctionCall)> = None;
+        let (mut tried, mut done) = (false, false);
         for round in 0..MAX_TOOL_ROUNDS {
             let req = ChatRequest {
                 messages: messages.clone(),
@@ -113,7 +113,6 @@ impl Agent {
             if !(if target.is_some() { wishes.cancel } else { wishes.remind }) {
                 return Ok(Outcome::NotAsked);
             }
-            let mut done = false;
             let mut results = Vec::new();
             for (i, call) in calls.iter_mut().enumerate() {
                 call.id = format!("late{round}{i}");
@@ -125,31 +124,35 @@ impl Agent {
                 let result = if call.function.name.trim() != tool || (done && target.is_some()) {
                     ToolResult::error(prompt::only_this_tool(tool))
                 } else if let Some(wrong) = self.tools.other_day(&call.function, lookup.input(), &mut day) {
-                    held = Some(call.function.clone());
+                    held = Some((round, call.function.clone()));
                     ToolResult::error(wrong)
                 } else {
                     // Spawned, so that the time limit cannot interrupt a write halfway.
                     let (tools, function) = (self.tools.clone(), call.function.clone());
                     tokio::spawn(async move { tools.run(&function).await }).await?
                 };
-                done |= result.confirmation.is_some();
+                if result.confirmation.is_some() {
+                    done = true;
+                    held.take_if(|(then, old)| *then < round || tools::corrects(&call.function, old));
+                }
                 results.push(Message { tool_call_id: Some(call.id.clone()), ..Message::new("tool", result.text) });
             }
             if done {
-                if target.is_none() {
-                    self.drop_doubles(before).await?;
-                }
-                return Ok(Outcome::Done);
+                break;
             }
             messages.push(Message { tool_calls: calls, ..Message::new("assistant", "") });
             messages.append(&mut results);
         }
-        if let Some(function) = held {
+        if let Some((_, function)) = held {
             self.check_epoch(epoch)?;
             let tools = self.tools.clone();
-            if tokio::spawn(async move { tools.run(&function).await }).await?.confirmation.is_some() {
-                return Ok(Outcome::Done);
+            done |= tokio::spawn(async move { tools.run(&function).await }).await?.confirmation.is_some();
+        }
+        if done {
+            if target.is_none() {
+                self.drop_doubles(before).await?;
             }
+            return Ok(Outcome::Done);
         }
         Ok(if tried { Outcome::Failed } else { Outcome::NothingToDo })
     }

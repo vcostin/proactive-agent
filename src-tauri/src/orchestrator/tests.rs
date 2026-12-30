@@ -34,6 +34,8 @@ enum Step {
     Call(&'static str, Value),
     /// Arguments exactly as given, valid or not.
     CallRaw(&'static str, &'static str),
+    /// Several calls of one tool at once.
+    Calls(&'static str, Vec<Value>),
     SayAndCall(&'static str, &'static str, Value),
     Fail,
     Json(Value),
@@ -120,23 +122,24 @@ impl ModelAdapter for ScriptedModel {
         tokio::task::yield_now().await;
 
         let mut out = Completion::default();
-        let (text, call) = match step {
+        let (text, calls) = match step {
             Step::Fail => bail!("chat stream interrupted"),
             Step::Hang(text) => {
                 on_delta(Delta::Content(text.into()));
                 return std::future::pending().await;
             }
-            Step::Say(text) => (text, None),
+            Step::Say(text) => (text, vec![]),
             Step::Json(v) => return Ok(Completion { content: v.to_string(), ..Default::default() }),
-            Step::Call(name, args) => ("", Some((name, args.to_string()))),
-            Step::CallRaw(name, args) => ("", Some((name, args.to_string()))),
-            Step::SayAndCall(text, name, args) => (text, Some((name, args.to_string()))),
+            Step::Call(name, args) => ("", vec![(name, args.to_string())]),
+            Step::CallRaw(name, args) => ("", vec![(name, args.to_string())]),
+            Step::Calls(name, all) => ("", all.iter().map(|args| (name, args.to_string())).collect()),
+            Step::SayAndCall(text, name, args) => (text, vec![(name, args.to_string())]),
         };
         for piece in text.split_inclusive(' ') {
             on_delta(Delta::Content(piece.into()));
         }
         out.content = text.into();
-        if let Some((name, arguments)) = call {
+        for (name, arguments) in calls {
             out.tool_calls.push(ToolCall {
                 kind: "function".into(),
                 function: FunctionCall { name: name.into(), arguments },
@@ -1393,6 +1396,40 @@ async fn the_day_that_the_user_names_is_the_day_that_is_set() {
     s.send(holiday).await.unwrap();
     s.noticed().await;
     assert_eq!((planned(&s).await.len(), s.history().len()), (5, 10));
+}
+
+#[tokio::test]
+async fn a_call_for_another_day_is_corrected_once_and_not_lost() {
+    let rubbish = |at: &str| json!({"message": "Take out the rubbish", "at": at});
+    let mum = |at: &str| json!({"message": "Call mum", "at": at});
+    let friday = "Remind me on Friday at 8 to take out the rubbish.";
+    // The 8 of "at 8" is not a date.
+    let s = setup();
+    s.model.then([Step::Call("schedule_followup", rubbish("2027-01-08T08:00")), Step::Call("schedule_followup", rubbish("2027-01-01T08:00"))]);
+    s.send(friday).await.unwrap();
+    assert!(tool_results(&s.model.last_request())[0].contains("which is Friday 2027-01-01"));
+    assert_eq!(planned(&s).await.len(), 1);
+    // Corrected in the same breath: one reminder. Something else beside it: both.
+    for (other, expected) in [(rubbish("2027-01-01T08:00"), 1), (mum("2027-01-01T08:00"), 2)] {
+        for promised in [false, true] {
+            let s = setup();
+            let calls = Step::Calls("schedule_followup", vec![rubbish("2026-12-31T08:00"), other.clone()]);
+            if promised {
+                claims(&s, "set", "none", to_remind());
+                s.model.then([Step::Say("I'll remind you."), calls, Step::Say("Done.")]);
+            } else {
+                s.model.then([calls, Step::Say("Done.")]);
+            }
+            s.send(friday).await.unwrap();
+            s.noticed().await;
+            assert_eq!(planned(&s).await.len(), expected, "promised: {promised}, {other}");
+        }
+    }
+    // The connection breaks before the call is repeated.
+    let s = setup();
+    s.model.then([Step::Call("schedule_followup", rubbish("2026-12-31T08:00")), Step::Fail]);
+    s.send(friday).await.unwrap();
+    assert_eq!(planned(&s).await.len(), 1);
 }
 
 #[test]

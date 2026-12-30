@@ -373,6 +373,10 @@ impl Agent {
                     eprintln!("[ADAPTER] reply failed after a tool ran: {e:#}");
                     break;
                 }
+                Err(e) if held.is_some() => {
+                    eprintln!("[ADAPTER] reply failed before a call was repeated: {e:#}");
+                    break;
+                }
                 Err(e) => {
                     // If the server died, its own explanation is more useful.
                     self.explain_failure().await?;
@@ -420,9 +424,9 @@ impl Agent {
                     let (tools, function) = (self.tools.clone(), call.function.clone());
                     let result = tokio::spawn(async move { tools.run(&function).await }).await?;
                     let text = result.text.clone();
-                    // Called again. One in the same round is for something else.
+                    // Called again. In the same round it can also be for something else.
                     if matches!(key.0.trim(), tools::SCHEDULE | tools::CHANGE) && result.confirmation.is_some() {
-                        held.take_if(|(sent_back, _)| *sent_back < round);
+                        held.take_if(|(then, old)| *then < round || tools::corrects(&call.function, old));
                     }
                     done.push(ToolRun { key, result });
                     text
