@@ -4,7 +4,7 @@
 
 use std::sync::{Arc, LazyLock};
 
-use chrono::{Duration, NaiveDate, NaiveDateTime, NaiveTime};
+use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 
@@ -316,26 +316,28 @@ impl Tools {
     }
 
     /// What is wrong with the day of `call`, if the user named another one. Models sometimes
-    /// write "Friday" and call the tool for Thursday. Says so once, because the user can also
-    /// have named a day for another reason.
-    pub fn other_day(&self, call: &FunctionCall, named: &mut Option<(String, NaiveDate)>) -> Option<String> {
+    /// write "Friday" and call the tool for Thursday. Says so once: the day can also stand for
+    /// something else. Whoever asks must carry out the call after all if no other one follows.
+    pub fn other_day(&self, call: &FunctionCall, input: &str, named: &mut Option<(String, NaiveDate)>) -> Option<String> {
         if !matches!(call.name.trim(), SCHEDULE | CHANGE) {
             return None;
         }
-        let when = self.when(&parse_args(&call.arguments).ok()?).ok()?;
-        let now = self.clock.now_local().naive_local();
-        let date = match when {
-            When::AfterMinutes(m) => now + Duration::try_seconds((m * 60.0) as i64)?,
-            When::AtLocal(at) => NaiveDateTime::parse_from_str(&at, LOCAL_FORMAT).ok()?,
+        // "In two hours" has nothing to do with a day.
+        let When::AtLocal(at) = self.when(&parse_args(&call.arguments).ok()?).ok()? else { return None };
+        let date = NaiveDateTime::parse_from_str(&at, LOCAL_FORMAT).ok()?.date();
+        // "Guests come on Saturday, remind me on the 31st": the date is there too.
+        let mut numbers = input.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse::<u32>().ok());
+        if numbers.any(|n| n == date.day()) {
+            return None;
         }
-        .date();
         let (word, meant) = named.take().filter(|(_, meant)| *meant != date)?;
         let day = |d: NaiveDate| d.format("%A %Y-%m-%d");
         Some(format!(
-            "nothing was done yet. The user wrote \"{word}\", which is {}, but this is for {}. Call again with the \
-             right day, or ask what they meant if that day is over. If \"{word}\" was not about this, repeat the call.",
-            day(meant),
-            day(date)
+            "this is for {}, but the user wrote \"{word}\", which is {}. The reminder does NOT exist yet, and you must call \
+             the tool again now: with the right day, or, if \"{word}\" was about something else, with exactly the same \
+             arguments. Do not answer the user before that.",
+            day(date),
+            day(meant)
         ))
     }
 

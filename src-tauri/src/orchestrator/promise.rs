@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 use anyhow::{Context as _, Result};
 use tokio::time::{timeout, Duration};
 
-use super::adapter::{ChatRequest, GenParams, Message};
+use super::adapter::{ChatRequest, FunctionCall, GenParams, Message};
 use super::lookup::Lookup;
 use super::prompt::{self, Claim, Missing};
 use super::tools::{self, ToolResult, CHANGE, SCHEDULE};
@@ -91,6 +91,8 @@ impl Agent {
         messages.push(Message::new("user", prompt::keep_your_word(missing, &*self.tools.clock)));
         let cfg = self.settings().await.0;
         let mut day = prompt::named_day(lookup.input(), &*self.tools.clock);
+        // A call for another day than the user named, sent back to the model.
+        let mut held: Option<FunctionCall> = None;
         let mut tried = false;
         for round in 0..MAX_TOOL_ROUNDS {
             let req = ChatRequest {
@@ -122,7 +124,8 @@ impl Agent {
                 }
                 let result = if call.function.name.trim() != tool || (done && target.is_some()) {
                     ToolResult::error(prompt::only_this_tool(tool))
-                } else if let Some(wrong) = self.tools.other_day(&call.function, &mut day) {
+                } else if let Some(wrong) = self.tools.other_day(&call.function, lookup.input(), &mut day) {
+                    held = Some(call.function.clone());
                     ToolResult::error(wrong)
                 } else {
                     // Spawned, so that the time limit cannot interrupt a write halfway.
@@ -140,6 +143,13 @@ impl Agent {
             }
             messages.push(Message { tool_calls: calls, ..Message::new("assistant", "") });
             messages.append(&mut results);
+        }
+        if let Some(function) = held {
+            self.check_epoch(epoch)?;
+            let tools = self.tools.clone();
+            if tokio::spawn(async move { tools.run(&function).await }).await?.confirmation.is_some() {
+                return Ok(Outcome::Done);
+            }
         }
         Ok(if tried { Outcome::Failed } else { Outcome::NothingToDo })
     }

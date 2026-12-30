@@ -1374,10 +1374,25 @@ async fn the_day_that_the_user_names_is_the_day_that_is_set() {
     let results = tool_results(&s.model.last_request());
     assert!(results[0].contains("\"vineri\", which is Friday 2027-01-01") && results[1].starts_with("Scheduled"), "{results:?}");
     assert_eq!(planned(&s).await.len(), 1);
-    // The model may insist: the day can stand for something else.
+    // The day can stand for something else. Whether the model insists or gives up, nothing is lost.
+    let holiday = "Friday is a holiday, so remind me at 8";
+    // A date in the message is taken as it is.
+    s.model.then([at("2026-12-28T20:00"), Step::Say("Done.")]);
+    s.send("Friday is a holiday, so remind me on the 28th at 20:00").await.unwrap();
+    assert!(tool_results(&s.model.last_request()).last().unwrap().starts_with("Scheduled"));
     s.model.then([at("2026-12-29T08:00"), at("2026-12-29T08:00"), Step::Say("Done.")]);
-    s.send("Friday is a holiday, so remind me on the 29th at 8").await.unwrap();
-    assert_eq!(planned(&s).await.len(), 2);
+    s.send(holiday).await.unwrap();
+    assert_eq!(planned(&s).await.len(), 3);
+    s.model.then([at("2026-12-30T08:00"), Step::Say("I've set it.")]);
+    s.send(holiday).await.unwrap();
+    s.noticed().await;
+    assert_eq!((planned(&s).await.len(), s.history().len()), (4, 8));
+    // The same when it was only promised.
+    claims(&s, "set", "none", to_remind());
+    s.model.then([Step::Say("I'll remind you."), at("2026-12-31T08:00"), Step::Say("Done.")]);
+    s.send(holiday).await.unwrap();
+    s.noticed().await;
+    assert_eq!((planned(&s).await.len(), s.history().len()), (5, 10));
 }
 
 #[test]
@@ -1394,8 +1409,13 @@ fn days_are_understood_in_three_languages() {
         ("the day after tomorrow", Some("30")),
         ("завтра вечером", Some("29")),
         ("tomorrow, Tuesday", Some("29")),
-        ("tonight at 9", Some("28")),
-        ("yesterday at 5", Some("27")),
+        ("tonight at 9", None),
+        ("Yesterday I promised Ana a call", None),
+        ("Azi am plătit chiria", None),
+        ("Examenul e vineri, amintește-mi cu o zi înainte", None),
+        ("Экзамен в субботу, напомни накануне", None),
+        ("на следующей неделе в среду", None),
+        ("Friday was awful, remind me on January 20", None),
         ("move it from Thursday to Friday", None),
         ("next Friday", None),
         ("on Monday", None),

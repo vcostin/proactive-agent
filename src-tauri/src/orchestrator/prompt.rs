@@ -581,7 +581,6 @@ const NEAR_DAYS: [(&str, i64); 21] = [
     ("diseară", 0),
     ("diseara", 0),
     ("сегодня", 0),
-    // Over, so no call can be right.
     ("yesterday", -1),
     ("ieri", -1),
     ("вчера", -1),
@@ -595,13 +594,19 @@ const WEEKDAYS: [&[&str]; 7] = [
     &["saturday", "sâmbătă", "sambata", "суббота", "субботу", "субботы"],
     &["sunday", "duminică", "duminica", "воскресенье", "воскресенья"],
 ];
-/// With one of these a day is not simply the next one of its name.
-const NOT_THE_NEXT: [&str; 22] = [
-    "next", "last", "every", "each", "week", "weeks", "viitoare", "viitor", "trecută", "trecuta", "trecut", "fiecare",
-    "săptămână", "saptamana", "săptămâna", "săptămâni", "каждый", "каждую", "следующий", "следующую", "прошлый", "неделю",
+/// With one of these, the day of a reminder is not simply the one that is named: "next Friday",
+/// "the evening before", "on 20 January".
+const NOT_SIMPLY: [&str; 68] = [
+    "next", "last", "every", "each", "week", "weeks", "before", "eve", "after", "viitoare", "viitor", "trecută", "trecuta",
+    "trecut", "fiecare", "săptămână", "saptamana", "săptămâna", "săptămâni", "înainte", "inainte", "ajun", "ajunul", "după",
+    "dupa", "каждый", "каждую", "следующий", "следующую", "следующей", "прошлый", "неделю", "неделе", "накануне", "перед",
+    "после", "january", "february", "march", "april", "june", "july", "august", "september", "october", "november",
+    "december", "ianuarie", "februarie", "martie", "aprilie", "mai", "iunie", "iulie", "septembrie", "octombrie",
+    "noiembrie", "decembrie", "января", "февраля", "марта", "апреля", "июня", "июля", "августа", "сентября", "октября",
+    "ноября",
 ];
 
-/// The day that `text` names, with the word for it, if it names a single one.
+/// The day after today that `text` names, with the word for it, if it names a single day.
 pub fn named_day(text: &str, clock: &dyn Clock) -> Option<(String, NaiveDate)> {
     let mut text = text.to_lowercase();
     let today = clock.now_local().date_naive();
@@ -621,7 +626,7 @@ pub fn named_day(text: &str, clock: &dyn Clock) -> Option<(String, NaiveDate)> {
         }
     }
     let words: Vec<&str> = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
-    if words.iter().any(|w| NOT_THE_NEXT.contains(w)) {
+    if words.iter().any(|w| NOT_SIMPLY.contains(w)) {
         return None;
     }
     for (i, word) in words.iter().enumerate() {
@@ -643,7 +648,8 @@ pub fn named_day(text: &str, clock: &dyn Clock) -> Option<(String, NaiveDate)> {
         found.push((word.to_string(), today + Duration::days(ahead)));
     }
     let first = found.first()?.clone();
-    found.iter().all(|(_, date)| *date == first.1).then_some(first)
+    // Nobody takes "today" for another day, and what is said about yesterday is not a time for a reminder.
+    (first.1 > today && found.iter().all(|(_, date)| *date == first.1)).then_some(first)
 }
 
 /// The current time plus a short calendar.

@@ -344,6 +344,8 @@ impl Agent {
 
         let mut done: Vec<ToolRun> = Vec::new();
         let mut day = prompt::named_day(input, &*self.tools.clock);
+        // A call for another day than the user named, sent back to the model, and the round of it.
+        let mut held: Option<(usize, adapter::FunctionCall)> = None;
         let mut asked_again = false;
         let online = cfg.internet.read_links || cfg.internet.search;
         let last = if online { MAX_ROUNDS_ONLINE } else { MAX_TOOL_ROUNDS };
@@ -410,13 +412,18 @@ impl Agent {
                     "Already done in this turn. Now answer the user.".to_string()
                 } else if let Some(refusal) = self.refusal(&call.function, &mut lookup).await {
                     tools::ToolResult::error(refusal).text
-                } else if let Some(wrong) = self.tools.other_day(&call.function, &mut day) {
+                } else if let Some(wrong) = self.tools.other_day(&call.function, input, &mut day) {
+                    held = Some((round, call.function.clone()));
                     tools::ToolResult::error(wrong).text
                 } else {
                     // Spawned, so that stopping the reply cannot interrupt a write halfway.
                     let (tools, function) = (self.tools.clone(), call.function.clone());
                     let result = tokio::spawn(async move { tools.run(&function).await }).await?;
                     let text = result.text.clone();
+                    // Called again. One in the same round is for something else.
+                    if matches!(key.0.trim(), tools::SCHEDULE | tools::CHANGE) && result.confirmation.is_some() {
+                        held.take_if(|(sent_back, _)| *sent_back < round);
+                    }
                     done.push(ToolRun { key, result });
                     text
                 };
@@ -435,6 +442,14 @@ impl Agent {
             for result in results {
                 exchange.push(result, &*self.server).await;
             }
+        }
+
+        // The model mostly answers as if it had called again. Better on that day than not at all.
+        if let Some((_, function)) = held {
+            let key = (function.name.clone(), function.arguments.clone());
+            let tools = self.tools.clone();
+            let result = tokio::spawn(async move { tools.run(&function).await }).await?;
+            done.push(ToolRun { key, result });
         }
 
         // Follow-ups were already dealt with, unless one was only cancelled: that can be the first
