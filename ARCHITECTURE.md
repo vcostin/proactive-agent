@@ -114,7 +114,7 @@ things guard against that:
 - Gemma sometimes writes a tool call as text (`call:schedule_followup{...}`). The adapter reads it
   and hands it on as a call, and `Reply` never shows or speaks it. When nothing at all comes, the
   model is asked once more.
-- A reminder is moved with one tool, `change_followup`. As two calls, cancel and schedule, the
+- A reminder is moved with one tool, `change_followup`, and in place (`Book::reschedule`). As two calls, cancel and schedule, the
   model often stopped after one of them.
 - The app works out the day that the user names ("vineri", "послезавтра"). A call for another
   day goes back to the model once (`Tools::other_day`).

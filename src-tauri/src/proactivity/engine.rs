@@ -25,7 +25,7 @@ use super::policy::{
     apart_from_hello, check_in_gate, daily_hello, idle_check_in, Gate, HelloLog, HelloSituation, LastHello, Situation,
     Verdict, APART,
 };
-use super::{Followup, FollowupBook, FollowupKind, NewFollowup, Occasion, SpeakUp};
+use super::{Followup, FollowupBook, FollowupKind, NewFollowup, Occasion, SpeakUp, When};
 use crate::config::ProactivityConfig;
 use crate::memory::{MemoryStore, NewTurn, Role, StoredTurn};
 use crate::SharedConfig;
@@ -628,6 +628,15 @@ impl FollowupBook for Proactivity {
 
     async fn pending(&self) -> Vec<Followup> {
         self.book.pending()
+    }
+
+    async fn reschedule(&self, id: &str, when: Option<When>, message: Option<String>) -> Result<Option<Followup>> {
+        let moved = self.book.reschedule(id, when, message)?;
+        if moved.is_some() {
+            self.around.followups_changed();
+            self.wake.notify_one();
+        }
+        Ok(moved)
     }
 
     async fn cancel(&self, id: &str) -> Result<bool> {

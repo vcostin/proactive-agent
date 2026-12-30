@@ -628,8 +628,9 @@ pub fn named_day(text: &str, clock: &dyn Clock) -> Option<(String, NaiveDate)> {
         let Some(weekday) = WEEKDAYS.iter().position(|names| names.contains(word)) else { continue };
         // "luni" is also Romanian for "months", as in "două luni" or "6 luni".
         let counted = i.checked_sub(1).is_some_and(|before| {
-            let b = words[before];
-            b.parse::<u32>().is_ok() || ["două", "doua", "trei", "patru", "cinci", "șase", "sase", "câteva", "cateva", "de"].contains(&b)
+            // "30 de luni" is a number of months, "ședința de luni" is on Monday.
+            let b = if words[before] == "de" { before.checked_sub(1).map_or("", |i| words[i]) } else { words[before] };
+            b.parse::<u32>().is_ok() || ["două", "doua", "trei", "patru", "cinci", "șase", "sase", "câteva", "cateva"].contains(&b)
         });
         if *word == "luni" && counted {
             continue;

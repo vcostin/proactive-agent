@@ -284,17 +284,11 @@ impl Tools {
         let old = self.target(args, &["id", "followup_id"]).await?;
         let message = text(args, &["message", "text"]);
         let when = match self.when(args) {
-            // Only another text.
-            Err(e) if e == NO_TIME && message.is_some() => {
-                When::AtLocal(self.clock.local(old.fire_at).format(LOCAL_FORMAT).to_string())
-            }
-            when => when?,
+            Err(e) if e == NO_TIME && message.is_some() => None,
+            when => Some(when?),
         };
-        let message = message.unwrap_or_else(|| old.message.clone());
-        let new = NewFollowup { kind: old.kind, message, reason: old.reason.clone(), when };
-        // The new one first: if the rest fails, there is one reminder too many and not none.
-        let f = self.followups.schedule(new).await.map_err(|e| format!("{e:#}"))?;
-        self.followups.cancel(&old.id).await.map_err(|e| format!("the new one is set, but the old one could not be cancelled: {e:#}"))?;
+        let moved = self.followups.reschedule(&old.id, when, message).await.map_err(|e| format!("{e:#}"))?;
+        let f = moved.ok_or("it is no longer scheduled, because it is being said right now.")?;
         let at = long_time(self.clock.local(f.fire_at));
         Ok(ToolResult::done(
             format!(

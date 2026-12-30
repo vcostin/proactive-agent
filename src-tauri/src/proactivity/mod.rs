@@ -75,6 +75,9 @@ pub trait FollowupBook: Send + Sync {
     async fn schedule(&self, new: NewFollowup) -> Result<Followup>;
     async fn pending(&self) -> Vec<Followup>;
     async fn cancel(&self, id: &str) -> Result<bool>;
+    /// Give a follow-up another time, another text or both, in one step. `None` when there is no
+    /// such follow-up, or it is already being said.
+    async fn reschedule(&self, id: &str, when: Option<When>, message: Option<String>) -> Result<Option<Followup>>;
 }
 
 /// Why the agent is about to speak without being spoken to.

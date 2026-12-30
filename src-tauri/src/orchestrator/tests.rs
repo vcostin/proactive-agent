@@ -1216,7 +1216,7 @@ async fn a_change_that_was_only_claimed_is_carried_out() {
     s.noticed().await;
     assert_eq!(planned(&s).await, ["Call the bank", "Water the ficus"]);
     let left = s.followups.pending().await;
-    assert!(left.iter().any(|f| f.id == ficus.id) && left.iter().all(|f| f.id != bank.id), "{left:?}");
+    assert!(left.contains(&ficus) && !left.contains(&bank), "{left:?}");
     assert_eq!(s.model.requests().len(), 3);
     assert_eq!(s.history().len(), 2);
 }
@@ -1400,6 +1400,7 @@ fn days_are_understood_in_three_languages() {
         ("next Friday", None),
         ("on Monday", None),
         ("peste două luni", None),
+        ("peste 30 de luni", None),
         ("in 20 minutes", None),
     ] {
         assert_eq!(day(text).as_deref(), want, "{text}");

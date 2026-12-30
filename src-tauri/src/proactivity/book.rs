@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use super::clock::{now_line, resolve, Clock};
 use super::policy::HelloLog;
-use super::{Followup, FollowupKind, NewFollowup};
+use super::{Followup, FollowupKind, NewFollowup, When};
 use crate::memory::StoredTurn;
 
 const FILE_NAME: &str = "deferred_queue.json";
@@ -127,8 +127,8 @@ impl Book {
         save(&self.path, &state.data)
     }
 
-    pub fn schedule(&self, new: NewFollowup) -> Result<Followup> {
-        let message = new.message.trim();
+    fn checked(&self, message: &str) -> Result<String> {
+        let message = message.trim();
         if message.is_empty() {
             bail!("The message is empty. Write what to say to the user when the time comes. {}", now_line(&*self.clock));
         }
@@ -139,11 +139,16 @@ impl Book {
                 now_line(&*self.clock)
             );
         }
+        Ok(message.to_string())
+    }
+
+    pub fn schedule(&self, new: NewFollowup) -> Result<Followup> {
+        let message = self.checked(&new.message)?;
         let fire_at = resolve(&*self.clock, &new.when)?;
         let new = Followup {
             id: Uuid::new_v4().to_string(),
             kind: new.kind,
-            message: message.to_string(),
+            message,
             reason: new.reason.trim().chars().take(MAX_REASON_CHARS).collect(),
             fire_at,
             created_at: self.clock.now(),
@@ -187,6 +192,23 @@ impl Book {
                 data.pending.retain(|f| f.id != id);
             }
             Ok(data.pending.len() < before)
+        })
+    }
+
+    /// Another time or text for the same follow-up. Not cancelling and scheduling: what is
+    /// scheduled is merged with one like it, which would be the one that is cancelled.
+    pub fn reschedule(&self, id: &str, when: Option<When>, message: Option<String>) -> Result<Option<Followup>> {
+        let fire_at = when.map(|when| resolve(&*self.clock, &when)).transpose()?;
+        let message = message.map(|m| self.checked(&m)).transpose()?;
+        if !self.pending().iter().any(|f| f.id == id) {
+            return Ok(None);
+        }
+        self.change(|data| {
+            let busy = data.in_delivery();
+            let Some(f) = data.pending.iter_mut().find(|f| f.id == id && !busy.contains(&f.id)) else { return Ok(None) };
+            f.fire_at = fire_at.unwrap_or(f.fire_at);
+            f.message = message.unwrap_or_else(|| f.message.clone());
+            Ok(Some(f.clone()))
         })
     }
 
@@ -421,7 +443,6 @@ fn save(path: &Path, data: &Data) -> Result<()> {
 #[cfg(test)]
 pub mod tests {
     use super::super::clock::fake::FakeClock;
-    use super::super::When;
     use super::*;
     use chrono_tz::Europe::Bucharest;
 
@@ -483,6 +504,32 @@ pub mod tests {
         assert!(book.cancel(&gone.id).unwrap());
         assert!(!book.cancel(&gone.id).unwrap());
         assert_eq!(open(&dir).pending(), [keep]);
+    }
+
+    /// Scheduling merges what is alike, so moving something must not go through it.
+    #[tokio::test]
+    async fn a_follow_up_is_moved_in_place() {
+        let dir = TempDir::new();
+        let book = open(&dir);
+        let bank = book.schedule(new(Reminder, "Call the bank", 60.0)).unwrap();
+        let exam = book.schedule(new(CheckIn, "How was the exam?", 120.0)).unwrap();
+        let now = book.clock.now();
+        for (old, minutes) in [(&bank, 61), (&bank, 300), (&exam, 240)] {
+            let moved = book.reschedule(&old.id, Some(When::AfterMinutes(minutes as f64)), None).unwrap().unwrap();
+            assert_eq!((moved.fire_at - now).num_minutes(), minutes);
+            assert_eq!((&moved.id, &moved.message), (&old.id, &old.message));
+            assert_eq!(book.pending().len(), 2);
+        }
+        let named = book.reschedule(&bank.id, None, Some(" Call Ana ".into())).unwrap().unwrap();
+        assert_eq!((named.message.as_str(), (named.fire_at - now).num_minutes()), ("Call Ana", 300));
+        // Nothing changes when it cannot be done.
+        let before = book.pending();
+        assert!(book.reschedule(&bank.id, Some(When::AtLocal("2026-12-28T10:00".into())), None).is_err());
+        assert!(book.reschedule(&bank.id, None, Some("  ".into())).is_err());
+        assert!(book.reschedule("nonsense", Some(When::AfterMinutes(5.0)), None).unwrap().is_none());
+        assert_eq!(open(&dir).pending(), before);
+        book.begin(vec![exam.id.clone()]).unwrap();
+        assert!(book.reschedule(&exam.id, Some(When::AfterMinutes(5.0)), None).unwrap().is_none(), "it is being said");
     }
 
     #[tokio::test]
