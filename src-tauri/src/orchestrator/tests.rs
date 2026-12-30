@@ -1183,6 +1183,22 @@ async fn a_page_has_no_say_in_how_a_reminder_is_worded() {
 }
 
 #[test]
+fn romanian_is_not_taken_for_french() {
+    for text in ["Ce am vorbit despre apartament?", "Cum a fost la munte?", "Unde e pisica?", "spune-mi o poveste", "Sunt acasă."] {
+        assert_eq!(super::prompt::language_of(text), Some("Romanian"), "{text}");
+    }
+    for (text, language) in [
+        ("De quoi avons-nous parlé hier soir ?", "French"),
+        ("Dove abbiamo mangiato ieri sera con gli amici?", "Italian"),
+        ("¿Dónde está la estación de tren más cercana?", "Spanish"),
+        ("She graduated cum laude from the school of music.", "English"),
+        ("What does 'mulțumesc' mean?", "English"),
+    ] {
+        assert_eq!(super::prompt::language_of(text), Some(language), "{text}");
+    }
+}
+
+#[test]
 fn a_short_russian_message_is_not_taken_for_ukrainian() {
     assert_eq!(super::prompt::language_of("Хорошо, спасибо. Переставлю на кухню."), Some("Russian"));
 }
@@ -1430,7 +1446,7 @@ fn a_language_is_named_only_when_it_is_clear() {
         ("спасибо", Some("Russian")),
         ("ok", None),
         ("pizza", None),
-        ("spune-mi o gluma", None),
+        ("spune-mi o gluma", Some("Romanian")),
     ] {
         assert_eq!(super::prompt::language_of(text), language, "{text}");
     }

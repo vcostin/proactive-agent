@@ -417,13 +417,26 @@ pub fn language_of(text: &str) -> Option<&'static str> {
         let ukrainian = text.to_lowercase().contains(['і', 'ї', 'є', 'ґ']);
         return Some(if ukrainian { "Ukrainian" } else { "Russian" });
     }
-    if found.confidence() >= 0.5 {
+    // Three or four words are too few for the detector, and it takes some Romanian sentences for
+    // French or Italian, also when it is sure.
+    let words: Vec<String> = text.split(|c: char| !c.is_alphabetic()).map(str::to_lowercase).collect();
+    let any = |list: &[&str]| words.iter().any(|word| list.contains(&word.as_str()));
+    let sure = found.confidence() >= 0.5;
+    if any(&ROMANIAN_WORDS) && !any(&ENGLISH_WORDS) && !(sure && found.lang() == Eng) {
+        return Some("Romanian");
+    }
+    if sure {
         return Some(found.lang().eng_name());
     }
-    // Three or four words are too few for the detector.
-    let mut words = text.split(|c: char| !c.is_alphabetic()).map(str::to_lowercase);
-    words.any(|word| ENGLISH_WORDS.contains(&word.as_str())).then_some("English")
+    any(&ENGLISH_WORDS).then_some("English")
 }
+
+/// The same for Romanian, also as typed without diacritics.
+const ROMANIAN_WORDS: [&str; 32] = [
+    "acum", "astăzi", "astazi", "azi", "bună", "când", "cand", "că", "cum", "dacă", "daca", "despre", "ești", "esti",
+    "foarte", "fost", "îmi", "îți", "mă", "mâine", "mulțumesc", "multumesc", "pentru", "să", "și", "spune", "sunt",
+    "unde", "vorbit", "vreau", "zilele", "amintește",
+];
 
 /// Common English words that the other languages do not have.
 const ENGLISH_WORDS: [&str; 34] = [

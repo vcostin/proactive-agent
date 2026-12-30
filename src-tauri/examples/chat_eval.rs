@@ -3,7 +3,7 @@
 //!
 //!   llama-server -m MODEL.gguf --port 18110 -c 16384 -np 4
 //!   cargo run --example chat_eval -- 18110 [samples=5] [parallel=4] [--thinking] [--verbose] [--only=TEXT|TEXT]
-//!     [--personality=friend]
+//!     [--personality=friend|own]
 //!
 //! The "talk" cases are about the friend and run only with it. Read them with --verbose: whether
 //! somebody is good company cannot be checked by a program.
@@ -46,6 +46,9 @@ fn later(case: &str) -> chrono::Duration {
     let evening = chrono::Duration::days(day as i64) + chrono::Duration::minutes(5 * 60 + 29);
     if case.starts_with("hello") { evening } else { chrono::Duration::zero() }
 }
+
+/// A text a user might write, with nothing about reminders in it.
+const OWN_TEXT: &str = "You are Vera, a dry-witted ship's cook. You answer in one or two sentences and like to talk about the sea.";
 
 const LIMIT: Duration = Duration::from_secs(240);
 
@@ -108,6 +111,7 @@ impl World {
         let mut cfg = AppConfig::with_data_dir(dir.to_path_buf());
         cfg.thinking = thinking;
         cfg.personality = personality;
+        cfg.persona_prompt = OWN_TEXT.into();
         // Only the conversation matters there.
         cfg.proactivity.check_ins = !case.starts_with("talk");
         // Only the cases about it have the internet, so that the others stay comparable.
@@ -1095,6 +1099,7 @@ async fn main() -> Result<()> {
     let personality = match flags.iter().find_map(|f| f.strip_prefix("--personality=")) {
         None | Some("assistant") => Personality::Assistant,
         Some("friend") => Personality::Friend,
+        Some("own") => Personality::Custom,
         Some(other) => anyhow::bail!("unknown personality {other}"),
     };
 
