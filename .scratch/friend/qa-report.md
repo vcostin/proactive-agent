@@ -88,7 +88,9 @@ list of reminders.
 ## Known limits
 
 - **The previous version cannot open the database after the update.** It says so and leaves the
-  file alone. Back up `~/.local/share/com.proactive.agent` first if you may want to go back.
+  file alone. Copy the folder with the database first if you may want to go back: `data/memory/`
+  in the project when run from source, `~/.local/share/com.proactive.agent/memory/` when
+  installed.
 - The Romanian of the model has made-up words in most longer conversations. English and
   Russian are much better.
 - Friend sometimes names what you feel although it is told not to, and once claimed to have
