@@ -21,9 +21,8 @@ use tokio::time::Instant;
 
 use super::adapter::{ChatRequest, GenParams, Message, ToolSpec};
 use super::clock::LocalTime;
-use super::lookup::Lookup;
-use super::prompt::{self, Ahead, Claim, HelloDraft, IdleVerdict};
-use super::{context, lookup, tools, Agent, LookAhead, Unproven, MAX_TOOL_ROUNDS};
+use super::prompt::{self, Ahead, HelloDraft, IdleVerdict};
+use super::{context, lookup, tools, Agent, LookAhead};
 use crate::memory::{ChatBusy, Note, Noted, Role, StoredTurn};
 use crate::proactivity::{verbatim, Followup, FollowupKind, NewFollowup, Occasion, SpeakUp, When};
 
@@ -33,20 +32,10 @@ use crate::proactivity::{verbatim, Followup, FollowupKind, NewFollowup, Occasion
 const DUE_LIMIT: Duration = Duration::from_secs(15);
 /// For work that nobody is waiting for.
 const BACKGROUND_LIMIT: Duration = Duration::from_secs(60);
-/// For looking whether an answer claimed something that was not done, and for doing it. Both
-/// usually take half a second. The next message waits for them.
-const CLAIM_LIMIT: Duration = Duration::from_secs(6);
-const KEEP_LIMIT: Duration = Duration::from_secs(12);
-/// A reminder that is due waits this long for them, and then goes out as it was written.
-const CHECK_LIMIT: Duration = Duration::from_secs(2);
-pub(super) const SCHEDULE: &str = "schedule_followup";
-pub(super) const CANCEL: &str = "cancel_followup";
 /// How long after an event to ask about it.
 const AFTER_EVENT: chrono::Duration = chrono::Duration::hours(1);
 /// Two check-ins closer together than this are most likely about the same thing.
 const SAME_CHECK_IN: chrono::Duration = chrono::Duration::hours(3);
-/// Two reminders with the same text closer together than this are one, set twice.
-const SAME_REMINDER: chrono::Duration = chrono::Duration::minutes(10);
 
 /// The agent comes back to an open topic this often on its own, and not again within some days.
 const MAX_RAISED: u32 = 2;
@@ -60,15 +49,6 @@ const MAX_TOPICS: usize = 5;
 const HELLO_ATTEMPTS: usize = 3;
 /// Earlier hellos shown to the model, so that it writes something else.
 const EARLIER_HELLOS: usize = 7;
-
-/// What was done to make an answer true.
-#[derive(Default)]
-struct Done {
-    set: bool,
-    cancelled: bool,
-    /// The model called a tool for it.
-    tried: bool,
-}
 
 #[async_trait]
 impl SpeakUp for Agent {
@@ -102,16 +82,6 @@ impl Agent {
         self.save(Role::Proactive, text, self.tools.clock.now()).await
     }
 
-    /// Returns when the queue was held for `CHECK_LIMIT` only to look over the last answer.
-    async fn checked_for_too_long(&self) {
-        const STEP: Duration = Duration::from_millis(100);
-        let mut waited = Duration::ZERO;
-        while waited < CHECK_LIMIT {
-            tokio::time::sleep(STEP).await;
-            waited = if self.checking.load(Ordering::SeqCst) > 0 { waited + STEP } else { Duration::ZERO };
-        }
-    }
-
     async fn compose_due(&self, items: &[Followup]) -> Result<String> {
         #[derive(Deserialize)]
         struct Draft {
@@ -125,11 +95,15 @@ impl Agent {
         Some(draft.message.trim().to_string()).filter(|m| !m.is_empty()).context("the model wrote nothing")
     }
 
-    /// The language to write in when there is no message to answer.
+    /// The language to write in when there is no message to answer. `about` was written in the
+    /// language it was asked for.
     fn user_language(&self, about: &[Followup]) -> Option<&'static str> {
-        let recent = self.memory().recent_turns(8).unwrap_or_default();
-        let said = recent.iter().filter(|t| t.role == Role::User).map(|t| t.content.as_str());
-        prompt::language_of(&said.chain(about.iter().map(|f| f.message.as_str())).collect::<Vec<_>>().join("\n"))
+        let about: Vec<&str> = about.iter().map(|f| f.message.as_str()).collect();
+        prompt::language_of(&about.join("\n")).or_else(|| {
+            let recent = self.memory().recent_turns(8).unwrap_or_default();
+            let said = recent.iter().filter(|t| t.role == Role::User).map(|t| t.content.as_str());
+            prompt::language_of(&said.chain(about).collect::<Vec<_>>().join("\n"))
+        })
     }
 
     async fn consider_speaking(&self, since: DateTime<Utc>) -> Result<Option<StoredTurn>> {
@@ -241,118 +215,6 @@ impl Agent {
         }
     }
 
-    /// After a reply that set no follow-up: if it says that a reminder was set, changed or
-    /// cancelled, make it true. In a long conversation the model sees many such answers without
-    /// the tool calls behind them, and begins to write them without calling the tool. Sometimes
-    /// it cancels a reminder that it should move, and only says that the new one is set.
-    ///
-    /// Runs before the next message is answered, which would otherwise find the reminder missing,
-    /// or be a "never mind" that comes too early. That is a wait of about half a second, and never
-    /// longer than the limits here. Returns what to tell the user when it could not be made true.
-    pub(super) async fn keep_word(&self, answer: Unproven, epoch: u64) -> Result<Option<StoredTurn>> {
-        let Unproven { mut messages, own, lookup, cancelled } = answer;
-        messages.push(Message::new("user", prompt::CLAIM_REQUEST));
-        let form = self.fill_in::<Claim>(messages, prompt::claim_schema());
-        let claim = tokio::time::timeout(CLAIM_LIMIT, form).await.context("the model took too long")??;
-        let mut done = Done { cancelled, ..Default::default() };
-        if !claim.is_false(done.cancelled) {
-            return Ok(None);
-        }
-        let work = tokio::time::timeout(KEEP_LIMIT, self.make_true(&claim, own, lookup, epoch, &mut done)).await;
-        let failed = work.context("the model took too long").and_then(|r| r).err();
-        if claim.is_kept(done.set, done.cancelled) {
-            eprintln!("[ORCHESTRATOR] the answer claimed something that was not done; now it is");
-            return Ok(None);
-        }
-        self.check_epoch(epoch)?;
-        let why = failed.as_ref().map_or("the model did not do it".into(), |e| format!("{e:#}"));
-        eprintln!("[ORCHESTRATOR] the answer claimed something that was not done, and it could not be made true: {why}");
-        // If the model saw nothing to do, it may be right that there is nothing.
-        if failed.is_none() && !done.tried && !done.cancelled {
-            return Ok(None);
-        }
-        let text = prompt::not_done(&claim, done.set, done.cancelled, self.user_language(&[]));
-        Ok(Some(self.save(Role::Proactive, text.into(), self.tools.clock.now()).await))
-    }
-
-    /// Have the model call the tools for what it claimed, and write down in `done` what came of it.
-    async fn make_true(
-        &self,
-        claim: &Claim,
-        mut messages: Vec<Message>,
-        mut lookup: Lookup,
-        epoch: u64,
-        done: &mut Done,
-    ) -> Result<()> {
-        // The old one went in the reply itself, so nothing else may go.
-        let half = done.cancelled;
-        messages.push(Message::new("user", if half { prompt::SET_THE_NEW_ONE } else { prompt::KEEP_YOUR_WORD }));
-        let cfg = self.settings().await.0;
-        let before = self.tools.followups.pending().await;
-        for round in 0..MAX_TOOL_ROUNDS {
-            let req = ChatRequest {
-                messages: messages.clone(),
-                tools: tools::specs(&cfg.internet),
-                params: GenParams { temperature: cfg.temperature.min(0.3), top_p: cfg.top_p },
-                max_tokens: Some(700),
-                ..Default::default()
-            };
-            let mut calls = self.model.chat(req, &mut |_| {}).await?.tool_calls;
-            calls.retain(|c| matches!(c.function.name.trim(), SCHEDULE | CANCEL));
-            // The new one first: if the rest fails, there is one reminder too many and not none.
-            calls.sort_by_key(|c| c.function.name.trim() == CANCEL);
-            if calls.is_empty() {
-                break;
-            }
-            done.tried = true;
-            let mut results = Vec::new();
-            for (i, call) in calls.iter_mut().enumerate() {
-                call.id = format!("late{round}{i}");
-                self.check_epoch(epoch)?;
-                let scheduling = call.function.name.trim() == SCHEDULE;
-                let result = if half && !scheduling {
-                    tools::ToolResult::error(prompt::ONLY_THE_NEW_ONE)
-                } else if claim.is_change() && !scheduling && !done.set {
-                    tools::ToolResult::error(prompt::NEW_ONE_FIRST)
-                } else if claim.is_change() && scheduling && done.set {
-                    tools::ToolResult::error(prompt::NOW_THE_OLD_ONE)
-                } else if let Some(refusal) = self.refusal(&call.function, &mut lookup).await {
-                    tools::ToolResult::error(refusal)
-                } else {
-                    // Spawned, so that the time limit cannot interrupt a write halfway.
-                    let (tools, function) = (self.tools.clone(), call.function.clone());
-                    tokio::spawn(async move { tools.run(&function).await }).await?
-                };
-                let ok = result.confirmation.is_some();
-                done.set |= ok && scheduling;
-                done.cancelled |= ok && !scheduling;
-                results.push(Message { tool_call_id: Some(call.id.clone()), ..Message::new("tool", result.text) });
-                tools::repair_args(&mut call.function);
-            }
-            if !claim.is_change() && done.set {
-                self.drop_doubles(&before).await?;
-            }
-            if claim.is_kept(done.set, done.cancelled) {
-                break;
-            }
-            messages.push(Message { tool_calls: calls, ..Message::new("assistant", "") });
-            messages.append(&mut results);
-        }
-        Ok(())
-    }
-
-    /// Take back what was set just now, if the same was planned already. "Did you set it?" is
-    /// easily taken for a new request.
-    async fn drop_doubles(&self, before: &[Followup]) -> Result<()> {
-        let same = |a: &Followup, b: &Followup| a.same_matter(b) && (a.fire_at - b.fire_at).abs() < SAME_REMINDER;
-        for new in self.tools.followups.pending().await {
-            if before.iter().all(|f| f.id != new.id) && before.iter().any(|f| same(f, &new)) {
-                self.tools.followups.cancel(&new.id).await?;
-            }
-        }
-        Ok(())
-    }
-
     /// After a reply that used no follow-up tool: if the user mentioned an event ahead of them,
     /// plan to ask how it went. If they turned down such a question, drop it. This is not left
     /// to the tools, because smaller models just answer, or claim to have done it.
@@ -420,7 +282,7 @@ impl Agent {
     }
 
     /// One model call answered in the form of `schema`.
-    async fn fill_in<T: DeserializeOwned>(&self, messages: Vec<Message>, schema: Value) -> Result<T> {
+    pub(super) async fn fill_in<T: DeserializeOwned>(&self, messages: Vec<Message>, schema: Value) -> Result<T> {
         let tools = tools::specs(&self.settings().await.0.internet);
         self.fill_in_with(messages, tools, schema).await
     }

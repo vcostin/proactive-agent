@@ -104,19 +104,28 @@ makes sense to the model.
 
 **A reminder that was promised is set.** With thinking off, Gemma 4 12B often answered "I'll
 remind you" without calling the tool, above all in Romanian and Russian after a reminder in
-English: it sees its own earlier confirmations, but not the tool calls behind them. Two things
-guard against that:
+English: it sees its own earlier confirmations, but not the tool calls behind them. Several
+things guard against that:
 
 - `LlamaCppAdapter` forbids the token that opens a thought when thinking is off. The prompt then
   already ends in an empty thought, and the model otherwise opened more of them, up to thousands,
-  or skipped the tool call. Not after a tool result: there the model has to open it itself.
-- `Agent::keep_word` looks over each answer that set no follow-up. If the model says, in a form,
-  that it claimed to have set, changed or cancelled something that was not done, it is made to
-  call the tool. That includes a change of which only the cancelling was done. The next message
-  waits for it, usually half a second, because it may be "never mind". Of a change the new
-  reminder is set before the old one is cancelled, and what is planned already is not set twice.
-  The rules for text from the internet apply there too. If it cannot be done, the app says so in
-  the chat, in words of its own. A reminder that is due waits 2 s at most for all this.
+  or skipped the tool call. After a tool result the model has to open the empty one itself, so
+  there the token is only made unlikely.
+- Gemma sometimes writes a tool call as text (`call:schedule_followup{...}`). The adapter reads it
+  and hands it on as a call, and `Reply` never shows or speaks it. When nothing at all comes, the
+  model is asked once more.
+- A reminder is moved with one tool, `change_followup`. As two calls, cancel and schedule, the
+  model often stopped after one of them.
+- The app works out the day that the user names ("vineri", "послезавтра"). A call for another
+  day goes back to the model once (`Tools::other_day`).
+- `Agent::keep_word` (`promise.rs`) looks over each answer that set no follow-up. In a form the
+  model says what the message asked for, about which planned reminder, and whether the answer
+  claims it. If that was not done, it is done now. A second question, about the user's message
+  alone (`Agent::wishes`), must agree first, because "did you delete it?" is easily taken for an
+  order. If it cannot be done, the app says so in the chat, in words of its own.
+
+The next message waits for this check, usually half a second, because it may be "never mind". A
+reminder that is due waits 2 s at most. The rules for text from the internet apply there too.
 
 Whatever the agent writes on its own, also the wording of a reminder, is written without text
 from the internet (`Agent::own_prompt`). The daily hello and idle check-ins are broken off as soon

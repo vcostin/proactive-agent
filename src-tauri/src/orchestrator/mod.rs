@@ -12,6 +12,7 @@ pub mod server;
 mod initiative;
 mod lookup;
 mod passages;
+mod promise;
 mod reply;
 #[doc(hidden)]
 pub mod testing;
@@ -342,6 +343,8 @@ impl Agent {
         self.displaced.store(false, Ordering::SeqCst);
 
         let mut done: Vec<ToolRun> = Vec::new();
+        let mut day = prompt::named_day(input, &*self.tools.clock);
+        let mut asked_again = false;
         let online = cfg.internet.read_links || cfg.internet.search;
         let last = if online { MAX_ROUNDS_ONLINE } else { MAX_TOOL_ROUNDS };
         for round in 0..=last {
@@ -374,6 +377,16 @@ impl Agent {
                     return Err(e);
                 }
             };
+            // Now and then nothing comes, or only a tool call written as text, which is not shown.
+            // Asked again, the model answers. Not after it has used up all its tokens.
+            let cut_off = completion.finish_reason.as_deref() == Some("length");
+            let acted = done.iter().any(|d| d.result.confirmation.is_some());
+            let blank = completion.tool_calls.is_empty() && reply.is_blank();
+            if blank && !acted && !asked_again && !cut_off && round < last {
+                eprintln!("[ORCHESTRATOR] no answer came ({} tokens), asking again", completion.completion_tokens);
+                asked_again = true;
+                continue;
+            }
             if completion.tool_calls.is_empty() || round == last {
                 break;
             }
@@ -395,6 +408,8 @@ impl Agent {
                     "Already done in this turn. Now answer the user.".to_string()
                 } else if let Some(refusal) = self.refusal(&call.function, &mut lookup).await {
                     tools::ToolResult::error(refusal).text
+                } else if let Some(wrong) = self.tools.other_day(&call.function, &mut day) {
+                    tools::ToolResult::error(wrong).text
                 } else {
                     // Spawned, so that stopping the reply cannot interrupt a write halfway.
                     let (tools, function) = (self.tools.clone(), call.function.clone());
@@ -423,7 +438,8 @@ impl Agent {
         // Follow-ups were already dealt with, unless one was only cancelled: that can be the first
         // half of a change.
         let did = |tool: &str| done.iter().any(|d| d.key.0.trim() == tool && d.result.confirmation.is_some());
-        let (scheduled, cancelled) = (did(initiative::SCHEDULE), did(initiative::CANCEL));
+        let scheduled = did(tools::SCHEDULE) || did(tools::CHANGE);
+        let cancelled = did(tools::CANCEL);
         if reply.is_blank() {
             let confirmations: Vec<String> = done.into_iter().filter_map(|d| d.result.confirmation).collect();
             reply.begin_round();

@@ -6,7 +6,7 @@
 //!   message asks for. That is judged in a separate call which never sees the text.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{atomic::Ordering, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::Datelike;
@@ -51,6 +51,8 @@ pub struct Lookup {
     input: String,
     /// What the assistant asked just before, which "yes, please" answers.
     question: Option<String>,
+    /// What the user wrote just before.
+    before: Option<String>,
     /// What may be opened.
     links: Vec<Url>,
     /// Address, part, and what was looked for in it.
@@ -87,6 +89,7 @@ impl Lookup {
             cfg: cfg.clone(),
             input: input.into(),
             question: last.and_then(|t| closing_question(&t.content)),
+            before: parts.history.iter().rev().find(|t| t.role == Role::User).map(|t| t.content.clone()),
             links,
             opened: Vec::new(),
             pages: 0,
@@ -95,6 +98,11 @@ impl Lookup {
             exposed,
             wishes: None,
         }
+    }
+
+    /// The user's message that is being answered.
+    pub fn input(&self) -> &str {
+        &self.input
     }
 
     pub fn exposed(&self) -> bool {
@@ -484,16 +492,25 @@ impl Agent {
             // The user's own words are gone through later anyway, see `memory::distill`.
             "remember_fact" => Some(prompt::FACTS_LATER),
             "schedule_followup" => (!self.wishes(lookup).await.remind).then_some(prompt::NOT_ASKED),
-            "cancel_followup" => (!self.wishes(lookup).await.cancel).then_some(prompt::NOT_ASKED),
+            "cancel_followup" | "change_followup" => (!self.wishes(lookup).await.cancel).then_some(prompt::NOT_ASKED),
             _ => None,
         }
     }
 
-    async fn wishes(&self, lookup: &mut Lookup) -> Wishes {
+    /// What the user's message asks for, read without the conversation. Nothing if that fails.
+    pub(super) async fn wishes(&self, lookup: &mut Lookup) -> Wishes {
         if let Some(wishes) = lookup.wishes {
             return wishes;
         }
-        let request = prompt::wishes_request(&lookup.input, lookup.question.as_deref());
+        let pending = self.tools.followups.pending().await;
+        let request = prompt::wishes_request(
+            &lookup.input,
+            lookup.before.as_deref(),
+            lookup.question.as_deref(),
+            &pending,
+            &*self.tools.clock,
+        );
+        self.displaced.store(true, Ordering::SeqCst);
         let form = self.fill_in_with(vec![Message::new("user", request)], vec![], prompt::wishes_schema());
         let wishes = form.await.unwrap_or_else(|e| {
             eprintln!("[ORCHESTRATOR] could not tell what the user asked for, so nothing is done: {e:#}");
@@ -539,6 +556,7 @@ mod tests {
             cfg: InternetConfig { read_links: true, ..Default::default() },
             input: String::new(),
             question: None,
+            before: None,
             links: links.iter().map(|l| l.parse().unwrap()).collect(),
             opened: vec![],
             pages: 0,

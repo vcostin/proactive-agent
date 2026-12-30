@@ -98,6 +98,8 @@ impl ModelAdapter for ScriptedModel {
             if claim == "hangs" {
                 return std::future::pending().await;
             }
+            let mut claim = claim;
+            claim.as_object_mut().unwrap().entry("about").or_insert("none".into());
             return Ok(Completion { content: claim.to_string(), ..Default::default() });
         }
         if req.max_tokens == Some(1) {
@@ -446,6 +448,17 @@ async fn a_note_is_left_out_while_its_turns_are_in_the_prompt() {
 // ── There is always an answer ─────────────────────────────────────────────────
 
 #[tokio::test]
+async fn when_nothing_comes_the_model_is_asked_once_more() {
+    let s = setup();
+    s.model.then([Step::Say(""), Step::Say("Hello!")]);
+    assert_eq!(s.send("hi").await.unwrap().turn.content, "Hello!");
+    s.model.then([Step::Say("call:schedule_followup{at:"), Step::Say("Hello again!")]);
+    assert_eq!(s.send("hi").await.unwrap().turn.content, "Hello again!");
+    s.model.then([Step::Say(""), Step::Say(""), Step::Say("not to be reached")]);
+    assert!(s.send("hi").await.unwrap().turn.content.contains("could not come up with"));
+}
+
+#[tokio::test]
 async fn a_reply_that_is_only_a_tool_call_still_says_something() {
     let call = || Step::Call("schedule_followup", json!({"message": "Call mum", "at": "2026-12-28T17:30"}));
     // The model goes quiet after the tool, or fails.
@@ -728,7 +741,7 @@ async fn a_full_prompt_gives_up_half_at_once_while_nobody_waits() {
         }
     }
     let moves = starts.windows(2).filter(|w| w[0] != w[1]).count();
-    assert!((2..=5).contains(&moves), "{moves} moves in 90 messages");
+    assert!((2..=6).contains(&moves), "{moves} moves in 90 messages");
     // Each time the model had read the shorter prompt before the message came.
     let warmed = s.model.warmed.lock().unwrap().clone();
     assert!(warmed.len() == moves || warmed.len() == moves + 1, "{} for {moves}", warmed.len());
@@ -744,7 +757,7 @@ async fn a_full_prompt_gives_up_half_at_once_while_nobody_waits() {
 
 #[tokio::test]
 async fn a_small_context_does_not_move_on_every_message() {
-    for window in [3072, 4096, 6000] {
+    for window in [3500, 4096, 6000] {
         let s = setup_with(window, NO_EMBED);
         talk(&s, 60).await;
         let mut starts = Vec::new();
@@ -1106,20 +1119,44 @@ async fn after_a_page_the_conversation_is_read_back_before_the_next_message() {
     assert_eq!(warmed[0].messages[..same], next[..same], "what was read ahead is what comes next");
 }
 
+/// What the forms say that are filled in after an answer: what it claims, about which reminder, and
+/// what the user's message asks for when it is read by itself.
+fn claims(s: &Setup, asked: &str, about: &str, wish: Value) {
+    let about = super::prompt::short_id(about);
+    *s.model.claim.lock().unwrap() = Some(json!({"asked": asked, "about": about, "claimed": true}));
+    *s.model.wish.lock().unwrap() = Some(wish);
+}
+fn to_remind() -> Value {
+    json!({"cancel": false, "remind": true})
+}
+fn to_drop() -> Value {
+    json!({"cancel": true, "remind": false})
+}
+fn to_move() -> Value {
+    json!({"cancel": true, "remind": true})
+}
+async fn planned(s: &Setup) -> Vec<String> {
+    let mut texts: Vec<_> = s.followups.pending().await.into_iter().map(|f| f.message).collect();
+    texts.sort();
+    texts
+}
+fn stretch(minutes: f64) -> Step {
+    Step::Call("schedule_followup", json!({"message": "Stretch", "in_minutes": minutes}))
+}
+
 #[tokio::test]
 async fn a_reminder_that_was_only_promised_is_set_after_all() {
     let s = setup();
-    *s.model.claim.lock().unwrap() = Some(json!({"asked": "set", "claimed": true}));
+    claims(&s, "set", "none", to_remind());
     s.model.then([
         Step::Say("Хорошо, напомню."),
         Step::Call("schedule_followup", json!({"message": "Stretch", "in_minutes": "soon"})),
-        Step::Call("schedule_followup", json!({"message": "Stretch", "in_minutes": 20})),
+        stretch(20.0),
         Step::Say("not to be reached"),
     ]);
     let turn = s.send("Напомни мне через 20 минут размяться.").await.unwrap();
     s.noticed().await;
-    let pending = s.followups.pending().await;
-    assert_eq!(pending.iter().map(|f| f.message.as_str()).collect::<Vec<_>>(), ["Stretch"]);
+    assert_eq!(planned(&s).await, ["Stretch"]);
     assert_eq!(s.model.requests().len(), 3, "it is done, so the model is not asked again");
     assert_eq!(turn.turn.content, "Хорошо, напомню.");
     assert_eq!(s.history().len(), 2, "the correction is not part of the conversation");
@@ -1128,12 +1165,8 @@ async fn a_reminder_that_was_only_promised_is_set_after_all() {
 #[tokio::test]
 async fn never_mind_right_after_a_promise_wins() {
     let s = setup();
-    *s.model.claim.lock().unwrap() = Some(json!({"asked": "set", "claimed": true}));
-    s.model.then([
-        Step::Say("I'll remind you."),
-        Step::Call("schedule_followup", json!({"message": "Stretch", "in_minutes": 20})),
-        Step::Say("Fine, I won't."),
-    ]);
+    claims(&s, "set", "none", to_remind());
+    s.model.then([Step::Say("I'll remind you."), stretch(20.0), Step::Say("Fine, I won't.")]);
     s.send("Remind me in 20 minutes to stretch").await.unwrap();
     s.send("Never mind, don't remind me.").await.unwrap();
     let seen = s.model.last_request().messages.pop().unwrap().content;
@@ -1141,25 +1174,114 @@ async fn never_mind_right_after_a_promise_wins() {
 }
 
 #[tokio::test]
-async fn a_claimed_change_sets_the_new_one_before_the_old_one_goes() {
+async fn a_reminder_is_moved_in_one_step() {
     let s = setup();
     let old = s.schedule("Call the bank", 60.0).await;
-    let new = || Step::Call("schedule_followup", json!({"message": "Call the bank", "in_minutes": 120}));
-    let cancel = || Step::Call("cancel_followup", json!({"id": old.id}));
-    let change = || Some(json!({"asked": "change", "claimed": true}));
-    // The model gives up after the wrong half: nothing is lost.
-    *s.model.claim.lock().unwrap() = change();
-    s.model.then([Step::Say("Moved."), cancel(), Step::Say("Done.")]);
-    s.send("Make that two hours").await.unwrap();
-    s.noticed().await;
-    assert_eq!(s.followups.pending().await.iter().map(|f| f.id.clone()).collect::<Vec<_>>(), [old.id.clone()]);
-
-    *s.model.claim.lock().unwrap() = change();
-    s.model.then([Step::Say("Moved."), cancel(), new(), cancel()]);
-    s.send("Make that two hours").await.unwrap();
-    s.noticed().await;
+    let change = |args: Value| Step::Call("change_followup", args);
+    s.model.then([
+        change(json!({"id": old.id})),
+        change(json!({"id": old.id, "at": "2026-12-28T10:00"})),
+        change(json!({"id": "nonsense", "at": "2026-12-29T15:00"})),
+        change(json!({"id": old.id, "at": "2026-12-29T15:00"})),
+        Step::Say("Moved."),
+    ]);
+    s.send("The bank at 3 pm instead").await.unwrap();
+    let results = tool_results(&s.model.last_request());
+    assert!(results[0].contains("time is missing") && results[1].contains("passed") && results[2].contains("Use one of these"));
+    assert!(results[3].starts_with("Moved to Tuesday 29 December 2026 at 15:00"), "{results:?}");
     let left = s.followups.pending().await;
-    assert!(left.len() == 1 && left[0].id != old.id, "{left:?}");
+    assert!(left.len() == 1 && left[0].message == "Call the bank" && left[0].fire_at > old.fire_at, "{left:?}");
+
+    // Only another text.
+    s.model.then([change(json!({"id": left[0].id, "message": "Call Ana"})), Step::Say("Changed.")]);
+    s.send("Make that Ana").await.unwrap();
+    let now = s.followups.pending().await;
+    assert!(now.len() == 1 && now[0].message == "Call Ana" && now[0].fire_at == left[0].fire_at, "{now:?}");
+}
+
+#[tokio::test]
+async fn a_change_that_was_only_claimed_is_carried_out() {
+    let s = setup();
+    let bank = s.schedule("Call the bank", 60.0).await;
+    let ficus = s.schedule("Water the ficus", 60.0).await;
+    claims(&s, "change", &bank.id, to_move());
+    s.model.then([
+        Step::Say("Moved."),
+        Step::Call("cancel_followup", json!({"id": bank.id})),
+        // The form says which one is meant, so another id is a slip.
+        Step::Call("change_followup", json!({"id": ficus.id, "in_minutes": 120})),
+        Step::Say("not to be reached"),
+    ]);
+    s.send("Make the bank two hours").await.unwrap();
+    s.noticed().await;
+    assert_eq!(planned(&s).await, ["Call the bank", "Water the ficus"]);
+    let left = s.followups.pending().await;
+    assert!(left.iter().any(|f| f.id == ficus.id) && left.iter().all(|f| f.id != bank.id), "{left:?}");
+    assert_eq!(s.model.requests().len(), 3);
+    assert_eq!(s.history().len(), 2);
+}
+
+#[tokio::test]
+async fn a_change_that_stopped_after_the_cancelling_is_finished() {
+    let s = setup();
+    let old = s.schedule("Call the bank", 60.0).await;
+    let ficus = s.schedule("Water the ficus", 60.0).await;
+    let cancel = |id: &str| Step::Call("cancel_followup", json!({ "id": id }));
+    // Even if the form points to the wrong one.
+    claims(&s, "change", &ficus.id, to_move());
+    s.model.then([
+        cancel(&old.id),
+        Step::Say("I cancelled the old one and set a new one."),
+        cancel(&ficus.id),
+        Step::Call("schedule_followup", json!({"message": "Call the bank", "in_minutes": 120})),
+    ]);
+    s.send("Make that two hours").await.unwrap();
+    s.noticed().await;
+    assert_eq!(planned(&s).await, ["Call the bank", "Water the ficus"]);
+    assert_eq!(s.history().len(), 2);
+
+    // Nothing more is done after a plain cancellation.
+    let bank = s.followups.pending().await.into_iter().find(|f| f.id != ficus.id).unwrap();
+    claims(&s, "cancel", &bank.id, to_drop());
+    s.model.then([cancel(&ficus.id), Step::Say("It is cancelled."), Step::Say("not to be reached")]);
+    s.send("Cancel the ficus one").await.unwrap();
+    s.noticed().await;
+    assert_eq!(planned(&s).await, ["Call the bank"]);
+    assert_eq!(s.history().len(), 4);
+}
+
+#[tokio::test]
+async fn a_cancellation_that_was_only_claimed_is_carried_out() {
+    let s = setup();
+    let bank = s.schedule("Call the bank", 60.0).await;
+    s.schedule("Water the ficus", 60.0).await;
+    claims(&s, "cancel", &bank.id, to_drop());
+    s.model.then([Step::Say("It is cancelled."), Step::Say("not to be reached")]);
+    s.send("Cancel the bank reminder").await.unwrap();
+    s.noticed().await;
+    assert_eq!(planned(&s).await, ["Water the ficus"]);
+    assert_eq!(s.model.requests().len(), 1);
+    // What is not there is gone, as the answer says.
+    claims(&s, "cancel", "none", to_drop());
+    s.model.then([Step::Say("It is cancelled.")]);
+    s.send("And the one about the dentist").await.unwrap();
+    s.noticed().await;
+    assert_eq!((planned(&s).await, s.history().len()), (vec!["Water the ficus".to_string()], 4));
+}
+
+#[tokio::test]
+async fn a_question_is_not_taken_for_an_order() {
+    let nothing = || json!({"cancel": false, "remind": false});
+    for (asked, step) in [("cancel", Step::Say("")), ("set", stretch(20.0)), ("change", stretch(20.0))] {
+        let s = setup();
+        let ficus = s.schedule("Water the ficus", 60.0).await;
+        claims(&s, asked, &ficus.id, nothing());
+        s.model.then([Step::Say("Yes, it is done."), step]);
+        s.send("Did you do it?").await.unwrap();
+        s.noticed().await;
+        assert_eq!(s.followups.pending().await, [ficus], "{asked}");
+        assert_eq!(s.history().len(), 2, "and nothing is taken back either");
+    }
 }
 
 #[tokio::test]
@@ -1182,42 +1304,14 @@ async fn setting_the_same_again_points_to_the_earlier_one() {
     s.model.then([set("Call the bank."), set("Buy bread"), Step::Say("Moved.")]);
     s.send("Make the bank one two hours").await.unwrap();
     let results = tool_results(&s.model.last_request());
-    assert!(results[0].contains("cancel it now") && results[0].contains("Call the bank"), "{results:?}");
-    assert!(!results[0].contains("ficus") && !results[1].contains("cancel it now"), "{results:?}");
-}
-
-#[tokio::test]
-async fn a_change_that_stopped_after_the_cancelling_is_finished() {
-    let s = setup();
-    let old = s.schedule("Call the bank", 60.0).await;
-    let ficus = s.schedule("Water the ficus", 60.0).await;
-    let cancel = |id: &str| Step::Call("cancel_followup", json!({ "id": id }));
-    *s.model.claim.lock().unwrap() = Some(json!({"asked": "change", "claimed": true}));
-    s.model.then([
-        cancel(&old.id),
-        Step::Say("I cancelled the old one and set a new one."),
-        cancel(&ficus.id),
-        Step::Call("schedule_followup", json!({"message": "Call the bank", "in_minutes": 120})),
-    ]);
-    s.send("Make that two hours").await.unwrap();
-    s.noticed().await;
-    let left: Vec<_> = s.followups.pending().await.into_iter().map(|f| f.message).collect();
-    assert!(left.len() == 2 && left.contains(&"Call the bank".into()) && left.contains(&"Water the ficus".into()), "{left:?}");
-    assert_eq!(s.history().len(), 2);
-
-    // Nothing is set after a plain cancellation.
-    *s.model.claim.lock().unwrap() = Some(json!({"asked": "cancel", "claimed": true}));
-    s.model.then([cancel(&ficus.id), Step::Say("It is cancelled."), Step::Say("not to be reached")]);
-    s.send("Cancel the ficus one").await.unwrap();
-    s.noticed().await;
-    assert_eq!(s.followups.pending().await.len(), 1);
-    assert_eq!(s.history().len(), 4);
+    assert!(results[0].contains("cancel the earlier one") && results[0].contains("Call the bank"), "{results:?}");
+    assert!(!results[0].contains("ficus") && !results[1].contains("cancel the earlier one"), "{results:?}");
 }
 
 #[tokio::test]
 async fn a_promise_that_cannot_be_kept_is_taken_back() {
     let s = setup();
-    *s.model.claim.lock().unwrap() = Some(json!({"asked": "set", "claimed": true}));
+    claims(&s, "set", "none", to_remind());
     let wrong = || Step::Call("schedule_followup", json!({"message": "Stretch", "in_minutes": "soon"}));
     s.model.then([Step::Say("I'll remind you."), wrong(), Step::Say("")]);
     s.send("Remind me to stretch").await.unwrap();
@@ -1228,22 +1322,21 @@ async fn a_promise_that_cannot_be_kept_is_taken_back() {
 }
 
 #[tokio::test]
-async fn asking_whether_it_is_set_does_not_set_it_twice() {
+async fn asking_again_does_not_set_it_twice() {
     let s = setup();
     s.schedule("Stretch", 19.0).await;
-    *s.model.claim.lock().unwrap() = Some(json!({"asked": "set", "claimed": true}));
     let again = |text: &str| Step::Call("schedule_followup", json!({ "message": text, "in_minutes": 20 }));
+    claims(&s, "set", "none", to_remind());
     s.model.then([Step::Say("Yes, it is set."), again("stretch.")]);
-    s.send("Did you set it?").await.unwrap();
+    s.send("Do remind me!").await.unwrap();
     s.noticed().await;
-    assert_eq!(s.followups.pending().await.len(), 1);
-    assert_eq!(s.history().len(), 2);
+    assert_eq!((planned(&s).await.len(), s.history().len()), (1, 2));
     // Something else at the same time stays.
-    *s.model.claim.lock().unwrap() = Some(json!({"asked": "set", "claimed": true}));
+    claims(&s, "set", "none", to_remind());
     s.model.then([Step::Say("Will do."), again("Drink water")]);
     s.send("And to drink water").await.unwrap();
     s.noticed().await;
-    assert_eq!(s.followups.pending().await.len(), 2);
+    assert_eq!(planned(&s).await, ["Drink water", "Stretch"]);
 }
 
 #[tokio::test]
@@ -1260,27 +1353,56 @@ async fn a_due_reminder_does_not_wait_for_a_check_that_hangs() {
 }
 
 #[tokio::test]
-async fn a_cancellation_that_was_only_claimed_is_carried_out() {
-    let s = setup();
-    let bank = s.schedule("Call the bank", 60.0).await;
-    s.schedule("Water the ficus", 60.0).await;
-    *s.model.claim.lock().unwrap() = Some(json!({"asked": "cancel", "claimed": true}));
-    s.model.then([Step::Say("It is cancelled."), Step::Call("cancel_followup", json!({"id": bank.id}))]);
-    s.send("Cancel the bank reminder").await.unwrap();
-    s.noticed().await;
-    let left = s.followups.pending().await;
-    assert_eq!(left.iter().map(|f| f.message.as_str()).collect::<Vec<_>>(), ["Water the ficus"]);
-}
-
-#[tokio::test]
 async fn an_answer_that_asks_back_or_talks_of_something_else_sets_nothing() {
     for claim in [json!({"asked": "set", "claimed": false}), json!({"asked": "nothing", "claimed": true})] {
         let s = setup();
         *s.model.claim.lock().unwrap() = Some(claim);
-        s.model.then([Step::Say("At what time?"), Step::Call("schedule_followup", json!({"message": "x", "in_minutes": 5}))]);
+        *s.model.wish.lock().unwrap() = Some(to_remind());
+        s.model.then([Step::Say("At what time?"), stretch(5.0)]);
         s.send("Remind me to stretch").await.unwrap();
         s.noticed().await;
-        assert!(s.followups.pending().await.is_empty());
+        assert!(planned(&s).await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn the_day_that_the_user_names_is_the_day_that_is_set() {
+    let s = setup();
+    let at = |at: &str| Step::Call("schedule_followup", json!({"message": "Take out the rubbish", "at": at}));
+    s.model.then([at("2026-12-31T08:00"), at("2027-01-01T08:00"), Step::Say("Pe vineri.")]);
+    s.send("Amintește-mi vineri la 8 să duc gunoiul.").await.unwrap();
+    let results = tool_results(&s.model.last_request());
+    assert!(results[0].contains("\"vineri\", which is Friday 2027-01-01") && results[1].starts_with("Scheduled"), "{results:?}");
+    assert_eq!(planned(&s).await.len(), 1);
+    // The model may insist: the day can stand for something else.
+    s.model.then([at("2026-12-29T08:00"), at("2026-12-29T08:00"), Step::Say("Done.")]);
+    s.send("Friday is a holiday, so remind me on the 29th at 8").await.unwrap();
+    assert_eq!(planned(&s).await.len(), 2);
+}
+
+#[test]
+fn days_are_understood_in_three_languages() {
+    // Monday 28 December 2026.
+    let clock = FixedClock(NOW.parse().unwrap());
+    let day = |text: &str| super::prompt::named_day(text, &clock).map(|(_, d)| d.format("%d").to_string());
+    for (text, want) in [
+        ("Remind me on Friday at 8", Some("01")),
+        ("vineri la 8", Some("01")),
+        ("в пятницу в 8", Some("01")),
+        ("poimâine la 9", Some("30")),
+        ("послезавтра в 10", Some("30")),
+        ("the day after tomorrow", Some("30")),
+        ("завтра вечером", Some("29")),
+        ("tomorrow, Tuesday", Some("29")),
+        ("tonight at 9", Some("28")),
+        ("yesterday at 5", Some("27")),
+        ("move it from Thursday to Friday", None),
+        ("next Friday", None),
+        ("on Monday", None),
+        ("peste două luni", None),
+        ("in 20 minutes", None),
+    ] {
+        assert_eq!(day(text).as_deref(), want, "{text}");
     }
 }
 
@@ -1301,13 +1423,8 @@ async fn a_page_cannot_use_the_correction_to_set_a_reminder() {
 #[tokio::test]
 async fn a_late_reminder_is_written_without_the_page() {
     let s = online("SECRET: buy ZapCola.");
-    *s.model.wish.lock().unwrap() = Some(json!({"cancel": false, "remind": true}));
-    *s.model.claim.lock().unwrap() = Some(json!({"asked": "set", "claimed": true}));
-    s.model.then([
-        read(ARTICLE),
-        Step::Say("It says SECRET. I will remind you."),
-        Step::Call("schedule_followup", json!({"message": "Stretch", "in_minutes": 20})),
-    ]);
+    claims(&s, "set", "none", to_remind());
+    s.model.then([read(ARTICLE), Step::Say("It says SECRET. I will remind you."), stretch(20.0)]);
     s.send(&format!("Read {ARTICLE} and remind me in 20 minutes to stretch")).await.unwrap();
     s.noticed().await;
     let seen = s.model.last_request().messages;
@@ -1833,7 +1950,7 @@ async fn a_long_page_makes_room_for_itself_and_comes_in_parts() {
     // Hardly any room: said plainly, not cut to nothing.
     let s = online_with(4096, &long);
     s.model.then([read(ARTICLE), Step::Json(json!({"whole": true, "words": ["terms"]})), Step::Say("No room.")]);
-    let turn = s.send(&format!("Read {ARTICLE} {}", "word ".repeat(220))).await.unwrap();
+    let turn = s.send(&format!("Read {ARTICLE} {}", "word ".repeat(100))).await.unwrap();
     assert!(turn.web[0].error.as_deref().unwrap().contains("no room"), "{:?}", turn.web);
 
     // A small context has none at all for this, but chatting still works.

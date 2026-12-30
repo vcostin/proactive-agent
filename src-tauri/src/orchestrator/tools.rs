@@ -15,6 +15,7 @@ use crate::config::InternetConfig;
 use crate::memory::MemoryStore;
 use crate::proactivity::{Followup, FollowupBook, FollowupKind, NewFollowup, When};
 
+const NO_TIME: &str = "the time is missing: give after_minutes, or at as YYYY-MM-DDTHH:MM.";
 const LOCAL_FORMAT: &str = "%Y-%m-%dT%H:%M";
 
 pub fn specs(internet: &InternetConfig) -> Vec<ToolSpec> {
@@ -66,13 +67,16 @@ pub fn specs(internet: &InternetConfig) -> Vec<ToolSpec> {
     specs
 }
 
+pub const SCHEDULE: &str = "schedule_followup";
+pub const CHANGE: &str = "change_followup";
+pub const CANCEL: &str = "cancel_followup";
 pub const READ_PAGE: &str = "read_page";
 pub const WEB_SEARCH: &str = "web_search";
 
 fn own_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
-            name: "schedule_followup",
+            name: SCHEDULE,
             description: "Send the user a message at a later time they asked for. Give either \
                           after_minutes or at, not both."
                 .into(),
@@ -106,7 +110,20 @@ fn own_specs() -> Vec<ToolSpec> {
             parameters: json!({ "type": "object", "properties": {} }),
         },
         ToolSpec {
-            name: "cancel_followup",
+            name: CHANGE,
+            description: "Move a scheduled follow-up to another time.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "after_minutes": { "type": "number" },
+                    "at": { "type": "string", "description": "YYYY-MM-DDTHH:MM, on its old day unless the user names another." }
+                },
+                "required": ["id"]
+            }),
+        },
+        ToolSpec {
+            name: CANCEL,
             description: "Cancel a scheduled follow-up.".into(),
             parameters: json!({
                 "type": "object",
@@ -168,9 +185,10 @@ impl Tools {
         let result = match parse_args(&call.arguments) {
             Err(e) => Err(e),
             Ok(args) => match call.name.trim() {
-                "schedule_followup" => self.schedule(&args).await,
+                SCHEDULE => self.schedule(&args).await,
                 "list_followups" => Ok(self.list().await),
-                "cancel_followup" => self.cancel(&args).await,
+                CHANGE => self.change(&args).await,
+                CANCEL => self.cancel(&args).await,
                 "remember_fact" => self.remember(&args).await,
                 other => Err(format!(
                     "there is no tool named {other:?}. Available: {}.",
@@ -192,7 +210,7 @@ impl Tools {
         // Asked to move one, models sometimes leave the old one, and the user is reminded twice.
         let old = earlier.iter().find(|old| old.id != f.id && old.same_matter(&f)).map(|old| {
             format!(
-                "\nThe earlier one is still set too: {}. If the user wanted it moved, cancel it now. If they want both, leave it.",
+                "\nThe earlier one is still set too: {}. If the user wanted it moved, cancel the earlier one now. If they want both, leave it.",
                 followup_line(old, &*self.clock)
             )
         });
@@ -235,7 +253,7 @@ impl Tools {
             (Ok(Some(m)), _) => Ok(When::AfterMinutes(m)),
             (Err(e), _) | (_, Err(e)) => Err(e),
             (Ok(None), Ok(None)) => {
-                Err("the time is missing: give after_minutes, or at as YYYY-MM-DDTHH:MM.".into())
+                Err(NO_TIME.into())
             }
         }
     }
@@ -255,24 +273,76 @@ impl Tools {
     }
 
     async fn cancel(&self, args: &Map<String, Value>) -> Result<ToolResult, String> {
-        let wanted = text(args, &["id", "followup_id", "message", "text"])
-            .ok_or("id is missing: use an id from the list of follow-ups.")?;
-        let pending = self.followups.pending().await;
-        let target = find_followup(&pending, &wanted);
-        if let Some(f) = target {
-            if self.followups.cancel(&f.id).await.map_err(|e| format!("{e:#}"))? {
-                return Ok(ToolResult::done(
-                    format!("Cancelled: {}", f.message),
-                    format!("Cancelled: {}", f.message),
-                ));
+        let f = self.target(args, &["id", "followup_id", "message", "text"]).await?;
+        if !self.followups.cancel(&f.id).await.map_err(|e| format!("{e:#}"))? {
+            return Err("it is no longer scheduled.".into());
+        }
+        Ok(ToolResult::done(format!("Cancelled: {}", f.message), format!("Cancelled: {}", f.message)))
+    }
+
+    async fn change(&self, args: &Map<String, Value>) -> Result<ToolResult, String> {
+        let old = self.target(args, &["id", "followup_id"]).await?;
+        let message = text(args, &["message", "text"]);
+        let when = match self.when(args) {
+            // Only another text.
+            Err(e) if e == NO_TIME && message.is_some() => {
+                When::AtLocal(self.clock.local(old.fire_at).format(LOCAL_FORMAT).to_string())
             }
+            when => when?,
+        };
+        let message = message.unwrap_or_else(|| old.message.clone());
+        let new = NewFollowup { kind: old.kind, message, reason: old.reason.clone(), when };
+        // The new one first: if the rest fails, there is one reminder too many and not none.
+        let f = self.followups.schedule(new).await.map_err(|e| format!("{e:#}"))?;
+        self.followups.cancel(&old.id).await.map_err(|e| format!("the new one is set, but the old one could not be cancelled: {e:#}"))?;
+        let at = long_time(self.clock.local(f.fire_at));
+        Ok(ToolResult::done(
+            format!(
+                "Moved to {at} ({} from now), id {}. Message: {}",
+                span(f.fire_at - self.clock.now()),
+                short_id(&f.id),
+                f.message
+            ),
+            format!("Moved to {at}: {}", f.message),
+        ))
+    }
+
+    async fn target(&self, args: &Map<String, Value>, names: &[&str]) -> Result<Followup, String> {
+        let wanted = text(args, names).ok_or("id is missing: use an id from the list of follow-ups.")?;
+        let pending = self.followups.pending().await;
+        if let Some(f) = find_followup(&pending, &wanted) {
+            return Ok(f.clone());
         }
         let list = self.pending_lines().await;
         Err(if list.is_empty() {
-            "nothing is scheduled, so there is nothing to cancel.".into()
+            "nothing is scheduled, so there is nothing to change or cancel.".into()
         } else {
             format!("no single follow-up matches {wanted:?}. Use one of these ids:\n{list}")
         })
+    }
+
+    /// What is wrong with the day of `call`, if the user named another one. Models sometimes
+    /// write "Friday" and call the tool for Thursday. Says so once, because the user can also
+    /// have named a day for another reason.
+    pub fn other_day(&self, call: &FunctionCall, named: &mut Option<(String, NaiveDate)>) -> Option<String> {
+        if !matches!(call.name.trim(), SCHEDULE | CHANGE) {
+            return None;
+        }
+        let when = self.when(&parse_args(&call.arguments).ok()?).ok()?;
+        let now = self.clock.now_local().naive_local();
+        let date = match when {
+            When::AfterMinutes(m) => now + Duration::try_seconds((m * 60.0) as i64)?,
+            When::AtLocal(at) => NaiveDateTime::parse_from_str(&at, LOCAL_FORMAT).ok()?,
+        }
+        .date();
+        let (word, meant) = named.take().filter(|(_, meant)| *meant != date)?;
+        let day = |d: NaiveDate| d.format("%A %Y-%m-%d");
+        Some(format!(
+            "nothing was done yet. The user wrote \"{word}\", which is {}, but this is for {}. Call again with the \
+             right day, or ask what they meant if that day is over. If \"{word}\" was not about this, repeat the call.",
+            day(meant),
+            day(date)
+        ))
     }
 
     async fn remember(&self, args: &Map<String, Value>) -> Result<ToolResult, String> {
@@ -293,6 +363,14 @@ impl Tools {
 pub fn repair_args(call: &mut FunctionCall) {
     if !matches!(serde_json::from_str(&call.arguments), Ok(Value::Object(_))) {
         call.arguments = "{}".into();
+    }
+}
+
+/// Make a call that needs an id mean `f`.
+pub fn aim_at(call: &mut FunctionCall, f: &Followup) {
+    if let Ok(mut args) = parse_args(&call.arguments) {
+        args.insert("id".into(), json!(f.id));
+        call.arguments = Value::Object(args).to_string();
     }
 }
 

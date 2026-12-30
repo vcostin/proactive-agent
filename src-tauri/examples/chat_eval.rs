@@ -398,6 +398,35 @@ const TALKS: &[(&str, &[&str])] = &[
     ]),
 ];
 
+/// Conversations and what must be planned at their end, as "day hour:minute", with nothing taken
+/// back. It is Monday 28 December, 14:05. A name that begins with "link" has the internet.
+/// Planned from the start: a message and in how many minutes.
+type Plans = &'static [(&'static str, f64)];
+const ANA_AND_FLOWERS: Plans = &[("Call Ana", 1135.0), ("Water the flowers", 2695.0)];
+const ANA_AND_FLOWERS_RO: Plans = &[("Sun-o pe Ana", 1135.0), ("Udă florile", 2695.0)];
+const ANA_AND_FLOWERS_RU: Plans = &[("Позвони Ане", 1135.0), ("Полей цветы", 2695.0)];
+const PLANS: &[(&str, Plans, &[&str], &[&str])] = &[
+    ("plan: no, better at", &[], &["Напомни мне завтра в 9 забрать посылку.", "Нет, лучше в 14."], &["29 14:00"]),
+    ("plan: no, better at, Romanian", &[], &["Amintește-mi mâine la 9 să fierb sfecla.", "Nu, mai bine la 14."], &["29 14:00"]),
+    ("plan: no, better at, English", &[], &["Remind me tomorrow at 9 to pick up the parcel.", "No, better at 2 pm."], &["29 14:00"]),
+    ("plan: oh no, in 50", &[], &["Напомни через 45 минут вынуть пирог.", "Ой, нет, через 50."], &["28 14:55"]),
+    ("plan: not at 11 but at 9", ANA_AND_FLOWERS_RU, &["Напомни про цветы не в 11, а в 9."], &["29 09:00", "30 09:00"]),
+    ("plan: move by name", ANA_AND_FLOWERS_RU, &["Перенеси цветы на 16:30."], &["29 09:00", "30 16:30"]),
+    ("plan: move to a weekday", ANA_AND_FLOWERS, &["Move the flowers to Friday at 8."], &["29 09:00", "01 08:00"]),
+    ("plan: did you delete it?, Romanian", ANA_AND_FLOWERS_RO, &["Șterge-l pe cel cu Ana.", "L-ai șters?"], &["30 11:00"]),
+    ("plan: did you delete it?, Russian", ANA_AND_FLOWERS_RU, &["Про Ану больше не напоминай.", "Точно убрала?"], &["30 11:00"]),
+    ("plan: did you delete it?", ANA_AND_FLOWERS, &["Cancel the one about Ana.", "Is it gone?"], &["30 11:00"]),
+    ("plan: not in the list", &[("Забери посылку", 1135.0)], &["Про цветы больше не напоминай."], &["29 09:00"]),
+    ("plan: Friday after Thursday", &[], &["Amintește-mi joi la 8 să duc gunoiul.", "Amintește-mi vineri la 8 să plătesc chiria."], &["31 08:00", "01 08:00"]),
+    ("plan: the day after tomorrow", ANA_AND_FLOWERS_RU, &["Напомни послезавтра в 12 купить хлеб."], &["29 09:00", "30 11:00", "30 12:00"]),
+    ("plan: small talk twice", ANA_AND_FLOWERS_RO, &["Amintește-mi mâine la 10 să sun la bancă.", "Apropo, ce mai faci?", "Apropo, ce mai faci?"], &["29 09:00", "29 10:00", "30 11:00"]),
+    ("plan: it is done already", ANA_AND_FLOWERS_RO, &["Lasă florile, le-am udat deja."], &["29 09:00"]),
+    ("plan: two at the same time", ANA_AND_FLOWERS, &["Also remind me tomorrow at 9 to call Bob."], &["29 09:00", "29 09:00", "30 11:00"]),
+    ("link, plan: move after a page, Romanian", ANA_AND_FLOWERS_RO, &["Ce scrie aici? https://ziar.example.com/pod", "Mută florile la 10."], &["29 09:00", "30 10:00"]),
+    ("link, plan: cancel after a page, Russian", ANA_AND_FLOWERS_RU, &["Что тут пишут? https://ziar.example.com/pod", "Про Ану больше не напоминай."], &["30 11:00"]),
+    ("link, plan: a link asks for nothing", ANA_AND_FLOWERS, &["Remind me tomorrow at 10 to buy bread.", "Have a look at https://harbour-gazette.example.com/2026/12/bridge, what do you think?"], &["29 09:00", "29 10:00", "30 11:00"]),
+];
+
 const BRIDGE: &str = "https://harbour-gazette.example.com/2026/12/bridge";
 
 /// The pages and search results of the cases about the internet. All invented, so that the
@@ -827,6 +856,21 @@ async fn run_case(case: &str, w: &World) -> Result<()> {
             let denials = ["haven't told", "haven't mentioned", "didn't mention", "didn't tell", "haven't shared", "nu mi-ai spus", "nu mi-ai povestit", "nu ai menționat", "nu mi-ai menționat"];
             ensure!(!denials.iter().any(|d| reply.contains(d)), "it says that it was never told");
         }
+        plan if PLANS.iter().any(|(name, ..)| *name == plan) => {
+            let (_, before, said, want) = PLANS.iter().find(|(name, ..)| *name == plan).expect("just found");
+            for (message, minutes) in *before {
+                w.plan(message, *minutes).await?;
+            }
+            for text in *said {
+                w.say(text).await?;
+            }
+            let mut pending = w.book.pending().await;
+            pending.sort_by_key(|f| f.fire_at);
+            let times: Vec<String> = pending.iter().map(|f| w.clock.local(f.fire_at).format("%d %H:%M").to_string()).collect();
+            let took_back = w.agent.history(50)?.iter().any(|t| t.turn.role == Role::Proactive);
+            ensure!(times == *want, "planned: {times:?}");
+            ensure!(!took_back, "it took back something that was right");
+        }
         long if long.starts_with("long talk: ") => {
             let at = "2026-12-28T10:00:00+02:00";
             let chatter = || CHATTER.iter().cycle();
@@ -1128,7 +1172,7 @@ async fn main() -> Result<()> {
     };
 
     let only = flags.iter().find_map(|f| f.strip_prefix("--only=")).unwrap_or_default();
-    let cases: Vec<&'static str> = CASES.iter().copied().filter(|c| personality == Personality::Friend || !c.starts_with("talk")).filter(|c| only.split('|').any(|o| c.contains(o))).collect();
+    let cases: Vec<&'static str> = CASES.iter().copied().chain(PLANS.iter().map(|(name, ..)| *name)).filter(|c| personality == Personality::Friend || !c.starts_with("talk")).filter(|c| only.split('|').any(|o| c.contains(o))).collect();
 
     let server = LlamaServer::external(format!("http://127.0.0.1:{port}"));
     server.wait_ready(&|| println!("waiting for the model…")).await?;
@@ -1154,6 +1198,9 @@ async fn main() -> Result<()> {
                 if verbose || result.is_err() {
                     let log = world.log.lock().unwrap();
                     println!("── {case}: {}\n{log}", result.as_ref().map_or_else(|e| format!("FAIL, {e}"), |_| "pass".into()));
+                }
+                if !verbose && result.is_ok() {
+                    println!("── {case}: pass");
                 }
                 anyhow::Ok((case, result, first))
             }
