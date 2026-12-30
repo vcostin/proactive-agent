@@ -112,7 +112,9 @@ guard against that:
   or skipped the tool call. Not after a tool result: there the model has to open it itself.
 - `Agent::keep_word` looks over each answer that called no follow-up tool. If the model says, in
   a form, that it claimed to have set, changed or cancelled something, it is made to call the
-  tool. The rules for text from the internet apply there too.
+  tool. The next message waits for that, usually half a second, because it may be "never mind".
+  Of a change the new reminder is set before the old one is cancelled. The rules for text from
+  the internet apply there too.
 
 Whatever the agent writes on its own, also the wording of a reminder, is written without text
 from the internet (`Agent::own_prompt`). The daily hello and idle check-ins are broken off as soon

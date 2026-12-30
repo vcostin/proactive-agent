@@ -28,7 +28,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Result};
 use serde::Serialize;
-use tokio::sync::{Notify, RwLock};
+use tokio::sync::{Notify, OwnedMutexGuard, RwLock};
 use uuid::Uuid;
 
 use crate::config::AppConfig;
@@ -104,7 +104,7 @@ pub struct Agent {
     config: Arc<RwLock<AppConfig>>,
 
     /// Held for a whole reply, and by nothing that a view waits for. Waiters are served in order.
-    queue: tokio::sync::Mutex<()>,
+    queue: Arc<tokio::sync::Mutex<()>>,
     /// User messages being answered or queued.
     users: AtomicUsize,
     /// Replies being looked over for something to follow up on, and for room after them.
@@ -217,18 +217,22 @@ impl Agent {
     /// Answer the user. Waits for a loading model and for replies already in progress.
     pub async fn send_message(self: &Arc<Self>, input: String, on_event: EventSink) -> Result<ChatTurn> {
         let epoch = self.epoch.load(Ordering::SeqCst);
-        let (turn, exchange) = self.answer(input, on_event, epoch).await?;
+        let (turn, exchange, queue) = self.answer(input, on_event, epoch).await?;
         self.noticing.fetch_add(1, Ordering::SeqCst);
         let agent = self.clone();
         tokio::spawn(async move {
+            let mut look_ahead = None;
             if let Some(Answered { unproven, ahead }) = exchange {
+                look_ahead = ahead;
                 if let Err(e) = agent.keep_word(unproven, epoch).await {
                     eprintln!("[ORCHESTRATOR] could not check that the answer is true: {e:#}");
                 }
-                if let Some(ahead) = ahead {
-                    if let Err(e) = agent.notice(ahead, epoch).await {
-                        eprintln!("[ORCHESTRATOR] could not look for something to follow up on: {e:#}");
-                    }
+            }
+            // Only now, because the next message may be "never mind".
+            drop(queue);
+            if let Some(ahead) = look_ahead {
+                if let Err(e) = agent.notice(ahead, epoch).await {
+                    eprintln!("[ORCHESTRATOR] could not look for something to follow up on: {e:#}");
                 }
             }
             if let Err(e) = agent.make_room_ahead(epoch).await {
@@ -240,12 +244,13 @@ impl Agent {
     }
 
     /// Returns the saved reply and, unless it dealt with follow-ups, what to look over after it.
+    /// No other reply starts before the guard is dropped.
     async fn answer(
         &self,
         input: String,
         on_event: EventSink,
         epoch: u64,
-    ) -> Result<(ChatTurn, Option<Answered>)> {
+    ) -> Result<(ChatTurn, Option<Answered>, OwnedMutexGuard<()>)> {
         let input = input.trim().to_string();
         if input.is_empty() {
             bail!("The message is empty.");
@@ -253,7 +258,7 @@ impl Agent {
         let sent_at = self.tools.clock.now();
         let _user = Counted::new(&self.users);
         self.give_way.notify_waiters();
-        let _turn = self.queue.lock().await;
+        let queue = self.queue.clone().lock_owned().await;
         self.check_epoch(epoch)?;
 
         let stop = Arc::new(Notify::new());
@@ -279,7 +284,7 @@ impl Agent {
         let now = self.tools.clock.now();
         if text.is_empty() {
             // Stopped before the first word: nothing worth keeping.
-            return Ok((ChatTurn { turn: unsaved(Role::Assistant, text, now), stopped, web }, None));
+            return Ok((ChatTurn { turn: unsaved(Role::Assistant, text, now), stopped, web }, None, queue));
         }
         if !web.is_empty() {
             self.exposed.store(true, Ordering::SeqCst);
@@ -295,7 +300,7 @@ impl Agent {
                 eprintln!("[MEMORY] could not mark turn as stopped: {e:#}");
             }
         }
-        Ok((ChatTurn { turn, stopped, web }, exchange))
+        Ok((ChatTurn { turn, stopped, web }, exchange, queue))
     }
 
     fn check_epoch(&self, epoch: u64) -> Result<()> {
@@ -426,10 +431,9 @@ impl Agent {
         }
         let answered = [Message::new("assistant", reply.text())];
         let apart = lookup.exposed();
+        let whole = [exchange.messages(), answered.to_vec()].concat();
         // What the user has planned is for the user to say, not for a page.
-        let messages = if !cfg.proactivity.check_ins {
-            None
-        } else if apart {
+        let own = if apart {
             let mut parts = lookup::without_web(exchange.parts().clone(), &steps);
             // This prompt has little in common with the one in the cache, so it is kept short.
             // What the user plans is in the last messages.
@@ -442,12 +446,16 @@ impl Agent {
                 }
             }
         } else {
-            Some([exchange.messages(), answered.to_vec()].concat())
+            Some(whole.clone())
         };
-        Ok(Some(Answered {
-            unproven: Unproven { messages: [exchange.messages(), answered.to_vec()].concat(), lookup },
-            ahead: messages.map(|messages| LookAhead { input: input.into(), messages, apart, language: prompt::language_of(input) }),
-        }))
+        let Some(own) = own else { return Ok(None) };
+        let ahead = cfg.proactivity.check_ins.then(|| LookAhead {
+            input: input.into(),
+            messages: own.clone(),
+            apart,
+            language: prompt::language_of(input),
+        });
+        Ok(Some(Answered { unproven: Unproven { messages: whole, own, lookup }, ahead }))
     }
 
     /// After a failed call: if the server is gone, fail with the reason it gave.
@@ -594,6 +602,8 @@ struct Answered {
 /// An answer that may say something was done which was not.
 struct Unproven {
     messages: Vec<Message>,
+    /// The same without text from the internet.
+    own: Vec<Message>,
     lookup: Lookup,
 }
 

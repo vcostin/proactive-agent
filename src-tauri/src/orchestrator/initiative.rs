@@ -21,6 +21,7 @@ use tokio::time::Instant;
 
 use super::adapter::{ChatRequest, GenParams, Message, ToolSpec};
 use super::clock::LocalTime;
+use super::lookup::Lookup;
 use super::prompt::{self, Ahead, Claim, HelloDraft, IdleVerdict};
 use super::{context, lookup, tools, Agent, LookAhead, Unproven, MAX_TOOL_ROUNDS};
 use crate::memory::{ChatBusy, Note, Noted, Role, StoredTurn};
@@ -32,6 +33,12 @@ use crate::proactivity::{verbatim, Followup, FollowupKind, NewFollowup, Occasion
 const DUE_LIMIT: Duration = Duration::from_secs(15);
 /// For work that nobody is waiting for.
 const BACKGROUND_LIMIT: Duration = Duration::from_secs(60);
+/// For looking whether an answer claimed something that was not done, and for doing it. Both
+/// usually take half a second. The next message waits for them.
+const CLAIM_LIMIT: Duration = Duration::from_secs(6);
+const KEEP_LIMIT: Duration = Duration::from_secs(12);
+const SCHEDULE: &str = "schedule_followup";
+const CANCEL: &str = "cancel_followup";
 /// How long after an event to ask about it.
 const AFTER_EVENT: chrono::Duration = chrono::Duration::hours(1);
 /// Two check-ins closer together than this are most likely about the same thing.
@@ -212,20 +219,28 @@ impl Agent {
     /// cancelled, make it true. In a long conversation the model sees many such answers without
     /// the tool calls behind them, and begins to write them without calling the tool.
     ///
-    /// This does not give way to the next message, because a lost reminder is worse than a wait
-    /// of about half a second.
+    /// Runs before the next message is answered, which would otherwise find the reminder missing,
+    /// or be a "never mind" that comes too early. That is a wait of about half a second, and never
+    /// longer than the limits here.
     pub(super) async fn keep_word(&self, answer: Unproven, epoch: u64) -> Result<()> {
-        let Unproven { mut messages, mut lookup } = answer;
-        let _turn = self.queue.lock().await;
-        self.check_epoch(epoch)?;
+        let Unproven { mut messages, own, lookup } = answer;
         messages.push(Message::new("user", prompt::CLAIM_REQUEST));
-        if !self.fill_in::<Claim>(messages.clone(), prompt::claim_schema()).await?.is_false() {
+        let form = self.fill_in::<Claim>(messages, prompt::claim_schema());
+        let claim = tokio::time::timeout(CLAIM_LIMIT, form).await.context("the model took too long")??;
+        if !claim.is_false() {
             return Ok(());
         }
-        messages.pop();
+        let kept = tokio::time::timeout(KEEP_LIMIT, self.make_true(&claim, own, lookup, epoch)).await;
+        let outcome = if kept.context("the model took too long")?? { "now it is" } else { "it could not be made true" };
+        eprintln!("[ORCHESTRATOR] the answer claimed something that was not done; {outcome}");
+        Ok(())
+    }
+
+    /// Have the model call the tools for what it claimed. Returns whether all of it was done.
+    async fn make_true(&self, claim: &Claim, mut messages: Vec<Message>, mut lookup: Lookup, epoch: u64) -> Result<bool> {
         messages.push(Message::new("user", prompt::KEEP_YOUR_WORD));
         let cfg = self.settings().await.0;
-        let mut kept = false;
+        let (mut set, mut cancelled) = (false, false);
         for round in 0..MAX_TOOL_ROUNDS {
             let req = ChatRequest {
                 messages: messages.clone(),
@@ -235,32 +250,41 @@ impl Agent {
                 ..Default::default()
             };
             let mut calls = self.model.chat(req, &mut |_| {}).await?.tool_calls;
-            calls.retain(|c| matches!(c.function.name.trim(), "schedule_followup" | "cancel_followup"));
+            calls.retain(|c| matches!(c.function.name.trim(), SCHEDULE | CANCEL));
+            // The new one first: if the rest fails, there is one reminder too many and not none.
+            calls.sort_by_key(|c| c.function.name.trim() == CANCEL);
             if calls.is_empty() {
                 break;
             }
             let mut results = Vec::new();
-            let mut failed = false;
             for (i, call) in calls.iter_mut().enumerate() {
                 call.id = format!("late{round}{i}");
                 self.check_epoch(epoch)?;
-                let result = match self.refusal(&call.function, &mut lookup).await {
-                    Some(refusal) => tools::ToolResult::error(refusal),
-                    None => self.tools.run(&call.function).await,
+                let scheduling = call.function.name.trim() == SCHEDULE;
+                let result = if claim.is_change() && !scheduling && !set {
+                    tools::ToolResult::error(prompt::NEW_ONE_FIRST)
+                } else if claim.is_change() && scheduling && set {
+                    tools::ToolResult::error(prompt::NOW_THE_OLD_ONE)
+                } else if let Some(refusal) = self.refusal(&call.function, &mut lookup).await {
+                    tools::ToolResult::error(refusal)
+                } else {
+                    // Spawned, so that the time limit cannot interrupt a write halfway.
+                    let (tools, function) = (self.tools.clone(), call.function.clone());
+                    tokio::spawn(async move { tools.run(&function).await }).await?
                 };
-                kept |= result.confirmation.is_some();
-                failed |= result.confirmation.is_none();
+                let done = result.confirmation.is_some();
+                set |= done && scheduling;
+                cancelled |= done && !scheduling;
                 results.push(Message { tool_call_id: Some(call.id.clone()), ..Message::new("tool", result.text) });
                 tools::repair_args(&mut call.function);
             }
-            if !failed {
-                break;
+            if claim.is_kept(set, cancelled) {
+                return Ok(true);
             }
             messages.push(Message { tool_calls: calls, ..Message::new("assistant", "") });
             messages.append(&mut results);
         }
-        eprintln!("[ORCHESTRATOR] the answer claimed something that was not done; {}", if kept { "now it is" } else { "it could not be made true" });
-        Ok(())
+        Ok(false)
     }
 
     /// After a reply that used no follow-up tool: if the user mentioned an event ahead of them,

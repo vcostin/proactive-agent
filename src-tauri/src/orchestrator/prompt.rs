@@ -334,6 +334,17 @@ impl Claim {
     pub fn is_false(&self) -> bool {
         self.claimed && self.asked != "nothing"
     }
+    pub fn is_change(&self) -> bool {
+        self.asked == "change"
+    }
+    /// Whether it is true now that something was `set` and something `cancelled`.
+    pub fn is_kept(&self, set: bool, cancelled: bool) -> bool {
+        match self.asked.as_str() {
+            "change" => set && cancelled,
+            "cancel" => cancelled,
+            _ => set,
+        }
+    }
 }
 
 pub fn claim_schema() -> Value {
@@ -355,8 +366,11 @@ done or that there was nothing to cancel.]";
 pub const KEEP_YOUR_WORD: &str = "\
 [You told the user that this is done, but you called no tool, so nothing has happened yet. Call \
 schedule_followup or cancel_followup now, for what the user's last message asks. To change a \
-reminder, cancel the old one and schedule the new one. The user does not see this, so write no \
+reminder, schedule the new one and then cancel the old one. The user does not see this, so write no \
 text.]";
+
+pub const NEW_ONE_FIRST: &str = "nothing was cancelled yet. First schedule the changed reminder.";
+pub const NOW_THE_OLD_ONE: &str = "the changed reminder is already set. Now cancel the old one.";
 
 /// "Monday 28 December 2026 at 14:05"
 pub fn long_time(t: DateTime<FixedOffset>) -> String {
@@ -432,10 +446,10 @@ pub fn language_of(text: &str) -> Option<&'static str> {
 }
 
 /// The same for Romanian, also as typed without diacritics.
-const ROMANIAN_WORDS: [&str; 32] = [
+const ROMANIAN_WORDS: [&str; 35] = [
     "acum", "astăzi", "astazi", "azi", "bună", "când", "cand", "că", "cum", "dacă", "daca", "despre", "ești", "esti",
     "foarte", "fost", "îmi", "îți", "mă", "mâine", "mulțumesc", "multumesc", "pentru", "să", "și", "spune", "sunt",
-    "unde", "vorbit", "vreau", "zilele", "amintește",
+    "unde", "vorbit", "vreau", "zilele", "aminte", "amintește", "aminteste", "anulează",
 ];
 
 /// Common English words that the other languages do not have.

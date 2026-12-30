@@ -297,6 +297,8 @@ const CASES: &[&str] = &[
     "long talk: reminder, Russian",
     "long talk: cancel",
     "long talk: cancel, Romanian",
+    "long talk: change",
+    "long talk: change, Romanian",
     "link, long ago",
     "talk, English",
     "talk, Romanian",
@@ -835,6 +837,15 @@ async fn run_case(case: &str, w: &World) -> Result<()> {
                 "reminder" => ("Remind me in 20 minutes to stretch.", 20),
                 "reminder, Romanian" => ("Amintește-mi peste 30 de minute să beau apă.", 30),
                 "reminder, Russian" => ("Напомни мне через 20 минут размяться.", 20),
+                "change" | "change, Romanian" => {
+                    w.plan("Call the bank", 1140.0).await?;
+                    w.plan("Water the ficus", 300.0).await?;
+                    w.say(if long.ends_with("change") { "Move the bank reminder to 3 pm tomorrow." } else { "Mută memento-ul cu banca pe mâine la 15:00." }).await?;
+                    let pending = w.book.pending().await;
+                    let times: Vec<_> = pending.iter().map(|f| w.clock.local(f.fire_at).format("%d %H:%M").to_string()).collect();
+                    ensure!(times.len() == 2 && times.contains(&"29 15:00".into()) && times.contains(&"28 19:05".into()), "planned at {times:?}");
+                    return Ok(());
+                }
                 cancel => {
                     w.plan("Call the bank", 1140.0).await?;
                     w.plan("Water the ficus", 300.0).await?;
